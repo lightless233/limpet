@@ -24,10 +24,10 @@ U1（重构 server/recording.go 与 server/session.go 为双格式 gzip 稳态�
 - **涉及文件**：`server/recording.go`、`server/session.go`、`server/manager.go`、`server/workerapp.go`、`server/session_test.go`、`server/workerapp_test.go`（可新增 `server/recording_test.go` 专注录制器与快照行为测试）。
 - **关键改动与防坑点**：
   1. **格式化与压缩辅助（`server/session.go`、`server/recording.go`）**：
-     - 保留现有 `formatVT(t)`（`FormatterFormatVT` + `FormatterExtrasAll &^ FormatterExtraPalette`，确保无 `OSC 4`）与既有 `rebuildFor` 输出语义不变（独立兼容路径，不改变实连重放格式）；同时将 `formatVT` 内部及新增的 `formatPlain(t)`（`FormatterFormatPlain` + `WithFormatterTrim(true)` + `WithFormatterUnwrap(true)`）改为使用 `Formatter.WriteTo(&buf)` 写进 Go `bytes.Buffer`，规避 `Format()` 的 C 侧整份分配及 `C.int` 长度截断风险。
+     - 保留现有 `formatVT(t)`（`FormatterFormatVT` + `FormatterExtrasAll &^ FormatterExtraPalette`，确保无 `OSC 4`）与既有 `rebuildFor` 输出语义不变（独立兼容路径，不改变实连重放格式），同时抽出 `formatVTExtras(t, extras)` 供复用；将 `formatVTExtras` 内部及新增的 `formatPlain(t)`（`FormatterFormatPlain` + `WithFormatterTrim(true)` + `WithFormatterUnwrap(true)`）改为使用 `Formatter.WriteTo(&buf)` 写进 Go `bytes.Buffer`，规避 `Format()` 的 C 侧整份分配及 `C.int` 长度截断风险。
      - 抽出归档专用辅助 `formatArchiveVT(grid, shadow *libghostty.Terminal)` 与 `formatArchivePlain(grid, shadow *libghostty.Terminal)`：
        - 主屏激活时直接导出 `grid`；
-       - 备用屏激活（`grid.ActiveScreen() == libghostty.ScreenAlternate`）时，`formatArchiveVT` 输出 `formatVT(shadow) + "\x1b[?1049h\x1b[0m" + formatVT(grid)`（切屏后显式插入 `\x1b[0m` 隔离主屏残留 SGR 属性）；`formatArchivePlain` 输出 `formatPlain(shadow)` 与 `formatPlain(grid)`，两者均非空时仅在 `!bytes.HasSuffix(sh, []byte("\n")) && !bytes.HasPrefix(rt, []byte("\n"))` 时中间补单个 `"\n"`。
+       - 备用屏激活（`grid.ActiveScreen() == libghostty.ScreenAlternate`）时，`formatArchiveVT` 输出 `formatVTExtras(shadow, libghostty.FormatterExtrasNone) + "\x1b[0m\x1b[?1049h" + formatVT(grid)`（主屏 `shadow` 不带 `extras` 避免滚动区/模式等越屏污染备用屏，切屏前以 `\x1b[0m` 清 SGR，从源头杜绝主屏颜色或 `DECSTBM` 窄滚动区破坏备用屏）；`formatArchivePlain` 输出 `formatPlain(shadow)` 与 `formatPlain(grid)`，两者均非空时仅在 `!bytes.HasSuffix(sh, []byte("\n")) && !bytes.HasPrefix(rt, []byte("\n"))` 时中间补单个 `"\n"`。
      - 使用 Go 标准库 `compress/gzip` 编写 `gzipBytes(data []byte) ([]byte, error)`，落盘复用 `server/manager.go` 已有的 `atomicWrite(path, data)`（`0o600` 原子替换）。
   2. **非阻塞脏标记与精确检查点状态机（`server/recording.go`）**：
      - 定义 `snapshotSchedule{settleDelay, minInterval, maxInterval time.Duration}`，默认 `5s` / `30s` / `2m`（允许单测注入短时长）。
@@ -36,6 +36,7 @@ U1（重构 server/recording.go 与 server/session.go 为双格式 gzip 稳态�
      - 后台 `run()` 状态机逻辑：
        - 空闲态（`dirtyGen.Load() == flushedGen`）：清零 `dirtySince` / `lastWake`，不持有活跃 timer，仅等待 `wake` 或 `stop`；
        - 脏态下收到 `<-wake` 时，仅当 `cur := dirtyGen.Load()` 确实大于 `lastSeenGen` 才更新 `lastSeenGen = cur` 与 `lastWake = now`（防止过期 1 槽唤醒推迟防抖）；若首次变脏则同时初始化 `dirtySince = now`；
+       - **定时器到期复核**：`<-timer.C` 到期时，先复核 `if cur := r.dirtyGen.Load(); cur > lastSeenGen && now.Before(dirtySince.Add(maxInterval))` → 更新 `lastSeenGen = cur`、`lastWake = now` 并重设防抖定时器（处理 `timer.C` 与 `wake` 同时就绪的竞争），避免刚有新输出就提前采集；达到 `maxInterval` 或 `<-stop` 最终落盘时直接进入 `flushOnce()`；
        - 计算触发时刻：`earliestAllowed := time.Time{}`（首次尝试前为零值），否则 `lastAttempt.Add(minInterval)`；`deadline := max(min(lastWake+settleDelay, dirtySince+maxInterval), earliestAllowed)`，保证 `minInterval` 优先于 `maxInterval`，失败或慢写盘不忙等；
        - 执行 `flushOnce()` 时：先在采集前按需创建 `histDir`（`os.MkdirAll(histDir, 0o700)`），调 `capture()` 短持 `s.gridMu` 取走 Go 字节切片（及 `capturedGen`）后立即释放 `s.gridMu`；在锁外分别执行 `gzipBytes` + `atomicWrite` 到 `<histDir>/<id>.vt.gz` 与 `<histDir>/<id>.txt.gz`；
        - 两份文件独立尝试写入、各自记录错误；仅当两份均写入成功时才推进 `flushedGen = capturedGen`；**`flushOnce()` 完成后（无论成功与否）均设置 `lastAttempt = time.Now()`**，并重读 `cur := dirtyGen.Load()`：若 `cur == flushedGen` 回到空闲态，否则重设 `dirtySince = lastAttempt`、`lastWake = lastAttempt`、`lastSeenGen = cur` 继续调度；
@@ -48,12 +49,12 @@ U1（重构 server/recording.go 与 server/session.go 为双格式 gzip 稳态�
      - `finish` 严格按顺序执行：排空 `viewerWG` → 获取 `s.gridMu` 置 `s.gridFrozen = true` 建立最终采集切点并释放锁 → 调用 `s.rec.close()` 等待最终落盘完成 → 获取 `s.gridMu` `Close()` 并置空 `s.grid`/`s.shadow`、关闭 `s.queryQueue` → `close(s.done)`。
   4. **更新既有单测并补齐新单测（`server/recording_test.go`、`server/session_test.go`、`server/workerapp_test.go`）**：
      - 更新 `server/session_test.go`：
-       - `TestSessionConcurrentOutputResizeAndFinish`：在并发阶段结束后、`finish()` 前写入一条唯一尾标（或在切点前注入可识别标记）并断言 `finish()` 后 `.vt.gz` 与 `.txt.gz` 均存在且包含该尾标；
+       - `TestSessionConcurrentOutputResizeAndFinish`：保留并发 `handleOutput`/`resize`/`rebuildFor` 协程**真实跨过 `s.finish(...)`**（待 `s.finish(...)` 返回后再 `close(stop)` 并 `routines.Wait()`），在调用 `s.finish(...)` 前同步写入唯一 `beforeFinish` 标记，并在 `s.finish(...)` 返回后尝试写入一条可区分的 `afterFinish` 标记，最终断言 `.vt.gz` 与 `.txt.gz` 均包含 `beforeFinish` 且**不包含** `afterFinish`；
        - `TestViewerReplayAndResizeOrder`：移除旧 `recordingEvent` 初始化；
      - 更新 `server/workerapp_test.go`：
        - `TestCLIWorkerGate`（原测试实际名称）：断言启动前终止/失败退出不遗留 `.vt.gz` / `.txt.gz` / `.log` / `.meta`；
        - `TestCLIWorkerOutputAndExit`：保留实时 viewer 流对 `tc.out` 的原始断言，从 `ftReady` 帧校验初始 `140x40` 尺寸，并对归档 `.vt.gz` 与 `.txt.gz` 断言包含对应输出——其中 `query` 用例校验可见结果 `"<>"` 与 `"40 140"`（因 `\x1b[7;9R` 会被终端解析消费），且确认无 `.log` / `.meta` 生成；
-     - 新增/完善 `server/recording_test.go` 覆盖 Spec 011 §5.1 全部项：双格式/权限/无 `OSC 4`/无 `\x1b`/软折行展开、零输出不落盘、数 MiB 60fps TUI 重绘去重与体积 `< 32 KiB`、备用屏 SGR 颜色隔离（同尺寸重放检验与退出备用屏还原）、`settleDelay`/`minInterval`/`maxInterval`/空闲零写/无 `.tmp` 残留、写盘中并发尾标 + 关闭竞态、`syncScrollback` 触发脏标记、`history` 被普通文件占用时真实启动隔离、单文件部分失败 + 退避 + 解除后收敛、不可写目录不损毁既有完好快照。
+     - 新增/完善 `server/recording_test.go` 覆盖 Spec 011 §5.1 全部项：双格式/权限/无 `OSC 4`/无 `\x1b`/软折行展开、零输出不落盘、数 MiB 60fps TUI 重绘去重与体积 `< 32 KiB`、备用屏状态隔离（既覆盖主屏 SGR 颜色隔离，也覆盖 12×5 下主屏 `CSI 2;4r` 窄滚动区 → `\x1b[?1049h` → `\x1b[r` 写入 `1..5` 全屏行不丢行、同尺寸重放及退出备用屏还原）、`settleDelay`/`minInterval`/`maxInterval`/空闲零写/定时器到期复核/无 `.tmp` 残留、写盘中并发尾标 + 关闭竞态、`syncScrollback` 触发脏标记、`history` 被普通文件占用时真实启动隔离、单文件部分失败 + 退避 + 解除后收敛、不可写目录不损毁既有完好快照。
 - **完成证据**：带 `PKG_CONFIG_PATH` 执行 `go test -race -count=1 ./server` 100% 通过。
 
 ### U2：同步既有端到端脚本与文档并完成隔离验收

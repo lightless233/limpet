@@ -47,7 +47,7 @@
     - `.vt.gz` 载荷 = `formatVT(s.grid)`；
     - `.txt.gz` 载荷 = `formatPlain(s.grid)`。
   - **备用屏激活（例如会话在 `vim` / `htop` / `less` 运行期间触发检查点或被强制关闭）**：
-    - `.vt.gz` 载荷 = `formatVT(s.shadow) + "\x1b[?1049h\x1b[0m" + formatVT(s.grid)`：切屏后显式插入 `\x1b[0m` 重置 SGR 样式，防止主屏末尾遗留的前景/背景色属性污染备用屏中的默认样式文本。**保真边界**：同尺寸重放保证文字内容、SGR 样式以及收到 `\x1b[?1049l` 后的主屏滚动历史一致（formatter 仅输出偏离默认值的模式，不保证隔离所有非默认终端私有模式）；
+    - `.vt.gz` 载荷 = `formatVTExtras(s.shadow, libghostty.FormatterExtrasNone) + "\x1b[0m\x1b[?1049h" + formatVT(s.grid)`：主屏归档段落不携带 `extras`（只保留文本与每格样式，从源头避免主屏 `DECSTBM`/`DECSLRM` 滚动区、终端模式、超链接或字符集越过切屏点泄漏到备用屏），切屏前显式插入 `\x1b[0m` 清除末尾单元格 SGR 属性，随后再以完整 `formatVT(s.grid)` 还原备用屏。**保真边界**：同尺寸重放保证备用屏文字内容、SGR 样式与布局一致（即使主屏曾设置过窄滚动区 `CSI 2;4r`），以及收到 `\x1b[?1049l` 后主屏历史文本与单元格颜色一致；
     - `.txt.gz` 载荷 = `formatPlain(s.shadow)` 与 `formatPlain(s.grid)` 合并：其中一方为空时直接输出非空一方；两者均非空时仅当 `!bytes.HasSuffix(sh, []byte("\n")) && !bytes.HasPrefix(rt, []byte("\n"))` 才在中间补一个 `"\n"`，既保证主屏与备用屏内容分界清晰，又不额外制造重复空行。
 
 ## 二、脏标记、检查点调度与锁边界
@@ -71,8 +71,9 @@
 调度与状态机细节要求：
 
 1. **空闲零开销**：当 `dirtyGen.Load() == flushedGen` 时清除 `dirtySince` / `lastWake`，不启动任何定时器，协程静默阻塞在 `wake` / `stop` 上，CPU 与磁盘 I/O 均为 0。
-2. **精确时钟与过期唤醒防护**：
+2. **精确时钟与过期唤醒/到期复核防护**：
    - 记录协程自身维护上次看见的脏代数 `lastSeenGen`：在脏状态等待期间收到 `<-wake` 时，仅当当前 `dirtyGen.Load() > lastSeenGen` 才推进 `lastSeenGen` 与 `lastWake = now`，避免消费先前残留的 1 槽唤醒脉冲而无端推迟防抖；
+   - **定时器到期复核**：当周期定时器触发（`<-timer.C`，非 `<-stop`）准备调用 `flushOnce()` 前（必要时可在 `capture` 内 `s.gridMu` 临界区核对之前先做原子读），复核当前 `cur := dirtyGen.Load()`：若 `cur > lastSeenGen` 且 `now.Before(dirtySince.Add(maxInterval))`（即到期临界点恰有新输出到达、`timer.C` 与 `wake` 在 `select` 中同时就绪），则按新突发处理——更新 `lastSeenGen = cur`、`lastWake = now` 并重设防抖定时器，而不提前采集刚更新的画面；若已达到 `dirtySince.Add(maxInterval)` 或收到 `<-stop` 最终落盘，则直接执行采集与写盘；
    - `earliestAllowed`：若 `lastAttempt.IsZero()` 为零值（首次落盘不受 `minInterval` 限），否则为 `lastAttempt.Add(minInterval)`；
    - 下次周期检查点触发时刻为 **`max(min(lastWake+settleDelay, dirtySince+maxInterval), earliestAllowed)`**——因此当写入较慢或前一次失败时，`minInterval` 优先于 `maxInterval` 生效，绝不忙等重试；
    - `flushOnce()` 完成后（无论成功还是失败）记录 `lastAttempt = time.Now()`，并立刻重读 `cur := dirtyGen.Load()`：若 `cur == flushedGen` 则清零脏时间戳回归空闲；若 `cur != flushedGen`（写盘期间有新输出到达，或本次写盘失败），重设 `dirtySince = lastAttempt`、`lastWake = lastAttempt` 与 `lastSeenGen = cur`，继续排入下一轮调度。
@@ -134,15 +135,16 @@
    - 向会话连续喂入模拟 TUI 高频动画突发流量（例如数千帧 `\x1b[?2026h` + 光标归位/清行重绘同一屏内容，原始总字节数达数 MiB）及最终稳态输出，退出落盘后验证：
      - 解压后的 `.txt.gz` 与 `.vt.gz` 包含最终稳态内容，无上千次重复动画帧；
      - 两个 `.gz` 文件总大小远小于原始字节流（数 MiB 原始突发压缩后控制在 `32 KiB` 以内）。
-3. **备用屏快照保真与 SGR 颜色隔离**：
-   - 先向主屏写入含颜色（以非默认 SGR 颜色结尾）的多行历史，再切入备用屏（`\x1b[?1049h`）执行 `\x1b[0m` 并写出默认样式文本（如 `ALT`），在**未退出备用屏**状态下触发快照：
-     - `.vt.gz` 解压后喂入**同尺寸**全新 `libghostty.Terminal`，核对备用屏内容与样式已隔离（`ALT` 不继承主屏结尾颜色，如在结果 VT 末尾重置后检验其单元格格式），再喂入 `\x1b[?1049l` 退出备用屏后能完整还原之前的主屏历史；
+3. **备用屏快照保真与状态隔离（SGR 颜色 + 滚动区）**：
+   - **SGR 颜色隔离**：先向主屏写入含颜色（以非默认 SGR 颜色结尾）的多行历史，再切入备用屏（`\x1b[?1049h`）执行 `\x1b[0m` 并写出默认样式文本（如 `ALT`），在**未退出备用屏**状态下触发快照：
+     - `.vt.gz` 解压后喂入**同尺寸**全新 `libghostty.Terminal`，核对备用屏内容与样式已隔离（`ALT` 不继承主屏结尾颜色，如在结果 VT 末尾重置后检验其单元格格式），再喂入 `\x1b[?1049l` 退出备用屏后能完整还原之前的主屏历史与单元格颜色；
      - `.txt.gz` 解压后同时包含主屏历史与备用屏内容，且两者衔接处不因冗余换行产生多余空行；
+   - **滚动区隔离（12×5 窄滚动区复现用例）**：在 12×5 终端先于主屏写入首屏内容并设置窄滚动区（`CSI 2;4r`），再切入备用屏（`\x1b[?1049h`）重置全屏滚动区（`\x1b[r`）并写出 5 行内容（`1` 到 `5`），在**未退出备用屏**状态下触发快照：`.vt.gz` 解压重放进全新 12×5 终端后，备用屏当前 5 行必须完整保留（不得因继承主屏 `2..4` 滚动区而丢行），且再喂入 `\x1b[?1049l` 后主屏历史内容仍在；
    - 随后退出备用屏（`\x1b[?1049l`）再触发快照，确认恢复为纯主屏输出且无备用屏残留。
 4. **检查点调度（`settleDelay` / `minInterval` / `maxInterval`）、空闲零写入与写盘期间并发尾部更新**：
    - 使用注入的短时间调度参数验证：
      - 空闲会话不写盘；
-     - 首次输出停止超过 `settleDelay` 后及时落盘；
+     - 首次输出停止超过 `settleDelay` 后及时落盘，并在定时器到期临界点再到达新输出时复核脏代数顺延防抖而不提前采集；
      - 短时间内再次突发输出受 `minInterval` 节流，不频繁写盘；
      - 持续高频输出（间隔短于 `settleDelay`）仍会在 `maxInterval` 到期时落盘；
      - 多次检查点原子覆盖，历史目录内不残留 `*.tmp` 文件；
@@ -154,7 +156,7 @@
    - **启动隔离**：使用普通文件占据 `history` 路径（令 `MkdirAll` 失败），通过真实 `newManager` 与 worker 启动路径验证服务启动与实时会话 PTY 读写完全正常；
    - **部分失败与退避**：令 `.vt.gz` 可写而 `.txt.gz` 路径冲突（被目录占坑），验证 `.vt.gz` 成功写入但 `flushedGen` 不前进且按 `minInterval` 退避（不忙等），解除冲突后后续落盘使两份收敛到同一最新快照；
    - 将历史目录设为不可写（`0o500`）时，先前已落盘的 `.vt.gz` / `.txt.gz` 完好保留不被破坏，实时 PTY 与 viewer 不受影响；
-   - 更新并跑通 `TestSessionConcurrentOutputResizeAndFinish`（写入切点前唯一尾标并在 `finish()` 后验证两份快照均包含它）、`TestViewerReplayAndResizeOrder`、`TestCLIWorkerGate` 与 `TestCLIWorkerOutputAndExit`（其中 `query` 用例：实时 viewer 流继续断言完整 `<\x1b[7;9R>`，初始尺寸从 `ftReady` 验证 `140x40`，归档 `.vt.gz`/`.txt.gz` 验证可见 `"<>"` 与 `"40 140"`）。
+   - 更新并跑通 `TestSessionConcurrentOutputResizeAndFinish`（保留并发 `handleOutput`/`resize`/`rebuildFor` 协程真实跨过 `finish()` 窗口，`finish()` 前同步写入唯一 `beforeFinish` 标记并在 `finish()` 返回后尝试可区分的 `afterFinish` 写入，验证两份归档均包含前者且不包含后者）、`TestViewerReplayAndResizeOrder`、`TestCLIWorkerGate` 与 `TestCLIWorkerOutputAndExit`（其中 `query` 用例：实时 viewer 流继续断言完整 `<\x1b[7;9R>`，初始尺寸从 `ftReady` 验证 `140x40`，归档 `.vt.gz`/`.txt.gz` 验证可见 `"<>"` 与 `"40 140"`）。
 
 ### 5.2 构建与隔离端到端回归
 
