@@ -220,6 +220,7 @@ func TestSnapshotDedupesHighFrequencyRedraw(t *testing.T) {
 		}
 		total += info.Size()
 	}
+	t.Logf("60fps 突发：原始 %d 字节 → .vt.gz + .txt.gz 共 %d 字节", raw, total)
 	if total >= 32<<10 {
 		t.Errorf("两份快照共 %d 字节，未收敛到 32 KiB 以内（原始 %d 字节）", total, raw)
 	}

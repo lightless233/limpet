@@ -27,7 +27,7 @@ Default: `~/.limpet` (used by production `limpet-server.service`). Override with
 - `server.sock`: Local Unix socket (`0600`) for CLI control ops (`register`, `list`).
 - `sessions.json`: Session name & metadata registry (held in memory by server and written atomically).
 - `workers/<uuid>.sock` & `workers/<uuid>.log`: Per-session Unix stream sockets (`0600`) and worker logs.
-- `history/<uuid>.log` & `history/<uuid>.meta`: Session output and dimension/metadata recordings.
+- `history/<uuid>.vt.gz` & `history/<uuid>.txt.gz`: Gzipped steady-state snapshots (`0600`) recorded at low-frequency checkpoints — styled VT & searchable plain text.
 
 ---
 

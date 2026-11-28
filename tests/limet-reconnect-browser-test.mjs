@@ -18,10 +18,11 @@
 //   S10 列表：表单提示与单会话关闭中状态
 // 设置环境变量 SHOTS=<目录> 时保存截图（接入后的桌面与移动视口各一张）。
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { createServer, connect } from 'node:net'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { gunzipSync } from 'node:zlib'
 
 const PORT = Number(process.env.PORT || 4040)
 const BASE = `http://127.0.0.1:${PORT}`
@@ -186,14 +187,30 @@ async function typeLine(text) {
   await page.keyboard.type(text)
   await page.keyboard.press('Enter')
 }
-// 录制是每批输出即落盘的原始字节：命令行回显一次、执行结果一次。
-async function recordedCount(id, marker, want, timeout = 6000) {
-  const log = join(LIMPET_HOME, 'history', `${id}.log`)
+// 录制已改为稳态快照（spec 011），不再逐批落原始字节：命令是否到达 Shell
+// 改用独立标记文件探针（tee -a 追加整行），按整行精确计数。
+const markFile = join(LIMPET_HOME, `marks-${runToken}.txt`)
+const shq = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`
+const markLine = (marker) => `echo ${marker} | tee -a ${shq(markFile)}`
+async function markCount(marker, want, timeout = 8000) {
   const t0 = Date.now()
   for (;;) {
-    const n = existsSync(log) ? (readFileSync(log).toString('latin1').match(new RegExp(marker, 'g')) || []).length : 0
+    let n = 0
+    try {
+      n = readFileSync(markFile, 'utf8').split('\n').filter((l) => l === marker).length
+    } catch {}
     if (n >= want || Date.now() - t0 > timeout) return n
-    await sleep(200)
+    await sleep(150)
+  }
+}
+const workerSock = (id) => join(LIMPET_HOME, 'workers', `${id}.sock`)
+// worker socket 消失意味着退出必落盘已完成（socket 在最终落盘之后才移除）。
+async function waitSocketGone(id, timeout = 15000) {
+  const t0 = Date.now()
+  for (;;) {
+    if (!existsSync(workerSock(id))) return true
+    if (Date.now() - t0 > timeout) return false
+    await sleep(100)
   }
 }
 async function seeBadge(text, within = 6000) {
@@ -229,9 +246,9 @@ try {
   const s1 = await createSession('重连-S1')
   await openInPage('重连-S1')
   has('打开会话后徽标为「已连接」', (await badgeText()) === '已连接', await badgeText())
-  await typeLine('echo MARK-1')
-  const mark1 = await recordedCount(s1, 'MARK-1', 2)
-  has(`按键到达 Shell（MARK-1 出现 ${mark1} 处：逐字符回显 + 执行结果）`, mark1 >= 2)
+  await typeLine(markLine('MARK-1'))
+  const mark1 = await markCount('MARK-1', 1)
+  has(`按键到达 Shell（MARK-1 计数 ${mark1}）`, mark1 === 1)
   await shot(page, 'browser-connected.png')
 
   // ---- S2 ----
@@ -244,9 +261,9 @@ try {
   await waitBadge('已连接', 20000)
   has('server 回来后自动接回（无需人工干预）', true)
   await sleep(2000)
-  has(`重连没有向 Shell 重放输入（MARK-1 仍是 ${mark1} 处）`, (await recordedCount(s1, 'MARK-1', 0)) === mark1)
-  await typeLine('echo MARK-2')
-  has('接回后可以继续输入（MARK-2 到达 Shell）', (await recordedCount(s1, 'MARK-2', 2)) >= 2)
+  has('重连没有向 Shell 重放输入（MARK-1 仍恰好 1 次）', (await markCount('MARK-1', 1)) === 1)
+  await typeLine(markLine('MARK-2'))
+  has('接回后可以继续输入（MARK-2 到达 Shell）', (await markCount('MARK-2', 1)) === 1)
 
   // ---- S3 ----
   console.log('S3 网络闪断与旧核对结果')
@@ -324,17 +341,31 @@ try {
   has(`没有任何帧到达时 ${decide.toFixed(1)}s 自行判定断开（≤ 65s）`, decide > 0 && decide <= 65)
   has('判定期间徽标显示「重连中」', sawReconnecting)
   has(`随后自动接回（共 ${back.toFixed(1)}s）`, back <= 80 && (await badgeText()) === '已连接')
-  await typeLine('echo MARK-5')
-  has('接回后可以继续输入（MARK-5 到达 Shell）', (await recordedCount(s1, 'MARK-5', 2)) >= 2)
+  await typeLine(markLine('MARK-5'))
+  has('接回后可以继续输入（MARK-5 到达 Shell）', (await markCount('MARK-5', 1)) === 1)
 
   // ---- S6 ----
   console.log('S6 Shell 内 exit')
-  await typeLine('exit')
+  await typeLine('echo MARK-EXIT && exit')
   await waitBadge('会话已结束')
   has('exit → 「会话已结束」', true)
   await sleep(6000)
   has('6 秒后仍是「会话已结束」（不再重连）', (await badgeText()) === '会话已结束', await badgeText())
   has('列表里已无该会话', !(await listHas(s1)))
+  // worker socket 消失 = 退出必落盘已完成，冷读取双格式快照核验。
+  has('worker socket 已消失（最终落盘完成）', await waitSocketGone(s1, 20000))
+  const vt = gunzipSync(readFileSync(join(LIMPET_HOME, 'history', `${s1}.vt.gz`))).toString('latin1')
+  const txt = gunzipSync(readFileSync(join(LIMPET_HOME, 'history', `${s1}.txt.gz`))).toString('utf8')
+  for (const m of ['MARK-1', 'MARK-2', 'MARK-5', 'MARK-EXIT']) {
+    has(`纯文本快照包含 ${m}`, txt.includes(m))
+  }
+  has('纯文本快照不含 ANSI 转义序列', !txt.includes('\x1b'))
+  has('VT 快照不含 OSC 4 调色板', !vt.includes('\x1b]4;'))
+  has(
+    '未生成 .log / .meta',
+    !existsSync(join(LIMPET_HOME, 'history', `${s1}.log`)) &&
+      !existsSync(join(LIMPET_HOME, 'history', `${s1}.meta`)),
+  )
 
   // ---- S7 ----
   console.log('S7 列表里关闭会话')
@@ -377,8 +408,8 @@ try {
     (await ctrl.getAttribute('aria-pressed')) === 'true' &&
     (await ctrlC.getAttribute('aria-pressed')) === null)
   await ctrl.click()
-  await typeLine('echo MARK-9')
-  has('移动视口下按键到达 Shell', (await recordedCount(s9, 'MARK-9', 2)) >= 2)
+  await typeLine(markLine('MARK-9'))
+  has('移动视口下按键到达 Shell', (await markCount('MARK-9', 1)) === 1)
 
   await page.getByRole('button', { name: '输入条', exact: true }).click()
   const draft = page.getByRole('textbox', { name: '终端输入' })
@@ -480,10 +511,15 @@ try {
   has(`执行中断：${e instanceof Error ? e.message.split('\n')[0] : e}`, false)
 } finally {
   for (const id of ids) await fetch(`${BASE}/api/term/${id}/close`, { method: 'POST' }).catch(() => {})
-  await sleep(3500)
+  // 有界等待本轮创建的 worker 全部退出（socket 消失），替代固定时长的盲等。
+  const t0 = Date.now()
+  while (Date.now() - t0 < 15000 && ids.some((id) => existsSync(workerSock(id)))) await sleep(100)
   await browser?.close().catch(() => {})
   relay.close()
   await stopServer().catch(() => {})
+  try {
+    rmSync(markFile, { force: true })
+  } catch {}
 }
 console.log(pass ? '=> 通过' : '=> 失败')
 process.exit(pass ? 0 : 1)

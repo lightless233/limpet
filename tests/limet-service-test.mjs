@@ -9,6 +9,7 @@ const { BASE, WS, LIMPET_HOME } = await import('./env.mjs')
 const { execFileSync, spawnSync } = await import('node:child_process')
 const { readFileSync, existsSync } = await import('node:fs')
 const { join } = await import('node:path')
+const { gunzipSync } = await import('node:zlib')
 const unit = (process.env.UNIT || 'limpet-server').replace(/\.service$/, '')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 let pass = true
@@ -34,14 +35,31 @@ const waitUp = async () => {
   }
   return false
 }
-const attach = () =>
+// 录制已改为稳态快照（spec 011），不再逐批落原始字节。命令是否到达 Shell 改为
+// 连接期间有界等待实时输出命中 marker：输入用拆参 printf 构造，完整 marker 只
+// 出现在执行结果里，不被命令行回显误判。
+const attach = (marker) =>
   new Promise((resolve) => {
+    const at = Math.ceil(marker.length / 2)
+    const head = marker.slice(0, at)
+    const tail = marker.slice(at)
     const ws = new WebSocket(`${WS}/api/ws/term/${id}`)
     ws.binaryType = 'arraybuffer'
     const dec = new TextDecoder()
     let out = ''
     let ready = false
     let sent = false
+    let settled = false
+    const finish = (ok) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try {
+        ws.close()
+      } catch {}
+      resolve(ok)
+    }
+    const timer = setTimeout(() => finish(false), 6000)
     ws.onmessage = (e) => {
       if (typeof e.data === 'string') {
         if (JSON.parse(e.data).type === 'ready') ready = true
@@ -50,14 +68,12 @@ const attach = () =>
       out += dec.decode(e.data)
       if (ready && !sent) {
         sent = true
-        ws.send(Buffer.from(`echo ${marker}\r`))
-        setTimeout(() => {
-          ws.close()
-          resolve(out)
-        }, 1200)
+        ws.send(Buffer.from(`printf '%s%s\\n' '${head}' '${tail}'\r`))
+        return
       }
+      if (sent && out.includes(marker)) finish(true)
     }
-    ws.onclose = () => resolve(out)
+    ws.onclose = () => finish(sent && out.includes(marker))
   })
 
 // server 单元控制组里的 PID（不应出现 worker）
@@ -67,27 +83,14 @@ const serverCgroupPids = () => {
   return existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean) : []
 }
 const shellPid = (workerPid) => Number(execFileSync('ps', ['-o', 'pid=', '--ppid', String(workerPid)]).toString().trim().split('\n')[0])
-// 在会话里执行一条命令并确认它到达 Shell（录制每批即落盘）。
-const recorded = async (m) => {
-  const log = join(LIMPET_HOME, 'history', `${id}.log`)
-  const t0 = Date.now()
-  while (Date.now() - t0 < 6000) {
-    if (existsSync(log) && readFileSync(log, 'latin1').includes(m)) return true
-    await sleep(150)
-  }
-  return false
-}
 let id = 0
-let marker = ''
 const listHas = async () => ((await (await fetch(`${BASE}/api/term`)).json()).some((s) => s.id === id))
 
 console.log(`被测服务：${unit}.service @ ${BASE}（数据目录 ${LIMPET_HOME}）`)
 id = (await (await fetch(`${BASE}/api/term`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: '服务验收' }) })).json()).id
 await sleep(400)
 const wu = `limpet-worker-${id}.service`
-marker = 'BEFORE-1'
-await attach()
-has('接入并输入（BEFORE-1 到达 Shell）', await recorded('BEFORE-1'))
+has('接入并输入（BEFORE-1 到达 Shell）', await attach('BEFORE-1'))
 const shell0 = shellPid(Number(show(wu, 'MainPID')))
 
 console.log('A. systemctl restart')
@@ -99,9 +102,7 @@ has('worker 单元仍是 active', active(wu) === 'active')
 has(`会话 Shell 的 PID 不变（${shell0}）`, shellPid(Number(show(wu, 'MainPID'))) === shell0)
 has(`server 单元的控制组里只有 server 自己（${serverCgroupPids().join(',')}）`, serverCgroupPids().length === 1 && serverCgroupPids()[0] === show(`${unit}.service`, 'MainPID'))
 has('列表里有该会话（名字保留）', await listHas())
-marker = 'AFTER-RESTART'
-await attach()
-has('接回后可以继续输入（AFTER-RESTART 到达 Shell）', await recorded('AFTER-RESTART'))
+has('接回后可以继续输入（AFTER-RESTART 到达 Shell）', await attach('AFTER-RESTART'))
 
 console.log('B. systemctl stop → start')
 systemctl('stop', `${unit}.service`)
@@ -109,14 +110,11 @@ has('服务已停止', active(`${unit}.service`) === 'inactive')
 await sleep(500)
 has('服务停止期间 worker 单元仍是 active', active(wu) === 'active')
 has('服务停止期间会话 Shell 的 PID 不变', shellPid(Number(show(wu, 'MainPID'))) === shell0)
-marker = 'WHILE-STOPPED'
 // 服务不在，无法经它输入；这里只确认会话进程还在，恢复后再接。
 systemctl('start', `${unit}.service`)
 has('服务回来（API 可达）', await waitUp())
 has('服务回来后列表里有该会话', await listHas())
-marker = 'AFTER-START'
-await attach()
-has('接回后可以继续输入（AFTER-START 到达 Shell）', await recorded('AFTER-START'))
+has('接回后可以继续输入（AFTER-START 到达 Shell）', await attach('AFTER-START'))
 
 console.log('C. server 进程被 kill -9')
 const pid = Number(show(`${unit}.service`, 'MainPID'))
@@ -127,10 +125,29 @@ has(`≤ 5 秒内自动重启并恢复服务（${((Date.now() - t0) / 1000).toFi
 has('NRestarts 递增', Number(show(`${unit}.service`, 'NRestarts')) === restarts0 + 1)
 has('会话 Shell 的 PID 不变', shellPid(Number(show(wu, 'MainPID'))) === shell0)
 has('列表里有该会话', await listHas())
-marker = 'AFTER-KILL9'
-await attach()
-has('接回后可以继续输入（AFTER-KILL9 到达 Shell）', await recorded('AFTER-KILL9'))
+has('接回后可以继续输入（AFTER-KILL9 到达 Shell）', await attach('AFTER-KILL9'))
 
-await fetch(`${BASE}/api/term/${id}/close`, { method: 'POST' })
+// 关闭会话：等 worker socket 消失（退出必落盘已完成）后冷读取双格式快照核验。
+const closeRes = await fetch(`${BASE}/api/term/${id}/close`, { method: 'POST' })
+has('关闭会话返回成功', closeRes.ok)
+const sock = join(LIMPET_HOME, 'workers', `${id}.sock`)
+let gone = false
+for (let t0 = Date.now(); Date.now() - t0 < 15000; ) {
+  if (!existsSync(sock)) {
+    gone = true
+    break
+  }
+  await sleep(100)
+}
+has('worker socket 已消失', gone)
+const histDir = join(LIMPET_HOME, 'history')
+has('.vt.gz 与 .txt.gz 均存在', existsSync(join(histDir, `${id}.vt.gz`)) && existsSync(join(histDir, `${id}.txt.gz`)))
+const txt = gunzipSync(readFileSync(join(histDir, `${id}.txt.gz`))).toString('utf8')
+has('纯文本快照包含 AFTER-KILL9', txt.includes('AFTER-KILL9'))
+has('纯文本快照不含 ANSI 转义序列', !txt.includes('\x1b'))
+has(
+  '未生成 .log / .meta',
+  !existsSync(join(histDir, `${id}.log`)) && !existsSync(join(histDir, `${id}.meta`)),
+)
 console.log(pass ? '=> 通过' : '=> 失败')
 process.exit(pass ? 0 : 1)
