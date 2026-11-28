@@ -125,10 +125,9 @@ func runWorker(uuid string, paths sessionPaths) error {
 	if err := setSubreaper(); err != nil {
 		log.Printf("setSubreaper 失败（已孤儿化的任务可能无法回收）: %v", err)
 	}
-	for _, path := range []string{paths.socketDir, paths.histDir} {
-		if err := os.MkdirAll(path, 0o700); err != nil {
-			return err
-		}
+	// history/ 目录由录制写盘路径按需创建（spec 011），worker 启动只依赖 socket 目录。
+	if err := os.MkdirAll(paths.socketDir, 0o700); err != nil {
+		return err
 	}
 
 	w := &workerHost{id: uuid, paths: paths, config: config, cmd: command, done: make(chan struct{})}

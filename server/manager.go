@@ -63,8 +63,7 @@ type manager struct {
 	sessions   map[string]*workerHandle
 	creating   map[string]struct{} // worker 就绪前预占的名称
 	pendingIDs map[string]struct{} // Web create owns admission until it completes
-	histDir    string
-	workersDir string // socket 与 worker 日志的所在目录（0700）
+	workersDir string              // socket 与 worker 日志的所在目录（0700）
 	regPath    string
 	registry   map[string]regEntry
 	exePath    string
@@ -92,7 +91,6 @@ func newManager(launch launchMode) (*manager, error) {
 		sessions:     map[string]*workerHandle{},
 		creating:     map[string]struct{}{},
 		pendingIDs:   map[string]struct{}{},
-		histDir:      filepath.Join(base, "history"),
 		workersDir:   filepath.Join(base, "workers"),
 		regPath:      filepath.Join(base, "sessions.json"),
 		registry:     map[string]regEntry{},
@@ -101,10 +99,10 @@ func newManager(launch launchMode) (*manager, error) {
 		settingsPath: filepath.Join(base, "settings.json"),
 		orderPath:    filepath.Join(base, "order.json"),
 	}
-	for _, d := range []string{m.histDir, m.workersDir} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			return nil, err
-		}
+	// history/ 目录不再在启动路径创建（spec 011）：它由录制写盘路径按需创建，
+	// 目录异常只降级录制，不阻断服务启动。
+	if err := os.MkdirAll(m.workersDir, 0o700); err != nil {
+		return nil, err
 	}
 	if err := m.loadRegistry(); err != nil {
 		return nil, err

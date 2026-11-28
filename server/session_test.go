@@ -39,32 +39,25 @@ func TestSessionConcurrentOutputResizeAndFinish(t *testing.T) {
 		return grid
 	}
 	dir := t.TempDir()
-	raw, err := os.Create(filepath.Join(dir, "recording.log"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	meta, err := os.Create(filepath.Join(dir, "recording.meta"))
-	if err != nil {
-		raw.Close()
-		t.Fatal(err)
-	}
 	s := &session{
 		ptmx: master, grid: newGrid(), shadow: newGrid(),
 		curCols: gridCols, curRows: gridRows,
 		queryQueue: make(chan []byte, queryQueueSize),
+		viewers:    make(map[*viewer]struct{}),
 		done:       make(chan struct{}),
-		rec: &recording{
-			queue:     make(chan recordingEvent, recordingQueueSize),
-			done:      make(chan struct{}),
-			finalDims: viewerDims{Cols: gridCols, Rows: gridRows},
-		},
 	}
-	go s.rec.write(raw, meta, time.Now(), viewerDims{Cols: gridCols, Rows: gridRows}, "", "")
+	s.rec = newRecording(s.id, dir, defaultSnapshotSchedule, s.captureSnapshot)
+	defer s.grid.Close()
+	defer s.shadow.Close()
 	s.resize(91, 31)
 	size, err := pty.GetsizeFull(master)
 	if err != nil || size.Cols != 91 || size.Rows != 31 {
 		t.Errorf("PTY 初始 resize = %v, err=%v", size, err)
 	}
+
+	// finish 前同步写入唯一标记：无论并发窗口如何交错，退出必落盘必须保住它。
+	beforeFinish := []byte("beforeFinish-mark-7q3z")
+	s.handleOutput(beforeFinish)
 
 	var routines sync.WaitGroup
 	ready := make(chan struct{}, 4)
@@ -104,11 +97,19 @@ func TestSessionConcurrentOutputResizeAndFinish(t *testing.T) {
 	if cols, rows := s.currentDims(); cols != 0 || rows != 0 {
 		t.Errorf("关闭后仍返回网格尺寸 %dx%d", cols, rows)
 	}
+	// finish 返回后写入可区分的 afterFinish 标记：冻结切点（及销毁后的 nil 网格）
+	// 必须拒收，归档不得包含它。
+	afterFinish := []byte("afterFinish-mark-9k4w")
 	s.resize(80, 24)
-	s.handleOutput(batch)
-	data, err := os.ReadFile(raw.Name())
-	if err != nil || !bytes.Contains(data, batch) {
-		t.Errorf("录制未保存关闭前的输出，err=%v", err)
+	s.handleOutput(afterFinish)
+
+	vt := readArchive(t, dir, s.id, ".vt.gz")
+	txt := readArchive(t, dir, s.id, ".txt.gz")
+	if !bytes.Contains(vt, beforeFinish) || !bytes.Contains(txt, beforeFinish) {
+		t.Error("两份归档均未包含 finish 前的唯一标记")
+	}
+	if bytes.Contains(vt, afterFinish) || bytes.Contains(txt, afterFinish) {
+		t.Error("归档包含了 finish 之后的写入")
 	}
 }
 
@@ -130,7 +131,7 @@ func TestViewerReplayAndResizeOrder(t *testing.T) {
 	}
 	s := &session{
 		ptmx: master, grid: newGrid(), shadow: newGrid(), curCols: gridCols, curRows: gridRows,
-		viewers: make(map[*viewer]struct{}), rec: &recording{queue: make(chan recordingEvent, 8)},
+		viewers: make(map[*viewer]struct{}),
 	}
 	worker, client := net.Pipe()
 	_ = client.SetDeadline(time.Now().Add(3 * time.Second))

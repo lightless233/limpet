@@ -4,6 +4,7 @@ package main
 // 本文件运行在 worker 进程里（`limpet-server worker <uuid>`），进程退出即会话终结。
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,7 +65,8 @@ func (v *viewer) closeWith(code int, reason string) {
 	close(v.done)
 }
 
-// sessionPaths 是 worker 需要的文件系统位置。
+// sessionPaths 是 worker 需要的文件系统位置。histDir 不在启动时创建：
+// 由录制写盘路径按需 MkdirAll，目录异常只降级录制（spec 011）。
 type sessionPaths struct {
 	histDir      string
 	socketDir    string
@@ -83,6 +85,7 @@ type session struct {
 	grid       *libghostty.Terminal // 真实网格：吃全量原始字节（备用屏也进）
 	shadow     *libghostty.Terminal // 影子网格：只吃主屏阶段字节，供全屏程序运行中重接还原主屏
 	gridMu     sync.Mutex           // 同时保护 grid/shadow 的访问与 fedBytes 的更新
+	gridFrozen bool                 // guarded by gridMu；置位后写网格的操作一律拒收（spec 011 退出采集切点）
 	altf       altFilter
 	scrollback int // guarded by gridMu
 
@@ -134,7 +137,8 @@ func startSession(paths sessionPaths, id string, config *workerConfig, first *vi
 		s.viewerWG.Add(1)
 	}
 
-	var recordingFiles []*os.File
+	// 启动路径不再预创建任何历史文件（spec 011）：快照由录制协程按需落盘，
+	// 启动失败的会话不会遗留空文件；失败原因仍经 reportStartFailure 回报握手。
 	defer func() {
 		if err == nil {
 			return
@@ -142,22 +146,7 @@ func startSession(paths sessionPaths, id string, config *workerConfig, first *vi
 		if reportStartFailure != nil {
 			reportStartFailure(err)
 		}
-		for _, file := range recordingFiles {
-			_ = file.Close()
-			_ = os.Remove(file.Name())
-		}
 	}()
-	lf, err := os.OpenFile(filepath.Join(paths.histDir, id+".log"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	recordingFiles = append(recordingFiles, lf)
-	mf, err := os.OpenFile(filepath.Join(paths.histDir, id+".meta"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	recordingFiles = append(recordingFiles, mf)
-
 	s.scrollback, err = readScrollback(paths.settingsPath)
 	if err != nil {
 		log.Printf("读取 worker %s 的回滚设置失败，采用默认值: %v", id, err)
@@ -194,11 +183,9 @@ func startSession(paths sessionPaths, id string, config *workerConfig, first *vi
 		return nil, fmt.Errorf("启动 %s 失败: %w", filepath.Base(argv[0]), err)
 	}
 	s.cmd, s.ptmx = cmd, ptmx
-	s.rec = &recording{
-		queue: make(chan recordingEvent, recordingQueueSize),
-		done:  make(chan struct{}), finalDims: dims,
-	}
-	go s.rec.write(lf, mf, s.createdAt, dims, cwd, fmt.Sprintf("/proc/%d/cwd", cmd.Process.Pid))
+	// 录制在 PTY 启动成功后才建立：检查点按稳态快照调度落盘，退出前由 finish
+	// 调 close() 完成最终落盘。
+	s.rec = newRecording(id, paths.histDir, defaultSnapshotSchedule, s.captureSnapshot)
 	go s.writeQueryReplies()
 	go s.run()
 	return s, nil
@@ -209,7 +196,7 @@ func startSession(paths sessionPaths, id string, config *workerConfig, first *vi
 func (s *session) syncScrollback(path string, expected *int) error {
 	s.gridMu.Lock()
 	defer s.gridMu.Unlock()
-	if s.ending.Load() || s.grid == nil || s.shadow == nil {
+	if s.ending.Load() || s.grid == nil || s.shadow == nil || s.gridFrozen {
 		return errors.New("会话正在结束")
 	}
 	lines, err := readScrollback(path)
@@ -237,6 +224,9 @@ func (s *session) syncScrollback(path string, expected *int) error {
 		}
 	}
 	s.scrollback = lines
+	if s.fedBytes.Load() > 0 {
+		s.rec.markDirty()
+	}
 	return nil
 }
 
@@ -365,16 +355,15 @@ func (s *session) readLoop() {
 	}
 }
 
-// handleOutput：喂双网格 → 录制 → 广播给所有 viewer（各自有界队列，满则仅丢弃该 viewer）。
+// handleOutput：喂双网格 → 脏标记 → 广播给所有 viewer（各自有界队列，满则仅丢弃该 viewer）。
 func (s *session) handleOutput(batch []byte) {
-	at := time.Now().UnixMilli()
 	// 真实网格吃全量；影子网格只吃主屏段（过滤器切分）。
 	// fedBytes 必须在临界区内更新：重建的切点取自它，若在解锁后写，
 	// 重建可能读到旧值——刚喂入的字节「在重建画面里 + 又被实时流重发」
 	// （验收 15 实测抓到过：5 行重复）。
 	s.gridMu.Lock()
 	defer s.gridMu.Unlock()
-	if s.grid == nil {
+	if s.grid == nil || s.gridFrozen {
 		return
 	}
 	start := s.fedBytes.Load()
@@ -386,7 +375,7 @@ func (s *session) handleOutput(batch []byte) {
 		feedGround(s.shadow, sg.data)
 	}
 	s.fedBytes.Store(start + int64(len(batch)))
-	s.rec.enqueue(viewerDims{Cols: s.curCols, Rows: s.curRows}, batch, at)
+	s.rec.markDirty()
 
 	// 广播：只送各 viewer 切点之后的字节（切点之前的已在各自重建画面里）。
 	// 积压按字节计（queueBytes），槽数只是碎块突发的余量：PTY 的一批可能只有几十字节
@@ -429,7 +418,7 @@ func (s *session) handleOutput(batch []byte) {
 func (s *session) resize(cols, rows uint16) {
 	s.gridMu.Lock()
 	defer s.gridMu.Unlock()
-	if s.ending.Load() || s.grid == nil || (s.curCols == cols && s.curRows == rows) {
+	if s.ending.Load() || s.grid == nil || s.gridFrozen || (s.curCols == cols && s.curRows == rows) {
 		return
 	}
 	if err := setSessionPTYSize(s.ptmx, cols, rows); err != nil {
@@ -439,7 +428,9 @@ func (s *session) resize(cols, rows uint16) {
 	_ = s.grid.Resize(cols, rows, 0, 0)
 	_ = s.shadow.Resize(cols, rows, 0, 0)
 	s.curCols, s.curRows = cols, rows
-	s.rec.enqueue(viewerDims{Cols: cols, Rows: rows}, nil, 0)
+	if s.fedBytes.Load() > 0 {
+		s.rec.markDirty()
+	}
 	// 播放切点与 VT 入队同受 gridMu 保护，保证前后两侧的字节不会越过尺寸事件。
 	s.viewersMu.Lock()
 	defer s.viewersMu.Unlock()
@@ -618,15 +609,55 @@ func (s *session) finish(end exitMsg) {
 		<-flushed
 	}
 
+	// 建立明确的最终采集切点：此后 handleOutput / resize / syncScrollback 一律
+	// 拒收（快照采集 captureSnapshot 不受影响）。先释放锁再等最终落盘，
+	// 采集回调需要短暂进入 gridMu，绝不能在持锁状态下等待。
+	s.gridMu.Lock()
+	s.gridFrozen = true
+	s.gridMu.Unlock()
+
+	// 在销毁网格之前等录制协程完成退出前的最终落盘（收到 stop 即做最后一次
+	// 同步采集与写盘），保证关闭窗口前的所有输出都进入归档。
+	s.rec.close()
+
 	s.gridMu.Lock()
 	s.grid.Close()
 	s.shadow.Close()
 	s.grid, s.shadow = nil, nil
-	close(s.rec.queue)
 	close(s.queryQueue)
 	s.gridMu.Unlock()
-	<-s.rec.done
 	close(s.done)
+}
+
+// captureSnapshot 在 gridMu 临界区内导出归档快照载荷并立即取走字节切片（压缩与
+// 写盘由录制协程在锁外完成）。expectedGen 是调度循环锁外看到的脏代数：周期防抖
+// 到期（非 final）时若锁外读之后、拿锁之前又有新输出（dirtyGen > expectedGen），
+// 跳过本次格式化并返回最新代数，由调度循环顺延防抖；final（maxInterval 到期或
+// 退出最终落盘）直接采集最新状态。不受 gridFrozen 拦截——退出切点后的最终采集
+// 依赖它。
+func (s *session) captureSnapshot(expectedGen uint64, final bool) captureResult {
+	s.gridMu.Lock()
+	defer s.gridMu.Unlock()
+	if s.grid == nil {
+		return captureResult{gen: s.rec.dirtyGen.Load()}
+	}
+	if s.fedBytes.Load() == 0 {
+		// 全程零输出的会话不产生任何历史文件。
+		return captureResult{gen: s.rec.dirtyGen.Load()}
+	}
+	cur := s.rec.dirtyGen.Load()
+	if !final && cur > expectedGen {
+		return captureResult{gen: cur, skipped: true}
+	}
+	vt, err := formatArchiveVT(s.grid, s.shadow)
+	if err != nil {
+		return captureResult{gen: cur, err: err}
+	}
+	plain, err := formatArchivePlain(s.grid, s.shadow)
+	if err != nil {
+		return captureResult{gen: cur, err: err}
+	}
+	return captureResult{vt: vt, plain: plain, gen: cur}
 }
 
 func (s *session) removeViewer(v *viewer) {
@@ -794,21 +825,106 @@ func feedGround(t *libghostty.Terminal, batch []byte) {
 	}
 }
 
-// formatVT 用全量 extras 把一台网格的当前屏（含其滚动历史）序列化为 VT。
-// 调色板除外：extras 里的 OSC 4 会把 libghostty 内置深色调色板下发进浏览器，
-// 覆盖前端深/浅色主题配好的 ANSI 16 色；老 worker 的快照仍带 OSC 4，
-// 由前端 parser 拦截兜底（见 TerminalView.vue）。
-func formatVT(t *libghostty.Terminal) ([]byte, error) {
+// formatVTExtras 把一台网格的当前屏（含其滚动历史）按指定 extras 序列化为 VT，
+// 经 Formatter.WriteTo 写进 Go 内存缓冲（规避 Format() 的 C 侧整份分配与
+// C.int 长度上限）。
+func formatVTExtras(t *libghostty.Terminal, extras libghostty.FormatterExtras) ([]byte, error) {
 	f, err := libghostty.NewFormatter(t,
 		libghostty.WithFormatterFormat(libghostty.FormatterFormatVT),
-		libghostty.WithFormatterExtras(libghostty.FormatterExtrasAll &^ libghostty.FormatterExtraPalette),
+		libghostty.WithFormatterExtras(extras),
 	)
 	if err != nil {
 		return nil, err
 	}
-	out, err := f.Format()
-	f.Close()
-	return out, err
+	defer f.Close()
+	var buf bytes.Buffer
+	if _, err := f.WriteTo(&buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// formatVT 用全量 extras 序列化为 VT。调色板除外：extras 里的 OSC 4 会把
+// libghostty 内置深色调色板下发进浏览器，覆盖前端深/浅色主题配好的 ANSI 16 色；
+// 老 worker 的快照仍带 OSC 4，由前端 parser 拦截兜底（见 TerminalView.vue）。
+func formatVT(t *libghostty.Terminal) ([]byte, error) {
+	return formatVTExtras(t, libghostty.FormatterExtrasAll&^libghostty.FormatterExtraPalette)
+}
+
+// formatPlain 输出无转义序列的 UTF-8 纯文本：裁去行尾空白、还原软折行为完整
+// 逻辑行，供 zgrep 直接检索与阅读。
+func formatPlain(t *libghostty.Terminal) ([]byte, error) {
+	f, err := libghostty.NewFormatter(t,
+		libghostty.WithFormatterFormat(libghostty.FormatterFormatPlain),
+		libghostty.WithFormatterTrim(true),
+		libghostty.WithFormatterUnwrap(true),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var buf bytes.Buffer
+	if _, err := f.WriteTo(&buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// formatArchiveVT 导出归档 VT 快照（spec 011 §1.2）。备用屏激活时先以无 extras 的
+// 主屏段（影子网格）归档主屏文本与每格样式——从源头避免主屏的 DECSTBM 滚动区、
+// 终端模式、超链接或字符集越过切屏点泄漏到备用屏——再以 \x1b[0m 清掉末尾单元格
+// SGR 属性并显式切入备用屏，最后用完整 formatVT 还原备用屏。
+func formatArchiveVT(grid, shadow *libghostty.Terminal) ([]byte, error) {
+	screen, err := grid.ActiveScreen()
+	if err != nil {
+		return nil, err
+	}
+	if screen != libghostty.ScreenAlternate {
+		return formatVT(grid)
+	}
+	main, err := formatVTExtras(shadow, libghostty.FormatterExtrasNone)
+	if err != nil {
+		return nil, err
+	}
+	alt, err := formatVT(grid)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, len(main)+len(alt)+len("\x1b[0m\x1b[?1049h"))
+	out = append(out, main...)
+	out = append(out, "\x1b[0m\x1b[?1049h"...)
+	return append(out, alt...), nil
+}
+
+// formatArchivePlain 导出归档纯文本（spec 011 §1.2）。备用屏激活时合并主屏与
+// 备用屏文本：一方为空直接取另一方；双方均非空且首尾都无换行时才补单个换行，
+// 既保证内容分界清晰，又不额外制造重复空行。
+func formatArchivePlain(grid, shadow *libghostty.Terminal) ([]byte, error) {
+	screen, err := grid.ActiveScreen()
+	if err != nil {
+		return nil, err
+	}
+	if screen != libghostty.ScreenAlternate {
+		return formatPlain(grid)
+	}
+	sh, err := formatPlain(shadow)
+	if err != nil {
+		return nil, err
+	}
+	rt, err := formatPlain(grid)
+	if err != nil {
+		return nil, err
+	}
+	if len(sh) == 0 {
+		return rt, nil
+	}
+	if len(rt) == 0 {
+		return sh, nil
+	}
+	if !bytes.HasSuffix(sh, []byte("\n")) && !bytes.HasPrefix(rt, []byte("\n")) {
+		sh = append(sh, '\n')
+	}
+	return append(sh, rt...), nil
 }
 
 // mustJSON 序列化协议载荷；失败视为编程错误（panic 合理）。

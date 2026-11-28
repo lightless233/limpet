@@ -407,7 +407,8 @@ func TestCLIWorkerGate(t *testing.T) {
 				_ = fc.close()
 			}
 			waitWorkerSocketGone(t, socket, firstViewerWait+time.Second)
-			for _, ext := range []string{".log", ".meta"} {
+			// spec 011：启动前终止 / 失败退出不遗留任何历史文件（也不再预创建）。
+			for _, ext := range []string{".log", ".meta", ".vt.gz", ".txt.gz"} {
 				if _, err := os.Stat(filepath.Join(paths.histDir, id+ext)); !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("启动前退出后遗留 %s: %v", ext, err)
 				}
@@ -420,12 +421,18 @@ func TestCLIWorkerOutputAndExit(t *testing.T) {
 	for _, tc := range []struct {
 		name, script, out string
 		code              int
+		// archive 是归档快照（.vt.gz 与 .txt.gz）里应出现的可见文本。
+		// 零输出用例（noArchive）退出后不得遗留任何历史文件。
+		noArchive bool
+		archive   []string
 	}{
-		{"exit0", "printf done", "done", 0},
-		{"exit42", "printf done; exit 42", "done", 42},
-		{"signal", "printf done; kill -TERM $$", "done", 128 + int(syscall.SIGTERM)},
-		{"orphan", `setsid /bin/sh -c 'trap "" HUP TERM; : > ready; exec sleep 25' & while [ ! -f ready ]; do sleep .01; done; printf done; exit 42`, "done", 42},
-		{"query", "stty raw -echo; stty size; printf '\\033[6n'; x=$(dd bs=1 count=6 2>/dev/null); printf '<%s>' \"$x\"", "<\x1b[7;9R>", 0},
+		{"exit0", "printf done", "done", 0, false, []string{"done"}},
+		{"exit42", "printf done; exit 42", "done", 42, false, []string{"done"}},
+		{"signal", "printf done; kill -TERM $$", "done", 128 + int(syscall.SIGTERM), false, []string{"done"}},
+		{"orphan", `setsid /bin/sh -c 'trap "" HUP TERM; : > ready; exec sleep 25' & while [ ! -f ready ]; do sleep .01; done; printf done; exit 42`, "done", 42, false, []string{"done"}},
+		// \x1b[7;9R 会被终端解析消费，实时流断言原始字节，归档只含可见结果。
+		{"query", "stty raw -echo; stty size; printf '\\033[6n'; x=$(dd bs=1 count=6 2>/dev/null); printf '<%s>' \"$x\"", "<\x1b[7;9R>", 0, false, []string{"<>", "40 140"}},
+		{"noout", "true", "", 0, true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -436,8 +443,13 @@ func TestCLIWorkerOutputAndExit(t *testing.T) {
 			}
 			defer fc.close()
 			_ = fc.c.SetReadDeadline(time.Now().Add(5 * time.Second))
-			if kind, _, err := fc.readFrame(); err != nil || kind != ftReady {
+			kind, body, err := fc.readFrame()
+			if err != nil || kind != ftReady {
 				t.Fatalf("start 后首帧 = %v, %v", kind, err)
+			}
+			// 初始尺寸经 ftReady 帧校验（spec 011 后不再有 .meta 的 S 记录）。
+			if _, dims, ok := decodeResize(body); !ok || dims != (viewerDims{Cols: 140, Rows: 40}) {
+				t.Fatalf("ready 尺寸 = %q", body)
 			}
 
 			var output strings.Builder
@@ -471,9 +483,32 @@ func TestCLIWorkerOutputAndExit(t *testing.T) {
 				t.Fatalf("输出 = %q，期待 %q", output.String(), tc.out)
 			}
 			waitWorkerSocketGone(t, socket, 3*time.Second)
-			meta, err := os.ReadFile(filepath.Join(paths.histDir, id+".meta"))
-			if err != nil || !strings.Contains(string(meta), "S\t0\t140x40\n") {
-				t.Fatalf("录制初始尺寸 = %q，%v", meta, err)
+			// socket 已消失：退出必落盘已完成（或确认零输出不落盘），冷读取归档核验。
+			if tc.noArchive {
+				for _, ext := range []string{".log", ".meta", ".vt.gz", ".txt.gz"} {
+					if _, err := os.Stat(filepath.Join(paths.histDir, id+ext)); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("零输出会话遗留 %s: %v", ext, err)
+					}
+				}
+			} else {
+				txt := readArchive(t, paths.histDir, id, ".txt.gz")
+				if strings.ContainsRune(string(txt), '\x1b') {
+					t.Errorf("纯文本快照含转义序列: %q", txt)
+				}
+				vt := readArchive(t, paths.histDir, id, ".vt.gz")
+				if strings.Contains(string(vt), "\x1b]4;") {
+					t.Error("VT 快照含 OSC 4 调色板")
+				}
+				for _, want := range tc.archive {
+					if !strings.Contains(string(txt), want) || !strings.Contains(string(vt), want) {
+						t.Errorf("归档缺少可见内容 %q：txt=%q", want, txt)
+					}
+				}
+			}
+			for _, ext := range []string{".log", ".meta"} {
+				if _, err := os.Stat(filepath.Join(paths.histDir, id+ext)); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("会话退出后遗留 %s: %v", ext, err)
+				}
 			}
 			if _, _, err := fc.readFrame(); !errors.Is(err, io.EOF) {
 				t.Fatalf("EXIT 后 socket 应关闭，收到 %v", err)
