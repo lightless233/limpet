@@ -44,7 +44,7 @@ U1（重构 server/recording.go 与 server/session.go 为双格式 gzip 稳态�
      - `newManager`（`server/manager.go`）与 `runWorker`（`server/workerapp.go`）中不再因为 `histDir` `MkdirAll` 失败而终止启动；`histDir` 目录创建改由录制写盘路径按需执行；
      - `startSession`（`server/session.go`）中移除提前创建 `<id>.log` 与 `<id>.meta` 的 `recordingFiles` 清理逻辑，**务必保留失败 `defer` 中的 `reportStartFailure(err)` 回调**，确保启动失败仍正确回报握手错误原因；在 PTY 启动成功后初始化并启动 `s.rec`；
      - `handleOutput` 在 `s.gridMu` 内喂完网格更新 `fedBytes` 后调用 `s.rec.markDirty()`；`resize` 与 `syncScrollback`（仅当 `lines != s.scrollback` 时）在 `s.gridMu` 内且 `s.fedBytes.Load() > 0` 时调用 `s.rec.markDirty()`；
-     - `session` 新增受 `s.gridMu` 保护的 `gridFrozen bool`：在 `handleOutput`、`resize`、`syncScrollback` 与 `captureSnapshot` 的 `s.gridMu` 检查处统一判断 `if s.grid == nil || s.gridFrozen { return }`；
+     - `session` 新增受 `s.gridMu` 保护的 `gridFrozen bool`：仅在会修改网格的 `handleOutput`、`resize`、`syncScrollback` 的 `s.gridMu` 检查处判断 `if s.grid == nil || s.gridFrozen { return }`；`captureSnapshot` **不**受 `gridFrozen` 拦截（只检查 `s.grid != nil && s.fedBytes.Load() > 0`），以便 `s.rec.close()` 在冻结后完成最终采集；
      - `finish` 严格按顺序执行：排空 `viewerWG` → 获取 `s.gridMu` 置 `s.gridFrozen = true` 建立最终采集切点并释放锁 → 调用 `s.rec.close()` 等待最终落盘完成 → 获取 `s.gridMu` `Close()` 并置空 `s.grid`/`s.shadow`、关闭 `s.queryQueue` → `close(s.done)`。
   4. **更新既有单测并补齐新单测（`server/recording_test.go`、`server/session_test.go`、`server/workerapp_test.go`）**：
      - 更新 `server/session_test.go`：

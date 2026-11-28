@@ -77,7 +77,7 @@
    - 下次周期检查点触发时刻为 **`max(min(lastWake+settleDelay, dirtySince+maxInterval), earliestAllowed)`**——因此当写入较慢或前一次失败时，`minInterval` 优先于 `maxInterval` 生效，绝不忙等重试；
    - `flushOnce()` 完成后（无论成功还是失败）记录 `lastAttempt = time.Now()`，并立刻重读 `cur := dirtyGen.Load()`：若 `cur == flushedGen` 则清零脏时间戳回归空闲；若 `cur != flushedGen`（写盘期间有新输出到达，或本次写盘失败），重设 `dirtySince = lastAttempt`、`lastWake = lastAttempt` 与 `lastSeenGen = cur`，继续排入下一轮调度。
 3. **锁粒度与 `scrollback=0` 体积边界**：
-   - `capture` 回调短持 `s.gridMu`：检查 `s.grid != nil && s.fedBytes.Load() > 0`，读取 `capturedGen := r.dirtyGen.Load()`，调用 `formatSessionVT` 与 `formatSessionPlain` 拿到 Go 字节切片后**立即释放 `s.gridMu`**；
+   - `capture` 回调短持 `s.gridMu`：检查 `s.grid != nil && s.fedBytes.Load() > 0`，读取 `capturedGen := r.dirtyGen.Load()`，调用 `formatArchiveVT` 与 `formatArchivePlain` 拿到 Go 字节切片后**立即释放 `s.gridMu`**；
    - `gzip` 压缩与两次 `atomicWrite` **全部在 `s.gridMu` 之外执行**，绝不因磁盘抖动阻塞 PTY 读取、resize 或 viewer 广播；
    - **大回滚边界说明**：在 Spec 009 下若将 `scrollback` 设为 `0`（无上限）或超大行数，每次全网格导出的 `gridMu` 持有耗时、Go 内存峰值、压缩落盘体积及退出收尾耗时都会随可见滚动历史线性增长；且 `POST /api/term/{id}/close`（`stopWorkerAndWait`）等待 worker socket 消失的固定预算为 `killGrace + reapAfterKill + frameBudget + exitWriteBudget + 1s`（约 `7.5s`），极端大历史导致最终落盘超过该预算时，HTTP `/close` 可能先行返回 `503`，worker 仍会在后台完成最终落盘后退出。
 4. **失败隔离与退避**：
