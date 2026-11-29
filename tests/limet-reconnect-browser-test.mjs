@@ -264,6 +264,7 @@ try {
   has('重连没有向 Shell 重放输入（MARK-1 仍恰好 1 次）', (await markCount('MARK-1', 1)) === 1)
   await typeLine(markLine('MARK-2'))
   has('接回后可以继续输入（MARK-2 到达 Shell）', (await markCount('MARK-2', 1)) === 1)
+  has('MARK-2 执行后复核 MARK-1 仍恰好 1 次', (await markCount('MARK-1', 1)) === 1)
 
   // ---- S3 ----
   console.log('S3 网络闪断与旧核对结果')

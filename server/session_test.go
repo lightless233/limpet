@@ -40,6 +40,7 @@ func TestSessionConcurrentOutputResizeAndFinish(t *testing.T) {
 	}
 	dir := t.TempDir()
 	s := &session{
+		id:   newID(),
 		ptmx: master, grid: newGrid(), shadow: newGrid(),
 		curCols: gridCols, curRows: gridRows,
 		queryQueue: make(chan []byte, queryQueueSize),

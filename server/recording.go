@@ -203,12 +203,12 @@ func (r *recording) flushOnce(expectedGen uint64, final bool) {
 	if r.testHookPostCapture != nil {
 		r.testHookPostCapture()
 	}
-	r.lastAttempt = time.Now()
 	if res.err != nil {
 		log.Printf("录制会话 %s 采集快照失败: %v", r.id, res.err)
 	} else if r.writeFiles(res) {
 		r.flushedGen.Store(res.gen)
 	}
+	r.lastAttempt = time.Now()
 	cur := r.dirtyGen.Load()
 	if cur == r.flushedGen.Load() {
 		r.dirtySince, r.lastWake = time.Time{}, time.Time{}
