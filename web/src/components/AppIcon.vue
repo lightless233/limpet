@@ -12,6 +12,8 @@ const paths = {
   minus: 'M5 12h14',
   bottom: 'm6 12 6 6 6-6M12 18V4M5 21h14',
   composer: 'M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H9l-5 3v-3a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm3 4h10m-10 4h7',
+  selection: 'M4 8V5h16v3M12 5v14m-3 0h6M4 13v6h3m10 0h3v-6',
+  enter: 'M20 5v8a2 2 0 0 1-2 2H5m5-5-5 5 5 5',
   refresh: 'M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5',
   activity: 'M12 3a9 9 0 1 1-9 9',
   check: 'm5 12 4 4L19 6',

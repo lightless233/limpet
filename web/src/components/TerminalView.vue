@@ -44,6 +44,14 @@ import '@xterm/xterm/css/xterm.css'
 import { groupSessions, MAX_SCROLLBACK, type ScrollbackResult, type SessionItem, type SessionOrder } from '../sessions'
 import { visibleStatus, type SessionStatus as SessionStatusFields } from '../attention'
 import { harnessInput } from '../harness-input'
+import {
+  INPUT_SENTINEL, MAX_FONT_SIZE, MIN_FONT_SIZE, canCommitComposition, canStartPinch, clampFontSize, inputText,
+  multilinePaste, navigationInput, pinchFontSize, readStoredFontSize, stickyControl, syncInput,
+} from '../mobile-input'
+import {
+  expandSelectionWindow, initialSelectionWindow, isTouchContextMenu, remainingSelectionRows, snapshotSelection,
+  type ContextGesture, type SelectionSnapshot, type SelectionWindow,
+} from '../terminal-selection'
 import { resolvedTheme, setThemeMode, themeMode, type ResolvedTheme, type ThemeMode } from '../theme'
 import AppIcon from './AppIcon.vue'
 import SessionStatus from './SessionStatus.vue'
@@ -81,6 +89,9 @@ const terminalHost = useTemplateRef('terminalHost')
 const rail = useTemplateRef('rail')
 const horizontalRange = ref(0)
 const composerInput = useTemplateRef('composerInput')
+const realtimeInput = useTemplateRef('realtimeInput')
+const selectionScroll = useTemplateRef('selectionScroll')
+const viewportAnchor = useTemplateRef<HTMLSpanElement[]>('viewportAnchor')
 const term = shallowRef<Terminal>()
 const fatalError = ref('')
 const scrollbackInput = useTemplateRef('scrollbackInput')
@@ -114,9 +125,14 @@ let connection: Connection | undefined
 const lockPreference = ref(localStorage.getItem('limpet.lock-width') === 'true')
 const supportsLockWidth = ref<boolean | null>(null)
 const lockedWidth = ref(false)
+const coarsePointer = matchMedia('(pointer: coarse)')
+const finePointerAvailable = matchMedia('(any-pointer: fine)')
 const defaultFontSize = matchMedia('(min-width: 768px)').matches ? 13 : 11
-const storedFontSize = Number(localStorage.getItem('limpet.font-size'))
-const fontSize = ref(Number.isInteger(storedFontSize) && storedFontSize >= 10 && storedFontSize <= 18 ? storedFontSize : defaultFontSize)
+const fontSize = ref(readStoredFontSize(localStorage.getItem('limpet.font-size'), defaultFontSize))
+const pinchLabel = ref(false)
+let pinching: { ids: [number, number]; distance: number; size: number; pastDeadZone: boolean } | undefined
+let pendingFitAfterPinch = false
+let pinchLabelTimer = 0
 const viewportHeight = ref<number>()
 const viewportTop = ref(0)
 
@@ -163,9 +179,11 @@ let reconnectTimer = 0
 let watchdog = 0
 let lastMsgAt = 0
 let unmounted = false
+let selectionOverlappedReconnect = false
 
 onMounted(() => {
   window.addEventListener('online', reconnectNow)
+  document.addEventListener('keydown', selectionEscape)
   document.addEventListener('visibilitychange', reconnectNow)
   window.visualViewport?.addEventListener('resize', syncViewport)
   window.visualViewport?.addEventListener('scroll', syncViewport)
@@ -177,11 +195,14 @@ onMounted(() => {
 onBeforeUnmount(() => {
   unmounted = true
   window.removeEventListener('online', reconnectNow)
+  document.removeEventListener('keydown', selectionEscape)
   document.removeEventListener('visibilitychange', reconnectNow)
   window.visualViewport?.removeEventListener('resize', syncViewport)
   window.visualViewport?.removeEventListener('scroll', syncViewport)
   clearTimeout(reconnectTimer)
   clearInterval(watchdog)
+  clearTimeout(compositionTimer)
+  closeSelection()
   disposeConnection()
 })
 
@@ -189,6 +210,8 @@ function disposeConnection() {
   gen++
   const previous = connection
   connection = undefined
+  endPinch(false)
+  resetRealtimeInput()
   if (previous) {
     previous.queue.length = 0
     cancelAnimationFrame(previous.fitFrame)
@@ -211,6 +234,8 @@ async function connect(confirmedScrollback?: number) {
   clearTimeout(reconnectTimer)
   reconnectTimer = 0
   waitingToReconnect = false
+  selectionOverlappedReconnect = selectionOpen.value ||
+    (status.value === 'reconnecting' && selectionOverlappedReconnect)
   disposeConnection()
   status.value = gen === 1 ? 'connecting' : 'reconnecting'
   fatalError.value = ''
@@ -269,11 +294,14 @@ async function connect(confirmedScrollback?: number) {
 // 4001 慢连接被丢弃、4002 心跳超时）先核对会话是否还在，再决定重连还是进入终态。
 async function onDisconnected(code: number) {
   if (unmounted) return
+  endPinch(false)
+  resetRealtimeInput()
   if (code === 1000) {
     status.value = 'ended'
     emit('refreshSessions', { silent: true })
     return
   }
+  selectionOverlappedReconnect = selectionOpen.value
   status.value = 'reconnecting'
   waitingToReconnect = true
   const my = gen
@@ -368,6 +396,12 @@ function drain(current: Connection) {
       current.resizing = true
       terminal.write('', () => {
         if (current.generation !== gen || term.value !== terminal) return
+        if (event === 'fit' && pinching) {
+          pendingFitAfterPinch = true
+          current.resizing = false
+          drain(current)
+          return
+        }
         try {
           if (event === 'fit') fitTerminal(terminal, current.fit)
           else terminal.resize(event.cols, event.rows)
@@ -424,7 +458,8 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
     terminal.unicode.activeVersion = '11'
     terminal.loadAddon(new WebLinksAddon())
     terminal.open(host)
-    const input = harnessInput(host.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea'), (bytes) => {
+    const textarea = host.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')!
+    const input = harnessInput(textarea, (bytes) => {
       if (connection === current) sendInput(encoder.encode(bytes))
     })
     current.stopInput = input.dispose
@@ -469,7 +504,7 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
       reportResize(current, terminal)
       terminal.onResize((size) => reportResize(current, size))
     }
-    observeLayout(current, terminal, host)
+    observeLayout(current, terminal, host, textarea)
     status.value = 'connected'
     drain(current)
   } catch (error) {
@@ -480,8 +515,10 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
   emit('refreshSessions', { silent: true })
   void nextTick(() => {
     const focus = document.activeElement
-    if (connection === current && status.value === 'connected' &&
-        focus !== composerInput.value && !focus?.closest('dialog[open], .terminal-popover, button[popovertarget]') &&
+    if (connection === current && status.value === 'connected' && !coarsePointer.matches &&
+        !selectionOpen.value && !selectionOverlappedReconnect &&
+        focus !== realtimeInput.value && focus !== composerInput.value &&
+        !focus?.closest('dialog[open], .terminal-popover, button[popovertarget]') &&
         !document.querySelector('.terminal-popover:popover-open')) {
       terminal.focus()
     }
@@ -531,6 +568,7 @@ async function submitScrollback() {
     if (result.failed > 0) details.push(`${result.failed} 个会话未同步`)
     scrollbackFeedback.value = details.length ? `已保存（${details.join('、')}）` : '已保存'
     if (connection && connection.scrollback !== result.scrollback && status.value !== 'ended') {
+      closeSelection()
       void connect(result.scrollback)
     }
   } catch (error) {
@@ -573,6 +611,7 @@ function failTerminal(error: unknown) {
   waitingToReconnect = false
   clearTimeout(reconnectTimer)
   reconnectTimer = 0
+  closeSelection()
   disposeConnection()
   fatalError.value = error instanceof Error ? error.message : String(error)
   status.value = 'error'
@@ -580,7 +619,7 @@ function failTerminal(error: unknown) {
 
 // 移动按键栏：以终端输入形式发送常用按键（charter 验收 3）。
 // 用 click 发送：横滑滚动按键栏的触摸手势不会误发按键；
-// 发送后把焦点还给终端。Ctrl 为粘性修饰键（spec 001）：
+// Ctrl 为粘性修饰键（spec 001）：
 // 点亮后下一个字母输入组合成控制字符，组合完成自动熄灭。
 const KEY_DEFS: { label: string; bytes: string }[] = [
   { label: 'Esc', bytes: '\x1b' },
@@ -597,12 +636,19 @@ const ctrlSticky = ref(false)
 
 function sendKey(bytes: string) {
   sendInput(encoder.encode(bytes))
-  term.value?.focus()
+  resetRealtimeInput()
+  if (!coarsePointer.matches && document.activeElement !== realtimeInput.value) term.value?.focus()
 }
 
 function toggleCtrl() {
   ctrlSticky.value = !ctrlSticky.value
-  term.value?.focus()
+  if (ctrlSticky.value && !composerOpen.value && !selectionOpen.value) {
+    realtimeInput.value?.focus({ preventScroll: true })
+  }
+}
+
+function keepRealtimeFocus(event: PointerEvent) {
+  if (event.isPrimary && event.button === 0 && document.activeElement === realtimeInput.value) event.preventDefault()
 }
 
 function syncViewport() {
@@ -614,14 +660,21 @@ function syncViewport() {
 }
 
 function scheduleFit(current: Connection) {
-  if (lockedWidth.value || current.fitFrame || !term.value) return
+  if (lockedWidth.value || !term.value) return
+  if (pinching) {
+    pendingFitAfterPinch = true
+    return
+  }
+  if (current.fitFrame) return
   current.fitFrame = requestAnimationFrame(() => {
     current.fitFrame = 0
-    if (connection === current) deliver(current, 'fit')
+    if (connection !== current) return
+    if (pinching) pendingFitAfterPinch = true
+    else deliver(current, 'fit')
   })
 }
 
-function observeLayout(current: Connection, terminal: Terminal, host: HTMLElement) {
+function observeLayout(current: Connection, terminal: Terminal, host: HTMLElement, textarea: HTMLTextAreaElement) {
   const frame = terminalFrame.value!
   const locked = lockedWidth.value
   const screen = host.querySelector<HTMLElement>('.xterm-screen')!
@@ -630,6 +683,29 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   let lastHeight = -1
   let lastWidth = -1
   const verticalBar = host.querySelector<HTMLElement>('.xterm-scrollable-element > .scrollbar.vertical')!
+  const { signal } = listeners
+  function syncTextarea() {
+    const coarse = coarsePointer.matches
+    textarea.readOnly = coarse
+    textarea.tabIndex = coarse ? -1 : 0
+    if (coarse) textarea.inputMode = 'none'
+    else textarea.removeAttribute('inputmode')
+  }
+  syncTextarea()
+  coarsePointer.addEventListener('change', syncTextarea, { signal })
+
+  let gesture: ContextGesture | undefined
+  host.addEventListener('pointerdown', (event) => {
+    gesture = event.pointerType ? { source: event.pointerType, time: performance.now() } : undefined
+  }, { capture: true, signal })
+  host.addEventListener('keydown', () => {
+    gesture = { source: 'keyboard', time: performance.now() }
+  }, { capture: true, signal })
+  host.addEventListener('contextmenu', (event) => {
+    if (!isTouchContextMenu(event, gesture, performance.now(), coarsePointer.matches, finePointerAvailable.matches)) return
+    event.preventDefault()
+    event.stopPropagation()
+  }, { capture: true, signal })
 
   const observer = new ResizeObserver(() => {
     if (connection !== current) return
@@ -669,12 +745,52 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   }
 
   let touch: { x: number; y: number; remaining: number; history?: boolean } | undefined
-  host.addEventListener('touchstart', (event) => {
-    const point = event.touches.length === 1 ? event.touches[0] : undefined
+  let pinchLocked = false
+  function frameTouches(event: TouchEvent) {
+    // targetTouches 以派发目标为界。两指可能落在 frame 内的不同 xterm 子元素上。
+    if (event.targetTouches.length === event.touches.length) return Array.from(event.targetTouches)
+    return Array.from(event.touches).filter((point) => frame.contains(point.target as Node))
+  }
+  const distance = (a: Touch, b: Touch) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)
+  frame.addEventListener('touchstart', (event) => {
+    const local = frameTouches(event)
+    if (local.length === 1) pinchLocked = false
+    const point = local.length === 1 && event.touches.length === 1 ? local[0] : undefined
     touch = point ? { x: point.clientX, y: point.clientY, remaining: 0 } : undefined
-  }, { passive: true, signal: listeners.signal })
-  host.addEventListener('touchmove', (event) => {
-    const point = event.touches.length === 1 ? event.touches[0] : undefined
+    if (!event.cancelable || pinchLocked || event.touches.length !== 2 || local.length !== 2) return
+    const first = local[0]!
+    const second = local[1]!
+    const startDist = distance(first, second)
+    if (!canStartPinch(startDist)) return
+    pinchLocked = true
+    pinching = { ids: [first.identifier, second.identifier], distance: startDist, size: fontSize.value, pastDeadZone: false }
+    clearTimeout(pinchLabelTimer)
+    pinchLabel.value = true
+  }, { passive: true, signal })
+  document.addEventListener('touchstart', (event) => {
+    if (pinching && event.touches.length > 2) endPinch()
+  }, { passive: true, signal })
+  frame.addEventListener('touchmove', (event) => {
+    const pinch = pinching
+    if (pinch) {
+      if (!event.cancelable) {
+        endPinch()
+        return
+      }
+      const local = frameTouches(event)
+      const first = local.find((point) => point.identifier === pinch.ids[0])
+      const second = local.find((point) => point.identifier === pinch.ids[1])
+      if (!first || !second || event.touches.length !== 2) {
+        endPinch()
+        return
+      }
+      event.preventDefault()
+      const currentDist = distance(first, second)
+      pinch.pastDeadZone ||= Math.abs(currentDist - pinch.distance) >= 8
+      applyFontSize(pinchFontSize(pinch.size, pinch.distance, currentDist, pinch.pastDeadZone))
+      return
+    }
+    const point = !pinchLocked && event.touches.length === 1 ? event.touches[0] : undefined
     if (!touch || !point || !event.cancelable || terminal.modes.mouseTrackingMode !== 'none') return
     const dy = touch.y - point.clientY
     if (touch.history === undefined) {
@@ -699,7 +815,21 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
       terminal.scrollLines(lines)
       touch.remaining -= lines * cellHeight
     }
-  }, { passive: false, signal: listeners.signal })
+  }, { passive: false, signal })
+  function endTouch(event: TouchEvent) {
+    touch = undefined
+    const local = frameTouches(event)
+    if (pinching && (event.type === 'touchcancel' ||
+        !pinching.ids.every((id) => local.some((point) => point.identifier === id)))) endPinch()
+    if (!local.length) pinchLocked = false
+  }
+  frame.addEventListener('touchend', endTouch, { passive: true, signal })
+  frame.addEventListener('touchcancel', endTouch, { passive: true, signal })
+  function preventGesture(event: Event) {
+    if (event.cancelable) event.preventDefault()
+  }
+  frame.addEventListener('gesturestart', preventGesture, { passive: false, signal })
+  frame.addEventListener('gesturechange', preventGesture, { passive: false, signal })
 
   current.stopLayout = () => {
     observer.disconnect()
@@ -720,6 +850,10 @@ function panTerminal() {
 }
 
 function scrollToBottom() {
+  if (selectionScroll.value) {
+    selectionScroll.value.scrollTop = selectionScroll.value.scrollHeight
+    return
+  }
   term.value?.scrollToBottom()
   if (lockedWidth.value && terminalFrame.value) {
     terminalFrame.value.scrollTop = terminalFrame.value.scrollHeight
@@ -730,26 +864,48 @@ function toggleLockWidth() {
   if (!supportsLockWidth.value || status.value !== 'connected') return
   lockPreference.value = !lockedWidth.value
   localStorage.setItem('limpet.lock-width', String(lockPreference.value))
+  closeSelection()
   void connect()
 }
 
+function applyFontSize(size: number) {
+  if (fontSize.value === size) return
+  fontSize.value = size
+  if (term.value) term.value.options.fontSize = size
+}
+
 function setFontSize(size?: number) {
-  fontSize.value = size ?? defaultFontSize
+  applyFontSize(size === undefined ? defaultFontSize : clampFontSize(size))
   if (size === undefined) localStorage.removeItem('limpet.font-size')
-  else localStorage.setItem('limpet.font-size', String(size))
-  if (term.value && connection) {
-    term.value.options.fontSize = fontSize.value
-    scheduleFit(connection)
+  else localStorage.setItem('limpet.font-size', String(fontSize.value))
+  if (connection) scheduleFit(connection)
+}
+
+function endPinch(settle = true) {
+  const gesture = pinching
+  pinching = undefined
+  clearTimeout(pinchLabelTimer)
+  const changed = gesture !== undefined && fontSize.value !== gesture.size
+  if (changed) localStorage.setItem('limpet.font-size', String(fontSize.value))
+  const needsFit = changed || pendingFitAfterPinch
+  pendingFitAfterPinch = false
+  if (settle && gesture) {
+    if (needsFit && connection) scheduleFit(connection)
+    pinchLabelTimer = window.setTimeout(() => { pinchLabel.value = false }, 500)
+  } else {
+    pinchLabel.value = false
   }
 }
 
 const composerOpen = ref(false)
 const draft = ref('')
 function toggleComposer() {
+  closeSelection()
+  resetRealtimeInput()
   composerOpen.value = !composerOpen.value
   void nextTick(() => {
     if (composerOpen.value) composerInput.value?.focus({ preventScroll: true })
-    else term.value?.focus()
+    else if (!coarsePointer.matches && !selectionOpen.value) term.value?.focus()
   })
 }
 
@@ -768,6 +924,235 @@ function composerEnter(e: KeyboardEvent) {
   if (e.shiftKey) return
   e.preventDefault()
   composerInput.value?.form?.requestSubmit()
+}
+
+let inputGen = 0
+let synced = ''
+let sentinel = false
+let composition: { gen: number; input: HTMLInputElement } | undefined
+let compositionTimer = 0
+
+function realtimeActive() {
+  return status.value === 'connected' && !composerOpen.value && !selectionOpen.value
+}
+
+function writeRealtimeMirror() {
+  const input = realtimeInput.value
+  if (!input) return
+  sentinel = !synced && document.activeElement === input && realtimeActive()
+  const value = sentinel ? INPUT_SENTINEL : synced
+  if (input.value !== value) input.value = value
+  if (sentinel) input.setSelectionRange(1, 1)
+}
+
+function resetRealtimeInput() {
+  inputGen++
+  synced = ''
+  sentinel = false
+  writeRealtimeMirror()
+}
+
+function syncRealtime(input: HTMLInputElement): boolean {
+  const text = inputText(input.value, sentinel, input.selectionEnd)
+  const baseline = syncInput(synced, text, realtimeActive(), (data) => sendInput(encoder.encode(data)))
+  if (baseline === null) {
+    resetRealtimeInput()
+    return false
+  }
+  synced = baseline
+  if (text && input.value !== text) {
+    const offset = input.value.slice(1) === text ? 1 : 0
+    const start = Math.max(0, (input.selectionStart ?? 0) - offset)
+    const end = Math.max(0, (input.selectionEnd ?? 0) - offset)
+    input.value = text
+    input.setSelectionRange(start, end)
+    sentinel = false
+  } else if (!text) {
+    writeRealtimeMirror()
+  } else {
+    sentinel = false
+  }
+  return true
+}
+
+function startComposition(event: CompositionEvent) {
+  const input = realtimeInput.value
+  if (!input || input !== event.currentTarget || !realtimeActive()) return
+  clearTimeout(compositionTimer)
+  composition = { gen: inputGen, input }
+}
+
+function endComposition(event: CompositionEvent) {
+  const started = composition
+  if (!started || started.input !== event.currentTarget) {
+    if (event.currentTarget === realtimeInput.value) writeRealtimeMirror()
+    return
+  }
+  clearTimeout(compositionTimer)
+  // 最后一次 input 可能紧跟在 compositionend 之后，合并到同一次提交。
+  compositionTimer = window.setTimeout(() => {
+    if (composition !== started) return
+    composition = undefined
+    if (started.input !== realtimeInput.value) return
+    if (canCommitComposition(started.gen, inputGen, realtimeActive())) syncRealtime(started.input)
+    else writeRealtimeMirror()
+  }, 0)
+}
+
+function realtimeBlur() {
+  if (composition?.input !== realtimeInput.value && !synced) writeRealtimeMirror()
+}
+
+function realtimeBeforeInput(event: InputEvent) {
+  const input = realtimeInput.value
+  if (!input || composition?.input === input || event.isComposing || !realtimeActive()) return
+  if (event.cancelable && event.inputType === 'deleteContentBackward' && sentinel && input.value === INPUT_SENTINEL) {
+    event.preventDefault()
+    if (!sendInput(Uint8Array.of(0x7f))) resetRealtimeInput()
+  }
+}
+
+function sendStickyControl(bytes: Uint8Array) {
+  sendInput(bytes)
+  ctrlSticky.value = false
+  resetRealtimeInput()
+}
+
+function realtimeEdit(event: InputEvent) {
+  const input = realtimeInput.value
+  if (!input || event.currentTarget !== input || event.isComposing || composition?.input === input) return
+  if (!realtimeActive()) {
+    resetRealtimeInput()
+    return
+  }
+  if (event.inputType.includes('Composition')) {
+    writeRealtimeMirror()
+    return
+  }
+  if (event.inputType === 'deleteContentBackward' && sentinel && !input.value) {
+    if (sendInput(Uint8Array.of(0x7f))) writeRealtimeMirror()
+    else resetRealtimeInput()
+    return
+  }
+  const control = ctrlSticky.value && event.inputType === 'insertText' && stickyControl(event.data ?? '')
+  if (control) sendStickyControl(control)
+  else syncRealtime(input)
+}
+
+function realtimePaste(event: ClipboardEvent) {
+  ctrlSticky.value = false
+  const text = event.clipboardData?.getData('text/plain')
+  if (text === undefined) return
+  const payload = multilinePaste(text, term.value?.modes.bracketedPasteMode ?? false)
+  if (payload === undefined) return
+  event.preventDefault()
+  sendInput(encoder.encode(payload))
+  resetRealtimeInput()
+}
+
+function submitRealtime() {
+  const input = realtimeInput.value
+  if (!input || !realtimeActive()) return
+  if (composition?.input === input) {
+    resetRealtimeInput()
+    return
+  }
+  if (!syncRealtime(input)) return
+  sendInput(Uint8Array.of(0x0d))
+  resetRealtimeInput()
+}
+
+function realtimeKey(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229 || composition?.input === event.currentTarget) return
+  if (event.ctrlKey || event.altKey || event.metaKey) return
+  if (event.key === 'Enter') {
+    if (!event.shiftKey) {
+      event.preventDefault()
+      submitRealtime()
+    } else if (props.activeHarness === 'agy' || props.activeHarness === 'codex') {
+      event.preventDefault()
+      sendInput(encoder.encode('\x1b[13;2u]'))
+      resetRealtimeInput()
+    } else {
+      // 单行框的隐式表单提交不应把 Shift+Enter 变成普通回车。
+      event.preventDefault()
+    }
+    return
+  }
+  const navigation = navigationInput(event)
+  if (navigation) {
+    event.preventDefault()
+    sendInput(encoder.encode(navigation))
+    resetRealtimeInput()
+    return
+  }
+  const control = ctrlSticky.value && stickyControl(event.key)
+  if (control) {
+    event.preventDefault()
+    sendStickyControl(control)
+  }
+}
+
+const selection = shallowRef<{ snapshot: SelectionSnapshot; window: SelectionWindow }>()
+const selectionOpen = computed(() => selection.value !== undefined)
+const selectionLines = computed(() => {
+  const view = selection.value
+  return view?.snapshot.lines.slice(view.window.start, view.window.end) ?? []
+})
+const selectionRemaining = computed(() => {
+  const view = selection.value
+  return view ? remainingSelectionRows(view.snapshot, view.window) : { before: 0, after: 0 }
+})
+
+function closeSelection() {
+  selection.value = undefined
+}
+
+async function toggleSelection() {
+  if (selectionOpen.value) {
+    closeSelection()
+    return
+  }
+  const terminal = term.value
+  if (!terminal || fatalError.value) return
+  const snapshot = snapshotSelection(terminal.buffer.active, terminal.rows)
+  terminal.blur()
+  realtimeInput.value?.blur()
+  composerInput.value?.blur()
+  composerOpen.value = false
+  resetRealtimeInput()
+  if (status.value === 'reconnecting') selectionOverlappedReconnect = true
+  const view = { snapshot, window: initialSelectionWindow(snapshot) }
+  selection.value = view
+  await nextTick()
+  const scroller = selectionScroll.value
+  if (selection.value !== view || !scroller || !snapshot.lines.length) return
+  if (snapshot.atBottom) scroller.scrollTop = scroller.scrollHeight
+  else {
+    const anchor = viewportAnchor.value?.[0]
+    if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+  }
+}
+
+async function loadSelection(direction: 'before' | 'after') {
+  const view = selection.value
+  const scroller = selectionScroll.value
+  if (!view || !scroller) return
+  const height = scroller.scrollHeight
+  const top = scroller.scrollTop
+  const next = { snapshot: view.snapshot, window: expandSelectionWindow(view.snapshot, view.window, direction) }
+  selection.value = next
+  if (direction === 'before') {
+    await nextTick()
+    if (selection.value === next) scroller.scrollTop = top + scroller.scrollHeight - height
+  }
+}
+
+function selectionEscape(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || event.defaultPrevented || !selectionOpen.value ||
+      document.querySelector('dialog[open], .terminal-popover:popover-open')) return
+  event.preventDefault()
+  closeSelection()
 }
 
 function refreshQuickSwitch(e: ToggleEvent) {
@@ -802,7 +1187,7 @@ function reloadPage() {
       <span class="terminal-status shrink-0 text-xs" :data-status="status" role="status">{{ statusText[status] }}</span>
       <button v-if="status === 'error'" class="control shrink-0 text-xs" @click="connect()">重新连接</button>
       <button v-else-if="status === 'authExpired'" class="control shrink-0 text-xs" @click="reloadPage">刷新页面</button>
-      <button class="control shrink-0" aria-label="滚到底部" title="滚到底部" :disabled="!term" @click="scrollToBottom">
+      <button class="control shrink-0" aria-label="滚到底部" title="滚到底部" :disabled="!selectionOpen && !term" @click="scrollToBottom">
         <AppIcon name="bottom" />
       </button>
       <button class="control terminal-lock shrink-0" :aria-pressed="lockedWidth" aria-label="锁定原宽"
@@ -850,11 +1235,11 @@ function reloadPage() {
     <div id="terminal-tools" class="terminal-popover terminal-tools" aria-label="终端工具" popover
       @toggle="refreshTerminalTools">
       <div class="flex items-center gap-1 text-sm">
-        <button class="control" aria-label="减小字号" title="减小字号" :disabled="fontSize <= 10" @click="setFontSize(fontSize - 1)">
+        <button class="control" aria-label="减小字号" title="减小字号" :disabled="fontSize <= MIN_FONT_SIZE" @click="setFontSize(fontSize - 1)">
           <AppIcon name="minus" />
         </button>
         <output aria-label="终端字号" class="min-w-6 text-center tabular-nums">{{ fontSize }}</output>
-        <button class="control" aria-label="增大字号" title="增大字号" :disabled="fontSize >= 18" @click="setFontSize(fontSize + 1)">
+        <button class="control" aria-label="增大字号" title="增大字号" :disabled="fontSize >= MAX_FONT_SIZE" @click="setFontSize(fontSize + 1)">
           <AppIcon name="add" />
         </button>
         <button class="control" @click="setFontSize()">重置字号</button>
@@ -903,16 +1288,44 @@ function reloadPage() {
     <div v-if="fatalError" class="min-h-0 flex-1 overflow-auto p-4 text-sm text-[var(--limpet-danger)]">
       {{ fatalError }}
     </div>
-    <div v-else class="terminal-viewport flex min-h-0 min-w-0 flex-1 flex-col"
-      :class="{ 'terminal-locked': lockedWidth }"
-      :inert="status === 'connecting' || status === 'reconnecting'">
-      <div ref="terminalFrame" class="terminal-frame min-h-0 min-w-0 flex-1">
-        <div ref="terminalHost" class="terminal-host"></div>
+    <div v-else class="terminal-viewport relative flex min-h-0 min-w-0 flex-1 flex-col"
+      :class="{ 'terminal-locked': lockedWidth }">
+      <div class="flex min-h-0 min-w-0 flex-1 flex-col" :inert="selectionOpen || status === 'connecting' || status === 'reconnecting'"
+        :aria-hidden="selectionOpen ? 'true' : undefined">
+        <div ref="terminalFrame" class="terminal-frame min-h-0 min-w-0 flex-1">
+          <div ref="terminalHost" class="terminal-host"></div>
+        </div>
+        <div v-show="lockedWidth && horizontalRange" ref="rail" class="terminal-pan shrink-0"
+          role="region" tabindex="0" aria-label="横向滚动终端" @scroll.passive="panTerminal">
+          <div :style="{ width: 'calc(100% + ' + horizontalRange + 'px)' }"></div>
+        </div>
+        <output v-if="pinchLabel" class="terminal-pinch-size">{{ fontSize }} px</output>
       </div>
-      <div v-show="lockedWidth && horizontalRange" ref="rail" class="terminal-pan shrink-0"
-        role="region" tabindex="0" aria-label="横向滚动终端" @scroll.passive="panTerminal">
-        <div :style="{ width: `calc(100% + ${horizontalRange}px)` }"></div>
-      </div>
+      <section v-if="selection" class="terminal-selection flex min-h-0 flex-col" aria-label="终端文本选择">
+        <div class="terminal-selection-chrome flex shrink-0 items-center justify-between border-b border-[var(--limpet-line)] px-2 text-sm">
+          <span>选择文本</span>
+          <button class="control" @click="closeSelection">完成</button>
+        </div>
+        <div ref="selectionScroll" class="terminal-selection-scroll min-h-0 flex-1 px-2" tabindex="0"
+          role="region" aria-label="终端文本">
+          <template v-if="selectionLines.length">
+            <div class="terminal-selection-chrome py-1 text-xs text-[var(--limpet-muted)]">
+              <button v-if="selectionRemaining.before" class="control" @click="loadSelection('before')">
+                加载更早（{{ selectionRemaining.before }} 行）
+              </button>
+              <span v-else class="block py-1">{{ selection.snapshot.truncatedBefore ? '已到本次快照边界' : '已到最早保留行' }}</span>
+            </div>
+            <pre class="terminal-selection-text" :style="{ fontSize: fontSize + 'px' }"><span
+              v-for="(line, index) in selectionLines" :key="line.start"
+              :ref="line === selection.snapshot.lines[selection.snapshot.anchorIndex] ? 'viewportAnchor' : undefined"
+            >{{ line.text + (index < selectionLines.length - 1 ? '\n' : '') }}</span></pre>
+            <div v-if="selectionRemaining.after" class="terminal-selection-chrome py-1 text-xs">
+              <button class="control" @click="loadSelection('after')">加载更新（{{ selectionRemaining.after }} 行）</button>
+            </div>
+          </template>
+          <p v-else class="py-2 text-sm text-[var(--limpet-muted)]">暂无终端文本</p>
+        </div>
+      </section>
     </div>
 
     <form v-if="composerOpen" class="terminal-footer flex shrink-0 items-end gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] py-1"
@@ -925,17 +1338,35 @@ function reloadPage() {
       <button type="submit" class="control control-primary shrink-0 text-sm" :disabled="status !== 'connected'">发送</button>
     </form>
 
-    <div class="terminal-footer terminal-keys min-w-0 shrink-0 items-stretch gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] pt-1">
-      <div class="flex min-w-0 flex-1 items-start gap-1 overflow-x-auto overscroll-x-contain" aria-label="终端快捷键">
-        <button v-for="k in KEY_DEFS" :key="k.label" class="control shrink-0 text-sm" @click="sendKey(k.bytes)">{{ k.label }}</button>
-        <button class="control shrink-0 text-sm" title="粘性 Ctrl：点亮后下一个字母以 Ctrl 组合发送"
-          :aria-pressed="ctrlSticky" @click="toggleCtrl">Ctrl</button>
+    <div class="terminal-footer terminal-keys min-w-0 shrink-0 flex-col gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] pt-1">
+      <div class="flex min-w-0 items-stretch gap-1">
+        <div class="flex min-w-0 flex-1 items-start gap-1 overflow-x-auto overscroll-x-contain" aria-label="终端快捷键">
+          <button v-for="k in KEY_DEFS" :key="k.label" class="control shrink-0 text-sm" :disabled="selectionOpen"
+            @pointerdown="keepRealtimeFocus" @click="sendKey(k.bytes)">{{ k.label }}</button>
+          <button class="control shrink-0 text-sm" title="粘性 Ctrl：点亮后下一个字母以 Ctrl 组合发送"
+            :aria-pressed="ctrlSticky" :disabled="selectionOpen" @pointerdown="keepRealtimeFocus" @click="toggleCtrl">Ctrl</button>
+        </div>
+        <div class="flex shrink-0 items-start gap-1 border-l border-[var(--limpet-line)] pl-1">
+          <button class="control" aria-label="选择文本" title="选择文本" :aria-pressed="selectionOpen"
+            :disabled="!selectionOpen && (!term || !!fatalError)" @click="toggleSelection">
+            <AppIcon name="selection" />
+          </button>
+          <button class="control" aria-label="输入条" title="输入条" :aria-expanded="composerOpen" @click="toggleComposer">
+            <AppIcon name="composer" />
+          </button>
+        </div>
       </div>
-      <div class="flex shrink-0 items-start border-l border-[var(--limpet-line)] pl-1">
-        <button class="control" aria-label="输入条" title="输入条" :aria-expanded="composerOpen" @click="toggleComposer">
-          <AppIcon name="composer" />
+      <form v-if="!composerOpen && !selectionOpen" class="flex min-w-0 gap-1" @submit.prevent="submitRealtime">
+        <input ref="realtimeInput" type="text" aria-label="实时输入" placeholder="实时输入"
+          class="terminal-realtime min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-control)] px-2"
+          autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" :disabled="status !== 'connected'"
+          @focus="writeRealtimeMirror" @blur="realtimeBlur" @keydown="realtimeKey" @beforeinput="realtimeBeforeInput"
+          @input="realtimeEdit" @compositionstart="startComposition" @compositionend="endComposition" @paste="realtimePaste" />
+        <button type="submit" class="control shrink-0" aria-label="发送回车" title="发送回车"
+          :disabled="status !== 'connected'" @pointerdown="keepRealtimeFocus">
+          <AppIcon name="enter" />
         </button>
-      </div>
+      </form>
     </div>
   </main>
 </template>

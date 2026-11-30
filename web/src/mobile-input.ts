@@ -2,8 +2,9 @@ export const INPUT_SENTINEL = '\u200b'
 export const MIN_FONT_SIZE = 8
 export const MAX_FONT_SIZE = 22
 
-export function inputText(value: string, sentinel: boolean): string {
+export function inputText(value: string, sentinel: boolean, caret?: number | null): string {
   if (!sentinel) return value
+  if (value.endsWith(INPUT_SENTINEL) && caret === value.length - 1) return value.slice(0, -1)
   if (value.startsWith(INPUT_SENTINEL)) return value.slice(1)
   if (value.endsWith(INPUT_SENTINEL)) return value.slice(0, -1)
   return value
@@ -75,7 +76,7 @@ export function canStartPinch(distance: number): boolean {
   return distance >= 20
 }
 
-export function pinchFontSize(startSize: number, startDist: number, currentDist: number): number {
-  if (!canStartPinch(startDist) || Math.abs(currentDist - startDist) < 8) return startSize
+export function pinchFontSize(startSize: number, startDist: number, currentDist: number, pastDeadZone = false): number {
+  if (!canStartPinch(startDist) || (!pastDeadZone && Math.abs(currentDist - startDist) < 8)) return startSize
   return clampFontSize(startSize * currentDist / startDist)
 }
