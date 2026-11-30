@@ -1,16 +1,16 @@
 # Spec 012：AI Harness（agy / codex）状态识别、侧边栏显眼动效与标签页未读提醒
 
 - 日期：2026-11-30
-- 状态：已修订（按二轮 GPT 评审收口，待复审）
+- 状态：已修订（按三轮 GPT 评审收口，待终审）
 - 来源与前置实证：基于本轮只读实机探测、依赖源码核查与评审复核，各外部契约的实证边界如下：
-  - **已实证（`codex` 0.172.0）**：在剥离 `TERM_PROGRAM`、`GHOSTTY_RESOURCES_DIR` 等环境变量、仅保留 `TERM=xterm-256color` 的纯 PTY 下默认发出 OSC 7501 完整生命周期：`state=idle:app=codex` → 启动初始化约 20ms 的 `working → idle` 短暂抖动 → 提交任务后 `state=working:app=codex` → 本轮正常完成后 `state=done:app=codex`（`Ctrl+C` 中断回 `idle` 而非 `done`）；发送 Focus-In `\x1b[I` 不清 `done`，用户按键后切回 `idle`；正常退出发 `\x1b]7501;state=clear\x1b\`。实测在 `TERM=xterm-256color` 下 `\x1b[13;2u` 与 `\x1b\r` 均能插入换行而不提交（`\x1b[27;2;13~` 与 `\n` 被忽略）。
+  - **已实证（`codex` 0.172.0）**：在剥离 `TERM_PROGRAM`、`GHOSTTY_RESOURCES_DIR` 等环境变量、仅保留 `TERM=xterm-256color` 的纯 PTY 下默认发出 OSC 7501 完整生命周期：`state=idle:app=codex` → 启动初始化约 20ms 的 `working → idle` 短暂抖动 → 提交任务后 `state=working:app=codex` → 本轮正常完成后 `state=done:app=codex`（`Ctrl+C` 中断回 `idle` 而非 `done`）；发送 Focus-In `\x1b[I` 不清 `done`，用户按键后切回 `idle`；正常退出发 `\x1b]7501;state=clear\x1b\`。实测在 `TERM=xterm-256color` 下 `\x1b[13;2u` 与 `\x1b\r` 均能插入换行而不提交（`\x1b[27;2;13~` 与 `\n` 被忽略）。上游源码核实：`codex` 0.172.0 直接拉起继承 stdin 的 `$VISUAL`/`$EDITOR` 子进程（未新建进程组，保持同一 PGID），并在交接前发送 OSC 7501 根 `clear`。
   - **已实证（`agy` 1.5.20）**：启动时发 `\x1b]7501;?\x07` 主动探测终端能力，收到 `libghostty` 协议应答后立刻开始上报 OSC 7501（`app=antigravity`，BEL `\x07` 结尾，如 `state=blocked:kind=auth:app=antigravity:msg=...`），但部分退出路径（如登录屏 `Ctrl+C`）仅发 `state=idle:app=antigravity` 而非 `state=clear`；启动发送 `\x1b[>4m\x1b[>4;2m\x1b[>5u`，内置键位支持 `shift+enter`（`\x1b[13;2u`）与 `alt+enter`（`\x1b\r`）换行。
   - **已实证（Shell 内手动启动进程识别）**：在交互式 Shell（`bash`）PTY 内手动启动 `agy` 或 `codex` 时，通过 PTY 前台进程组（`TIOCGPGRP`）与 `/proc/<pid>/comm` 可稳定识别 `agy` 与 `codex`。
   - **已实证（`libghostty` 与 Vim / xterm.js 行为边界）**：
     - `go.mitchellh.com/libghostty@v0.0.0-20261123035439-5bbe1d0d0990` 已内置 `WithProgramStatus`（兼容 BEL 与 ST 结尾、自动 base64 解码 `msg`、自动经 `WritePty` 回复 `7501;?` 查询）与 `WithSemanticPrompt`（OSC 133）；
     - 本机 `libghostty` 的 `FormatterExtraKittyKeyboard` 在重连重建时只输出非零栈顶（`CSI = flags ; 1 u`）而不还原完整栈，且其 `CSI ! p`（DECSTR 软复位）保留 Kitty 栈；
-    - 独立 PTY 实测确认：在 Vim 插入模式下发送 `\x1b\r` 会退回普通模式并吞掉后续字符；因此本 Spec **不**在前端模拟 Kitty 键盘栈，也不对全局终端启用 `Shift + Enter` 改写，而是仅在经前台进程实证确认的 `agy` / `codex` 会话中精确注入 `\x1b[13;2u`。
-    - xterm.js 6.0.0 中自定义键盘处理器早于 composition helper 运行，`compositionend` 后仍可能残留待发送文本，不能仅靠 `event.isComposing` 与 `keyCode === 229` 判定。
+    - 独立 PTY 实测确认：在 Vim 插入模式下发送 `\x1b\r` 会退回普通模式并吞掉后续字符；因此本 Spec **不**在前端模拟 Kitty 键盘栈，也不对全局终端启用 `Shift + Enter` 改写，而是仅在经前台进程实证确认且未发生同 PGID 外部交接的 `agy` / `codex` 会话中精确注入 `\x1b[13;2u`。
+    - xterm.js 6.0.0 源码核实：`CompositionHelper` 使用 `setTimeout(0)` 宏任务延迟刷新组合提交文本，自定义键盘处理器早于其运行，因此必须用不早于该宏任务的代次门控保护 `compositionend` 过渡期。
   - **已实证（静默刷新误触发旋转动画）**：[sessions.ts](file:///home/lightless/program/limpet/web/src/sessions.ts) 将防并发标与刷新按钮视觉态耦合在同一个 `refreshing` 上，导致每 5 秒静默轮询与切会话自动拉取触发手动刷新按钮旋转与禁用。
   - **未实证外部契约（须在隔离实机验收阶段核实）**：
     - 受限于沙盒断网且未复用用户真实登录态，`agy` 登录后完整对话轮次的 `working → done`、真实 `error`、正常退出 OSC 7501 序列及真实 `agy` 内 `Shift + Enter` 换行尚未现场实测，须在 U4 测试环境中以真实登录态实测补验（缺失登录态时须显式标为未完成）；
@@ -48,24 +48,32 @@
 - **Per-Viewer 下行开窗与输入路径精确去重**：
   - 针对**每个 viewer 独立**追踪实际下发的字节流（覆盖 `rebuildFor` 重建输出、`continuation` 以及实时流，使用跨帧尾缀匹配识别 `\x1b]7501;?` 伴随 BEL `\x07` 或 ST `\x1b\\`）：在回复可能到达该 viewer 之前，即为**该 viewer**打开一个短效能力回包期待窗口（`2s`）；
   - 在 `readViewer` 写入 PTY 前，仅在该 viewer 的期待窗口内对**能力探测回包格式 `\x1b]7501;?...`（BEL `\x07` 或 ST `\x1b\\` 结尾，兼容裸 `?` 及 `?:...` 变体）**执行有界候选缓冲剥离：
-    - 每 viewer 独立维护上限 `128B` 的候选缓冲，允许同一条应答跨多次 `Read` 甚至在 `ESC` 与 `\` 之间拆帧；
-    - **前缀超时释放**：在期待窗口内一旦暂存了可能是回包前缀的残片（例如用户单独按了一下 `Esc` `\x1b`），若在 **`50ms`** 内未收到后续匹配字节，定时器到期立即将暂存字节按原序释放给 PTY（并按常规流程走 `isTerminalReportOnly` / `owner` 判定），彻底避免吞掉用户 `Esc`；
-    - 一旦失配或超出 `128B` 上限，立即按原字节序完整释放并透传；非期待窗口期不缓冲，也不做宽泛 `7501;` 匹配（避免误伤粘贴或命令回显）；
+    - **单一有序输入路径（严禁以 `SetReadDeadline` 打断 `readFrame()` 的 `io.ReadFull`）**：为每个 viewer 设立一条有序输入处理路径，将解帧后的 `ftInput` 数据帧与 `50ms` 前缀超时释放事件串行汇总到同一输入状态机后依次写入 `s.ptmx`（既不破坏私有帧协议读帧边界，又保证超时释放的 `Esc` 与紧随其后的下一帧普通按键绝对不发生乱序）；
+    - 每 viewer 独立维护上限 `128B` 的候选缓冲，允许同一条在候选超时前完成接收的应答跨多次 `Read` 甚至在 `ESC` 与 `\` 之间拆帧；
+    - **前缀超时释放**：在期待窗口内一旦暂存了可能是回包前缀的残片（例如用户单独按了一下 `Esc` `\x1b`），若在 **`50ms`** 内未收到后续匹配字节，同一有序路径在到期时立即将暂存字节按原序释放给 PTY（并按常规流程走 `isTerminalReportOnly` / `owner` 判定），彻底避免吞掉用户 `Esc`；
+    - 一旦失配、超 `50ms` 未完成或超出 `128B` 上限，立即按原字节序完整释放并透传；非期待窗口期不缓冲，也不做宽泛 `7501;` 匹配（避免误伤粘贴或命令回显）；
   - **先执行剥离，再对剥离后剩余字节调用 `isTerminalReportOnly` 判定是否晋升 `owner` / 触发 `resize`**：仅含能力回包（或加上其余终端自动报告）的输入不得晋升 `owner`；回包中夹带真实按键时剥掉回包、仅保留按键入 PTY 并正常触发输入者逻辑；
   - worker 仍将程序输出流中的 `\x1b]7501;state=...` 状态上报序列原样透传给所有已接入的 viewer，保留本地原生终端的原生标签页状态指示体验。
 
-### 1.3 OSC 7501 记录表、每记录 `recordRev` 与状态聚合
+### 1.3 OSC 7501 记录表、更新排序 `recordRev` 与每记录提醒序号 `alertSeq`
 
 - worker 的状态协程遵循 OSC 7501 规范维护按 `ID` 索引的记录表：
   - 上限 `256` 条记录；超出上限时淘汰最近最少更新（LRU）的记录；
-  - `ID == ""` 表示根记录；收到同一 `ID` 的新上报时**整条替换**该记录（新上报未携带的字段一律清空，不沿用旧值），并为该记录分配单调递增的更新序号 `recordRev`；
-  - **每记录 `working` 履历**：同一 `ID` 维护布尔标记 `sawWorkingSinceDone`——该记录每次上报 `working` 时置 `true`；当同 `ID` 再次上报 `done` 时，只要 `sawWorkingSinceDone` 为 `true` 或上次并非已处于相同 `done` 态，即视为该记录产生了**新一轮完成**并生成新的 `recordRev`（随后将 `sawWorkingSinceDone` 复位为 `false`）；
+  - `ID == ""` 表示根记录；收到同一 `ID` 的新上报时**整条替换**该记录（新上报未携带的字段一律清空，不沿用旧值），并分配单调递增的更新顺序号 `recordRev`（**`recordRev` 仅用于同优先级比较新旧及 LRU 淘汰，不再充当提醒身份**）；
+  - **每记录独立提醒序号 `alertSeq` 与 `working` 履历**：
+    - 每条记录各自保存 `alertSeq uint64` 与布尔标记 `sawWorkingSinceDone`；
+    - 每次上报 `working` 时置该记录 `sawWorkingSinceDone = true`（不递增 `alertSeq`）；
+    - 仅当该记录**实际产生新的待关注态**时才从全局提醒计数器分配并更新该记录的 `alertSeq`（`sawWorkingSinceDone` 随 `done` 复位为 `false`）：
+      1. 新上报 `done`，且该记录之前并非无间断的同一 `done`（包括 `sawWorkingSinceDone == true`，哪怕内容完全一致）；
+      2. 新上报 `blocked`，且相较该 `ID` 上一次状态属于新进入 `blocked` 或 `kind` / 净化后 `message` 发生实质变化（**`blocked` 仅 `progress` 变更时沿用该记录原 `alertSeq`，绝不分配新提醒序号**）；
+      3. 新上报 `error`，且相较该 `ID` 上一次状态属于新进入 `error` 或净化后 `message` 发生实质变化；
+    - 当 `record` 为 `working` 或 `idle` 时，其 `alertSeq = 0`（或不被选作未读）。
   - 子记录（如 `"build/test"`）若 `App` 为空，在聚合计算时向上动态继承最近父级记录（含根记录）的 `App`；
   - 收到 `state=clear` 时，清除目标 `ID` 及所有 `<ID>/...` 嵌套子记录；`ID == ""` 时清空整张记录表；终端执行全复位（`ESC c`）时由 `libghostty` 触发空 `ID` clear。
 - **会话级对外状态聚合**：从当前存活记录中按优先级 **`blocked > working > error > done > idle`** 选出代表状态（同优先级取 `recordRev` 最新者）：
-  - 若记录表非空，对外输出该聚合状态；
-  - 若记录表为空，但前台实证 `harness` 为 `"agy"` 或 `"codex"`（含启动预设为 `agy`/`codex` 或 Shell 内手启尚未发出首次 OSC 7501），对外输出 `harness = "agy" | "codex"` 且 `status = { state: "idle" }`；
-  - 若记录表为空且前台实证 `harness == ""`，对外输出 `harness = ""`、`status = nil`。
+  - 若记录表非空，对外输出该聚合状态，且快照的 `attentionSeq` 直接取**当前代表记录自身持有的 `alertSeq`**；
+  - 若记录表为空，但前台实证 `harness` 为 `"agy"` 或 `"codex"`（含启动预设为 `agy`/`codex` 或 Shell 内手启尚未发出首次 OSC 7501），对外输出 `harness = "agy" | "codex"`、`status = { state: "idle" }` 且 `attentionSeq = 0`；
+  - 若记录表为空且前台实证 `harness == ""`，对外输出 `harness = ""`、`status = nil`、`attentionSeq = 0`。
 - **出站快照字段规则**：
   - `Title` 字段**不**写入对外公开载荷；
   - `progress` 在 Go 结构中使用 `*int` 表示（仅 `0..100` 有效时携带，`nil` 表示未上报，严格区分 `0%` 与缺省）；
@@ -86,38 +94,36 @@
   - 若在 `200ms` 窗口内跃迁为 `done`、`blocked` 或 `error`，立即取消 `working` 定时器并跳过防抖直接提交出站快照；
   - `done`、`blocked`、`error` 以及从已发布 `working` 回到 `idle` / 清空均不经过 `working` 防抖直接提交（注：跨进程 `server.sock` 上报为异步单飞合并发送，并发更新会合并为最新快照）。
 - **多 `ID` 遮挡与同 `ID` 快轮次精确区分**：
-  - 维护最近已触发提醒的代表记录标识与序号 `(lastAlertID, lastAlertRev)`；
-  - **禁止旧完成复报**：若根记录已是 `done`（`recordRev=10`），子记录进入 `working` 暂时覆盖它随后 `clear` 露出同一条根记录，因其 `(ID, recordRev)` 仍为 `("", 10)` 未发生变化，**绝不**再次递增 `attentionSeq`；
-  - **快轮次必报**：若根记录在 `200ms` 防抖窗口内经历 `done(10) → working → done(11)`，尽管内容文本相同但 `recordRev` 已推进到 `11`（因期间记录到同 `ID` 的 `working` 履历），必须递增 `attentionSeq` 对外发布新完成。
+  - 因每条记录自带独立 `alertSeq` 且快照携带当前代表记录自己的 `alertSeq`：
+  - **禁止旧完成复报**：例如用户已读 A（`done`, `alertSeq=1`），随后子记录 B 产生新 `blocked`（`alertSeq=2`）盖住并提醒后，B 被 `clear` 重新露出旧根记录 A——此时快照代表切回 A，携带 A 原有的 `attentionSeq=1`（`<= seenSeq`），前端**绝不**再次亮起红点（与 `statusSeq` 推进供快照更新互不冲突）；
+  - **快轮次必报**：在队列容量及安全合并边界内，若同一 `ID` 在 `200ms` 防抖窗口内经历 `done(alertSeq=1) → working → done`，因期间记录到该 `ID` 的 `sawWorkingSinceDone = true`，第二个 `done` 必分配新 `alertSeq=3` 并对外发布新完成。
 
-### 1.6 前台进程组实证、外部编辑器让出与脏状态清理
+### 1.6 前台进程组实证、同 PGID 外部交接与脏状态清理
 
-- 为同时覆盖「普通 Shell 手动启停 `agy` / `codex`」「直接启动 `codex` / `agy` 临时将前台交给外部编辑器（如 Vim）」「无 OSC 133 Shell 中 `agy` 退出仅发 `idle` 或进程被 `SIGKILL` 强杀」三类场景：
-  - **独立低频驱动**：当满足任一条件——（a）会话主进程为交互式 Shell（`zsh` / `bash` / `sh` / `dash` / `ksh` / `fish`）且存在活跃 `harness`、非空状态记录、待识别包装器或近期 PTY 输出；或（b）直接启动的 `agy` / `codex` 会话存在非空 `harness`、已交给外部进程、收到 `state=clear` 或近期存在输入/输出活动——状态协程按低频周期（默认 `1s`，可注入单测）主动执行一次 `TIOCGPGRP` 前台进程组检查，不依赖浏览器轮询或 OSC 133；纯空闲无活动的普通 Shell 不启定时器，零额外开销；
+- 为同时覆盖「普通 Shell 手动启停 `agy` / `codex`」「直接启动 `codex` / `agy` 临时将前台交给外部编辑器（含同 PGID 子进程拉起 Vim）」「无 OSC 133 Shell 中 `agy` 退出仅发 `idle` 或进程被 `SIGKILL` 强杀」四类场景：
+  - **独立低频驱动**：当满足任一条件——（a）会话主进程为交互式 Shell（`zsh` / `bash` / `sh` / `dash` / `ksh` / `fish`）且存在活跃 `harness`、非空状态记录、待识别包装器或近期 PTY 输出；或（b）直接启动的 `agy` / `codex` 会话存在非空 `harness`、已交给外部进程、收到根 `clear` 或近期存在输入/输出活动——状态协程按低频周期（默认 `1s`，可注入单测）主动执行一次 `TIOCGPGRP` 前台进程组检查，不依赖浏览器轮询或 OSC 133；纯空闲无活动的普通 Shell 不启定时器，零额外开销；
   - **按条件增量查 `/proc`**：仅当以下任一条件满足时才读取 `/proc`：
     1. `pgrp` 发生变化；
     2. 当前已识别出的追踪 PID（如同 PGID 内的 `codex` 子进程）存活检查失败（单次 `os.Stat("/proc/<pid>")`）；
     3. 当前 `pgrp` 主进程属于需二次解析的包装器（如 `node`）且尚未确认子进程，或直接启动的 `agy`/`codex` 出现非自身子进程组接管。
   - 查询时同时检查 `/proc/<pgrp>/comm` 与同进程组成员，覆盖 `node` 与 `codex` 共享 PGID 时子进程晚启动或先退出的场景；若状态协程在处理前发现更晚的变更，丢弃已过时的检查结果；
-  - **直接启动让出前台与延迟窗口**：当直接启动的 `codex` / `agy` 将 PTY 前台让出给非自身子进程（如按快捷键打开 `vim`）时，前台实证立即把 `harness` 置空（停用网页端 `Shift + Enter` 改写，直到回到 `codex`/`agy` 再恢复）。显式声明：Shell 手启刚启动或直接启动未发 `clear` 切出外部编辑器时，存在 `≤ 1s`（检查周期）+ WS 推送传播的收敛窗口；在实证确认前网页端保持保守的原生键盘路径；
+  - **直接启动交接（含同 PGID 拉起 Vim）与根 `clear` 门控**：
+    - 当直接启动的 `codex` / `agy` 将 PTY 前台让出给独立进程组时，前台实证立即把 `harness` 置空；
+    - 当 `codex` 等在同一 PGID 下直接启动 `$VISUAL`/`$EDITOR`（如 Vim）时（组长 `comm` 仍为 `codex`），`codex` 在交接前发送 OSC 7501 根 `clear`（`ID == ""` 且 `state == clear`）。**约定：已实证的 Harness 一旦发出 OSC 7501 根 `clear`，立即关闭 `harness`（停用网页端 `Shift + Enter` 改写）**，直到收到新的有效恢复证据（如前台仍为该 Harness 时后续出现非 `clear` 的 OSC 7501 上报，或前台 PGID 发生切换后重新回到该 Harness）才重新置回 `harness`。显式声明：Shell 手启刚启动、直接启动未发 `clear` 切出外部进程、以及根 `clear` 到前端的推送期间存在短暂收敛窗口，在实证开启前网页端一律保持原生键盘路径；
   - **有意裁剪 OSC 7501 跨提示符保留建议**：OSC 7501 规范允许短命命令行工具在退回 Shell 提示符后保留 `done`/`error` 记录，但 Limpet 面向长驻 coding agent（`agy` / `codex`），退回交互式 Shell 提示符代表用户已退出该 agent 会话。因此，当经 `TIOCGPGRP` + `/proc` 复核确认交互式 Shell 已回到前台（含在 `SemanticPromptStart` 时触发一次立即复核）时，**一律清空当前 `harness`、取消待发布 `working` 定时器并清空全部状态记录（含 `done` / `error` / `idle`）**，干净恢复为普通 Shell 会话。
 
 ### 1.7 双单调序号与严格无阻塞队列契约
 
-- 每个 worker 维护两个严格单调递增序号（初始 `0`）：
-  1. **`statusSeq uint64`（同步版本号）**：每次对外可见快照（`harness`、`state`、`kind`、节流后的 `progress`、`message` 或清空为 `nil`）发生变化，或新一轮完成发生时递增，用于 Worker → Server → Web 全链路合并；
-  2. **`attentionSeq uint64`（提醒版本号）**：仅在产生**新待关注事件**时递增——即：
-     - 聚合代表为 `done` 且 `(ID, recordRev)` 较上次已提醒记录发生推进（不因遮挡复露重报）；
-     - 聚合代表为 `blocked` 且其 `(ID, recordRev)` 推进（或 `kind` / 净化后 `message` 变化）；
-     - 聚合代表为 `error` 且 `(ID, recordRev)` 推进（或净化后 `message` 变化）。
-     - 同一 `working` 期间的 `progress` 步进（Worker 侧做如 ≥5% 或 ≥500ms 的节流以免刷爆 `server.sock`）以及相同稳态重复上报**只更新展示、绝不递增 `attentionSeq`**。
-- **回调有序队列与超载规则（容量 `256`）**：
+- 每个 worker 维护同步版本号与代表提醒版本号（初始 `0`）：
+  1. **`statusSeq uint64`（同步版本号）**：每次对外可见快照（`harness`、`state`、`kind`、节流后的 `progress`、`message`、当前代表 `attentionSeq` 或清空为 `nil`）发生变化时严格单调递增，用于 Worker → Server → Web 全链路新旧判断与合并；
+  2. **`attentionSeq uint64`（出站快照携带的提醒序号）**：直接取自 §1.3 中**当前代表记录自身的 `alertSeq`**（非关注态或无记录时为 `0`），用于前端 `seenSeq` 判定是否需要未读提醒。同一 `working` 期间的 `progress` 步进（Worker 侧做如 ≥5% 或 ≥500ms 的节流以免刷爆 `server.sock`）、`blocked` 仅 `progress` 变化以及遮挡复露旧记录**绝不**分配更高 `alertSeq`。
+- **回调有序队列与超载有损降级契约（容量 `256`）**：
   - `WithProgramStatus`、`WithSemanticPrompt` 与 `WritePty` 均在 `s.gridMu` 临界区内同步触发；
   - 状态回调只允许在独立轻互斥锁保护下向 `256` 槽有序队列追加事件并唤醒状态协程，**绝不在持有 `s.gridMu` 时等待队列、`inputMu`、`/proc`、网络或协程退出**；
-  - **队列满载降级语义**：容量 `256` 内严格按回调到达顺序保序处理；仅当极端爆发导致队列满载时：
-    1. 优先扫描并合并/丢弃队列中可被覆盖的同 `ID` 冗余瞬态 `working`（同时保留“该 `ID` 经历过 `working`”的标记，**绝不因丢弃瞬态 `working` 而丢失同 `ID` 后续 `done` 的新轮次识别**）；
-    2. **严禁丢弃 `clear` 或全复位事件**；
-    3. 若剔除瞬态 `working` 后仍满，记录并保留一条受保护的强制全量重置/最新状态标记，确保队列恢复后记录表与最终状态严格一致。
+  - **队列保序与超载降级语义**：
+    1. 在 `256` 槽容量内严格按回调到达顺序保序处理（保证“快轮次必报”与“多 `ID` 精确清理”）；
+    2. 队列满载时，**仅允许在同一 `ID` 且同一 `clear`/全复位边界内**合并队列中可被覆盖的冗余瞬态 `working` 更新（同时在被合并或同边界保留的条目上携带 `sawWorking` 标记，**严禁跨越 `clear`/全复位合并，严禁丢弃 `clear`/全复位事件**）；
+    3. 若安全合并后仍无空闲槽位（无法合并的极端爆发），**明确进入有损降级**：清空队列内不可信的积压片段、使内存中所有现有状态记录失效清空，仅保留最新一条降级/重置事件（若最新为 `clear`/复位则保留清空态，否则置恢复起点并待后续上报重新建立），从而确保极端压力下不阻塞 `gridMu`/PTY 且绝不残留过期旧状态。
 - **状态协程 vs 发送协程解耦**：
   - 状态协程纯内存运行（记录表 + 防抖 timer + 低频前台核对），将最新快照写入已发布槽位；`probe` 直接无阻塞读取该已发布快照；
   - 独立的**单飞发送协程**（1 槽唤醒）以 `300ms` 超时向 `server.sock` 推送最新已发布快照，合并跳过过时中间态；`session.finish` 收尾时先停状态协程并尽力（`300ms`）发送 `op: "ended"`。
@@ -151,13 +157,13 @@
 
 - **启动顺序与空窗消除**：[main.go](file:///home/lightless/program/limpet/server/main.go) 保持 `newManager()`（内含单线程 `recoverWorkers()`）先行完成，再启动 `listenControl` + `serveControl`；**控制监听就绪后立刻执行一次有序对账 `reconcileWorkers()`**，逐一 `probeWorker` 活会话并经 `applyStatus` 补齐恢复空窗期内的状态或清理已失效会话，避免让 `recoverWorkers` 与控制请求并发读写 `m.registry`。
 - **Web `create` 登记切点对账与统一 `applyStatus`**：
-  - Web `create` 在获取 `m.mu` 完成 `m.sessions[id] = h` 与 `delete(m.pendingIDs, id)` 登记并释放锁后，**立刻补一次有界 `probeWorker` 对账**：若探测返回新状态则经 `applyStatus` 合并；若返回 `staleSocket`（worker 在 `pendingIDs` 期间已刚结束）则立即 `dropStale` 并广播 `session_ended`；CLI `register` 同理在登记后经 `applyStatus` 收敛；
-  - `applyStatus` 统一合并来自 `control` `status`、`reconcileWorkers`、Web `create` 对账、CLI `register` 与 `listSessions` 的状态：已被标记结束或已移除的 `uuid` 拒绝晚到 `status`（不得复活）；存活会话仅当 `incoming.statusSeq > cached.statusSeq`（或首次登记）才提交并广播。
+  - Web `create` 在获取 `m.mu` 完成 `m.sessions[id] = h` 与 `delete(m.pendingIDs, id)` 登记并释放锁后，**立刻补一次有界 `probeWorker` 对账**：若探测返回 `staleSocket`、或对已就绪过的同一 worker 返回身份匹配的 `Ready != nil && !*ack.Ready`（`ready: false`），则立即 `dropStale` / 标记结束并广播 `session_ended`；若返回有效状态则经 `applyStatus` 合并；**在返回 HTTP 200 前必须再次复核句柄仍处于存活状态（`m.get(id) != nil`）**，若在对账期间已结束则返回失败而非返回一个不可接入的会话 ID；CLI `register` 同理在登记后经 `applyStatus` 收敛（保留旧 worker `Ready == nil` 兼容语义）；
+  - `applyStatus` 统一合并来自 `control` `status`、`reconcileWorkers`、Web `create` 对账、CLI `register`、`listSessions` 与 `15s` 巡检的状态：已被标记结束或已移除的 `uuid` 拒绝晚到 `status`（不得复活）；存活会话仅当 `incoming.statusSeq > cached.statusSeq`（或首次登记）才提交并广播。
 - **控制通道新增 `op: "status"` 与 `op: "ended"`**：
   - `op: "status"`：携带 `uuid`、`harness`、`status`、`statusSeq`、`attentionSeq`，校验 `UUID` 合法后经 `applyStatus` 合并返回短确认；
   - `op: "ended"`：worker 在 `session.finish` 收尾销毁前（不阻塞 PTY，短超时 `300ms` best-effort）经 `server.sock` 通知 server 该会话已自然结束；server 收到后立即标记结束、移除会话并广播 `session_ended`。
-- **独立于浏览器轮询的后台失效巡检（兜底 `SIGKILL` / `op: "ended"` 超时）**：
-  - 当且仅当「存在在线 `/api/ws/events` 订阅者」或「内存缓存中存在未清关注态（`done`/`blocked`/`error`）的活会话」时，server 运行一个低频（`15s`）失效 socket 巡检：对活会话逐一探测并在确认 `staleSocket` 时执行 `dropStale` + 广播 `session_ended`，确保全部页面在后台停 HTTP 轮询时 `SIGKILL` 强杀也能收敛消红点。
+- **独立于浏览器轮询的后台失效巡检（兜底 `SIGKILL` / `op: "ended"` 与丢包恢复）**：
+  - 当且仅当「存在在线 `/api/ws/events` 订阅者」或「内存缓存中存在未清关注态（`done`/`blocked`/`error`）的活会话」时，server 运行一个低频（`15s`）失效 socket 巡检：对活会话逐一 `probeWorker`——对 `staleSocket` 或匹配 `UUID` 的 `ready: false` 执行 `dropStale` + 广播 `session_ended`；**对成功的 `probe` 响应直接喂给 `applyStatus`**，一并修复最后一次 `clear` / `done` 因瞬态超时丢失的问题。
 
 ### 2.3 Server → Web 全局事件流（`GET /api/ws/events`）
 
@@ -213,7 +219,7 @@
   - 前端为 `GET /api/term` 每次请求分配单调 `refreshVersion`，并按会话 `id` 维护当前已知最高 `(statusSeq, attentionSeq, harness, status)` 与 `endedVersion: Map<string, number>`；
   - **严格按请求代数防复活**：每当收到 WS `session_ended(id)`、WS `snapshot` 中缺席某之前已知的 `id`、或用户手动关闭某会话成功时，记录 `endedVersion.set(id, currentRefreshVersion)` 并立刻从当前会话列表/状态缓存中移除该 `id`；任何在途的旧 HTTP 响应（其 `version <= endedVersion.get(id)`）返回时一律滤除该 `id`，直到所有不大于该 `endedVersion` 的在途请求均已完结后才释放记录（彻底消除任意慢 HTTP 复活已结束会话或覆盖较新 WS 状态的可能，不依赖固定秒数 TTL）；
   - 对存活会话，无论是 `GET /api/term`、WS `snapshot` 还是 WS `status`，统一按 `incoming.statusSeq >= local.statusSeq` 合并；
-  - **WS `snapshot` 成员对账**：收到 WS `snapshot` 时，本地已知但**缺席 `snapshot.items`** 的会话 ID 视为在断线期间已结束，立刻移出并清理其未读状态；若列表仍存在未知新 ID 则触发合并补拉（`pendingRefetch`）。
+  - **WS `snapshot` 成员对账（限定为建连发起前已知 ID）**：每次发起 `/api/ws/events` 连接时，先记录该时刻本地已知的会话 ID 集合 `knownAtConnect`。收到该连接的 `snapshot` 时，仅把**属于 `knownAtConnect` 且缺席 `snapshot.items`** 的会话 ID 视为在断线期间已结束并移出清理；**保留连接握手在途期间通过 HTTP 列表或新建会话新加入本地的活 ID**（若 `snapshot` 后仍发现存在未知/未对齐 ID，则合并触发一次静默补拉 `pendingRefetch`）。
   - 当 WS `status` 到达时若本地 `sessions` 尚未包含该 `id`，暂存该最新状态并置 `pendingRefetch = true`（若当前 `inFlight` 正在跑，等本轮结束再自动静默补拉一次完整会话元数据），补齐后原样保留较高 `statusSeq` 的暂存状态。
 - **未读会话集合与统一 `markSeen(id)` 持久化**：
   - 一个会话 `s` 被计入当前标签页未读集合，当且仅当同时满足：
@@ -245,11 +251,13 @@
   - 若静默刷新在途期间用户点击手动刷新，手动刷新通过递增 `refreshVersion` 覆写结果，且无论静默请求与手动请求谁先结束，均确保各自标志正确复位而不提前关掉旋转态或锁死 `inFlight`。
 - **网页端终端 `Shift + Enter` 换行（严格限定于前台实证 Harness + 完整 IME 保护）**：
   - 不在前端模拟 Kitty keyboard 协议栈，也不应答 `CSI ? u`；
-  - 在 [TerminalView.vue](file:///home/lightless/program/limpet/web/src/components/TerminalView.vue) 中对 xterm 辅助输入节点（`.xterm-helper-textarea`）显式跟踪 `compositionstart` / `compositionend` 状态（`compositionend` 后经微任务 / `requestAnimationFrame` 延迟清除组合标志，覆盖 `compositionend` 与 `keydown` / `input` 同帧或微任务待发送期间），并与 `event.isComposing || event.keyCode === 229` 联合判定；
+  - 在 [TerminalView.vue](file:///home/lightless/program/limpet/web/src/components/TerminalView.vue) 中，待 `terminal.open(host)` 挂载完成后再对 xterm 辅助输入节点（`.xterm-helper-textarea`）显式注册 `compositionstart` / `compositionend` 监听，并维护单调计数器 `compositionGen`：
+    - `compositionstart`：递增 `compositionGen` 并置 `composing = true`；
+    - `compositionend`：捕获当前 `gen = compositionGen`，并调度一个**排在 xterm 6.0.0 `CompositionHelper` 的 `setTimeout(0)` 宏任务之后**的宏任务（例如在 `setTimeout(0)` 内再排定下一轮或同等后序 `setTimeout(..., 0)` 宏任务，而非 `Promise` 微任务或不可保序的 `rAF`），仅当 `gen === compositionGen` 时才将 `composing` 清为 `false`（防止旧回调清掉新一轮已开始的组合态）；
   - 在 `attachCustomKeyEventHandler` 中，**仅当**同时满足：
-    1. worker 经前台进程实证的当前会话 `activeHarness === 'agy' || activeHarness === 'codex'`（纯 OSC `app` 或历史启动 `cmd` 不单独开启）；
+    1. worker 经前台进程实证且未因根 `clear` 停用的当前会话 `activeHarness === 'agy' || activeHarness === 'codex'`（纯 OSC `app` 或历史启动 `cmd` 不单独开启）；
     2. 按键为纯 `Shift + Enter`（`event.key === 'Enter' && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey`）；
-    3. 非 IME 组合与待发送阶段（`!composing && !pendingCompositionEnd && !event.isComposing && event.keyCode !== 229`）；
+    3. 非 IME 组合与待提交宏任务阶段（`!composing && !event.isComposing && event.keyCode !== 229`）；
   - 执行分支：
     - `keydown`：调用 `event.preventDefault()`，通过 `sendInput` 发送 `\x1b[13;2u`，返回 `false`；
     - `keypress`：仅返回 `false`（不重复发送），防止 xterm.js 吐出多余 `\r` 误提交；
@@ -267,22 +275,22 @@
 ## 五、验收标准
 
 1. **后端单测（`go test -race -count=1 ./server` 全通过）**：
-   - 回调有序队列（容量 `256` 内严格保序 `working → done → idle` 与 `clear → 新记录`；超载满队时合并瞬态 `working` 保留其“经历过 `working`”标记且绝不丢失 `clear`/全复位，队列满不阻塞 `gridMu`）、独立单飞发送器合并、`probe` 无阻塞读取；
+   - 回调有序队列：容量 `256` 内严格保序 `working → done → idle` 与 `clear → 新记录`（保证快轮次必报与多 ID 精确清理）；安全合并路径下合并同边界瞬态 `working` 且不丢失 `sawWorkingSinceDone`；**另有无法合并的满队列测试**验证进入有损降级后不阻塞 `gridMu`/PTY 且绝不残留过期旧状态；独立单飞发送器合并、`probe` 无阻塞读取；
    - OSC 7501 解析（BEL/ST、同 ID 整条替换、父级 App 动态继承、多 `ID` 子树 `state=clear`、`ESC c` 复位清空、`blocked > working > error > done > idle`、256 条 LRU、`progress *int` 区分 `0%` 与 `nil`、`Title` 排除、`updatedAt` 不进等值比较、`Message` BiDi 剥离与 120-rune 截断）；
-   - 多 `ID` 遮挡复露不重报（根 `done` 被子 `working` 覆盖再 `clear` 露出旧根记录不推进 `attentionSeq`）、同 `ID` `<200ms` 快轮次 `done → working → done` 仍递增 `attentionSeq`、`blocked` 仅 `progress` 变更不递增 `attentionSeq`；
-   - `WritePty` 对 `\x1b]7501;?` 的 `16` 槽独立高优队列放行（满 64 槽 `queryQueue`、满 16 槽丢旧保新、有活跃 viewer 时均不丢、不动 `CSI c`）；per-viewer 期待窗口识别跨输出帧/重建 `continuation` 中的 `\x1b]7501;?` 查询，精确剥离 BEL / 裸 `?` / 拆帧 ST（含在 `ESC` 与 `\` 断开），`50ms` 窗口内单按 `Esc` 后静默正常释放给 PTY，失配/溢出原样释放，剥离后夹带按键正确写入与晋升 `owner`，仅回包不晋升 `owner`；
-   - 无 OSC 133 的普通 Shell 中 `1s` 低频检查覆盖：`agy` 仅发 `idle` 后退出、`SIGKILL` 强杀、`node` 包装器同 PGID 成员晚启动/先退出、回到 Shell 清空 `done`/`error`/`idle` 残留；以及直接启动 `codex`/`agy` 交出前台给外部进程时清空 `harness`、切回时恢复；
-   - 启动序先 `listenControl`/`serveControl` 就绪再 `reconcileWorkers()`、Web `create` 登记切点后有界 `probeWorker` 对账、统一 `applyStatus`（已结束会话拒绝晚到 `status` 不复活）、`op: "ended"` 自然退出即时通知、旧版 worker 缺字段降级、`status: null` 明确清空；
-   - 同一串行序锁保护的状态提交/结束与 `/api/ws/events` 原子切点/入队、单写者先发快照再发增量、满队列慢消费者踢出隔离、后台 `15s` 失效巡检兜底 `SIGKILL`、`websocket.Accept` 同源检查。
+   - 每记录独立 `alertSeq` 语义：已读 A（`done`）→ 未读 B（`blocked`）→ `clear` B 重新露出 A 时不复亮、`blocked` 仅 `progress` 变更不分配新 `alertSeq`、容量内同 `ID` `<200ms` 快轮次 `done → working → done` 必推进 `alertSeq`；
+   - `WritePty` 对 `\x1b]7501;?` 的 `16` 槽独立高优队列放行（满 64 槽 `queryQueue`、有活跃 viewer 时不被挤丢；自身满 16 槽丢旧保新不阻塞 `gridMu`；不动 `CSI c`）；per-viewer 期待窗口识别跨输出帧/重建 `continuation` 中的 `\x1b]7501;?` 查询，精确剥离 `50ms` 内完成的 BEL / 裸 `?` / 拆帧 ST（含在 `ESC` 与 `\` 断开），`50ms` 窗口内单按 `Esc` 后静默正常释放给 PTY、**`50ms` 超时与下一帧普通按键同时就绪时严格保序**，失配/溢出原样释放，剥离后夹带按键正确写入与晋升 `owner`，仅回包不晋升 `owner`；
+   - 无 OSC 133 的普通 Shell 中 `1s` 低频检查覆盖：`agy` 仅发 `idle` 后退出、`SIGKILL` 强杀、`node` 包装器同 PGID 成员晚启动/先退出、回到 Shell 清空 `done`/`error`/`idle` 残留；以及直接启动 `codex`/`agy` 交出前台给外部进程或发出 OSC 7501 根 `clear`（覆盖同 PGID 拉起 Vim）时立即清空 `harness`、有效恢复后重新开启；
+   - 启动序先 `listenControl`/`serveControl` 就绪再 `reconcileWorkers()`、Web `create` 登记切点后有界 `probeWorker` 对账（含 `ready: false` 收口且不返回不可接入 ID，保留旧 worker `Ready == nil` 兼容）、统一 `applyStatus`（已结束会话拒绝晚到 `status` 不复活）、`op: "ended"` 自然退出即时通知、`status: null` 明确清空；
+   - 同一串行序锁保护的状态提交/结束与 `/api/ws/events` 原子切点/入队、单写者先发快照再发增量、满队列慢消费者踢出隔离、后台 `15s` 失效巡检（兼复用 `applyStatus` 修复丢失的最后一次 `clear` 并兜底 `ready: false` / `SIGKILL`）、`websocket.Accept` 同源检查。
 2. **前端构建与逻辑验证**：
    - `cd web && pnpm build`（含 `vue-tsc -b`）通过零报错；
-   - 前端单元测试覆盖：`attention` 状态机（`attentionSeq` 去重、首帧空/非空 WS `snapshot` 唯一基线、同页刷新保留未读、**后台收到 `done` → 聚焦切回无新消息 → 再失焦不复亮**、打开已有未读会话再失焦不复亮、前台收信即写 `seenSeq` 再切走不复亮、`session_ended` 及重连 `snapshot` 缺席 ID 减数清理）、HTTP vs WS 逆序合并与 `endedVersion` 挡住任意慢 HTTP（含未知 ID 缓冲与 `pendingRefetch`）、手动与静默刷新并发双向完成顺序、`favicon` `0 → 1 → 0` 异步竞态与 `type` 属性同步恢复，以及 `Shift + Enter` 按前台实证 `harness` 开关、修饰键、`isComposing` / `compositionend` 延迟保护与 `keydown`/`keypress`/`keyup` 分发逻辑。
+   - 前端单元测试覆盖：`attention` 状态机（`attentionSeq` 去重、首帧空/非空 WS `snapshot` 唯一基线、同页刷新保留未读、**后台收到 `done` → 聚焦切回无新消息 → 再失焦不复亮**、打开已有未读会话再失焦不复亮、前台收信即写 `seenSeq` 再切走不复亮、`session_ended` 及重连 `snapshot` 缺席 `knownAtConnect` ID 减数清理）、**建连在途期由 HTTP 新建的普通 Shell 不被紧随而来的旧 WS `snapshot` 误删**、HTTP vs WS 逆序合并与 `endedVersion` 挡住任意慢 HTTP（含未知 ID 缓冲与 `pendingRefetch`）、手动与静默刷新并发双向完成顺序、`favicon` `0 → 1 → 0` 异步竞态与 `type` 属性同步恢复，以及 `Shift + Enter` 按前台实证 `harness` 开关、修饰键、`isComposing` / **`compositionend` 宏任务延迟清标志且旧 `compositionGen` 不覆写新一轮组合态**、`keydown`/`keypress`/`keyup` 分发逻辑。
 3. **隔离环境真实端到端验收（遵循 `AGENTS.md` 使用 `LIMPET_HOME=~/.limpet-dev`，两段测试服务严格串行启停）**：
-   - 使用绝对路径 `.runtime/limpet-server-012`（`-tags limpet_embed`）与显式 `LIMPET_HOME="$HOME/.limpet-dev"`、空闲端口启动临时服务（确保此时 `~/.limpet-dev` 无其他服务占锁），通过 Playwright 真实浏览器验证：
+   - 使用绝对路径 `.runtime/limpet-server-012`（`-tags limpet_embed`）与显式 `LIMPET_HOME="$HOME/.limpet-dev"`、空闲端口启动第一段功能验收服务（确保此时 `~/.limpet-dev` 无其他服务占锁），通过 Playwright 真实浏览器验证：
      - **纯 WS 后台事件链路**（不依赖 5s 轮询）：恢复空窗对账、后台会话 mock `codex` 完成 `working → done` / `blocked` / `error`、自然退出（`op: "ended"`）与强杀兜底后红点与 `(x)` 自动消除；
      - **后台切回与多会话未读**：后台收到 `done` → 切回并聚焦该会话（无新消息）→ 再失焦确认不复亮；
      - **HTTP vs WS 竞态 & 刷新按钮**：受控构造超过 15 秒才返回的旧 HTTP 响应不回滚较新 WS `clear` / `session_ended`；静默轮询与切会话期间刷新按钮不旋转、不禁用，点击手动刷新正常旋转并完成复位；
-     - **键盘、Vim 与 IME**：在 mock 与真实 `codex` 会话中分别验证 `Shift + Enter` 发出 `\x1b[13;2u` 字节与真实 `codex` CLI 插入换行不提交；在**已开启 Harness 改写的会话中**验证 IME 组合输入与选词回车提交正常；验证普通 Shell 与 Vim 插入模式保持原行为（直接启动 `codex` 拉起 Vim 时切出前台后停用改写）；
+     - **键盘、Vim 与 IME**：在 mock 与真实 `codex` 会话中分别验证 `Shift + Enter` 发出 `\x1b[13;2u` 字节与真实 `codex` CLI 插入换行不提交；**使用真实 `VISUAL=vim` 路径验证 `codex` 同 PGID 拉起 Vim 时退回原生键盘（不误退插入模式）**；在**已开启 Harness 改写的会话中**验证 IME 组合输入与选词回车提交正常；验证普通 Shell 保持原行为；
      - 暗色/浅色主题与移动端 `#quick-switch` 布局无溢出。
-   - **串行运行既有重连回归**：先停止上一步服务并关闭测试会话、确认释放 `server.lock` 后，以显式 `LIMPET_HOME="$HOME/.limpet-dev"`、`SERVER_BIN="$PWD/.runtime/limpet-server-012"` 与独立空闲端口对运行 `tests/limet-reconnect-browser-test.mjs` 全量通过。
-   - **未实证外部契约现场补验（U4 必检）**：在 `~/.limpet-dev` 测试环境中拉起已登录的真实联网 `agy`，完成一轮真实对话与正常退出（条件允许并触发一次 `error`），实测 `Shift + Enter` 换行与侧边栏/红点/消退全链路；若因外部登录态或网络条件受限，须在验收报告中显式保留为未完成项，不得静默跳过。
+   - **未实证外部契约现场补验（在第一段测试服务停服前执行）**：同一 `~/.limpet-dev` 第一段测试服务上拉起已登录的真实联网 `agy`，完成一轮真实对话与正常退出（条件允许并触发一次 `error`），实测 `Shift + Enter` 换行与侧边栏/红点/消退全链路；若因外部登录态或网络条件受限，须在验收报告中显式保留为未完成项，不得静默跳过。
+   - **串行运行既有重连回归**：关闭第一段测试服务全部本轮会话并普通 `kill` 停服、确认释放 `server.lock` 后，以显式 `LIMPET_HOME="$HOME/.limpet-dev"`、`SERVER_BIN="$PWD/.runtime/limpet-server-012"` 与独立空闲端口对运行 `tests/limet-reconnect-browser-test.mjs` 全量通过。
