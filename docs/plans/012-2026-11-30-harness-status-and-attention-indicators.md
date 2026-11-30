@@ -1,7 +1,7 @@
 # Plan 012：AI Harness（agy / codex）状态识别、侧边栏显眼动效与标签页未读提醒
 
 - 日期：2026-11-30
-- 对应 Spec：[Spec 012](../specs/012-2026-11-30-harness-status-and-attention-indicators.md)（已修订，待最终核验）
+- 对应 Spec：[Spec 012](../specs/012-2026-11-30-harness-status-and-attention-indicators.md)（已实施并验收）
 - 执行方式：DELEGATED（按 `U1 → U2 → U3 → U4` 顺序推进，供后续交付执行方实施与验收）
 - 约束基线：
   - **环境隔离与上线红线**：Go 单测统一使用 `t.TempDir()`；U4 端到端测试严格遵循根 `AGENTS.md`，一律显式使用 `LIMPET_HOME=~/.limpet-dev` 与绝对路径 `SERVER_BIN`、独立空闲端口；U4 两段测试服务（本轮功能浏览器验收与 `tests/limet-reconnect-browser-test.mjs`）**必须严格串行启停**（前一段关闭测试会话并停服释放 `server.lock` 后再跑下一段），不与手头既有 `~/.limpet-dev` 服务争锁；**严禁**触碰 `~/.limpet`、`/opt/limpet` 与 `deploy/install.sh`；不要加入仅服务于测试的生产后门开关。

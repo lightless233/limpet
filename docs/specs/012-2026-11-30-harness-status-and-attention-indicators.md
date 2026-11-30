@@ -1,7 +1,7 @@
 # Spec 012：AI Harness（agy / codex）状态识别、侧边栏显眼动效与标签页未读提醒
 
 - 日期：2026-11-30
-- 状态：已修订（按五轮 GPT 评审收口，待最终核验）
+- 状态：已实施并验收
 - 来源与前置实证：基于本轮只读实机探测、依赖源码核查与评审复核，各外部契约的实证边界如下：
   - **已实证（`codex` 0.172.0）**：在剥离 `TERM_PROGRAM`、`GHOSTTY_RESOURCES_DIR` 等环境变量、仅保留 `TERM=xterm-256color` 的纯 PTY 下默认发出 OSC 7501 完整生命周期：`state=idle:app=codex` → 启动初始化约 20ms 的 `working → idle` 短暂抖动 → 提交任务后 `state=working:app=codex` → 本轮正常完成后 `state=done:app=codex`（`Ctrl+C` 中断回 `idle` 而非 `done`）；发送 Focus-In `\x1b[I` 不清 `done`，用户按键后切回 `idle`；正常退出发 `\x1b]7501;state=clear\x1b\`。实测在 `TERM=xterm-256color` 下 `\x1b[13;2u` 与 `\x1b\r` 均能插入换行而不提交（`\x1b[27;2;13~` 与 `\n` 被忽略）。上游源码核实：`codex` 0.172.0 直接拉起继承 stdin 的 `$VISUAL`/`$EDITOR` 子进程（未新建进程组，保持同一 PGID），并在交接前发送 OSC 7501 根 `clear`。
   - **已实证（`agy` 1.5.20）**：启动时发 `\x1b]7501;?\x07` 主动探测终端能力，收到 `libghostty` 协议应答后立刻开始上报 OSC 7501（`app=antigravity`，BEL `\x07` 结尾，如 `state=blocked:kind=auth:app=antigravity:msg=...`），但部分退出路径（如登录屏 `Ctrl+C`）仅发 `state=idle:app=antigravity` 而非 `state=clear`；启动发送 `\x1b[>4m\x1b[>4;2m\x1b[>5u`，内置键位支持 `shift+enter`（`\x1b[13;2u`）与 `alt+enter`（`\x1b\r`）换行。
