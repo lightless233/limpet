@@ -198,11 +198,12 @@
   user-select: text;
 }
 
-.terminal-selection-text ::selection {
+.terminal-selection-text::selection, .terminal-selection-text ::selection {
   background: #205482;
   color: #fff;
 }
 
+:root[data-theme="light"] .terminal-selection-text::selection,
 :root[data-theme="light"] .terminal-selection-text ::selection {
   background: #bfd8f2;
   color: #1f242c;

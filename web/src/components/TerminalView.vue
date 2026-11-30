@@ -49,7 +49,7 @@ import {
   multilinePaste, navigationInput, pinchFontSize, readStoredFontSize, stickyControl, syncInput,
 } from '../mobile-input'
 import {
-  expandSelectionWindow, initialSelectionWindow, isTouchContextMenu, remainingSelectionRows, snapshotSelection,
+  expandSelectionWindow, initialSelectionWindow, isTouchContextMenu, remainingSelectionRows, selectionWindowText, snapshotSelection,
   type ContextGesture, type SelectionSnapshot, type SelectionWindow,
 } from '../terminal-selection'
 import { resolvedTheme, setThemeMode, themeMode, type ResolvedTheme, type ThemeMode } from '../theme'
@@ -91,7 +91,7 @@ const horizontalRange = ref(0)
 const composerInput = useTemplateRef('composerInput')
 const realtimeInput = useTemplateRef('realtimeInput')
 const selectionScroll = useTemplateRef('selectionScroll')
-const viewportAnchor = useTemplateRef<HTMLSpanElement[]>('viewportAnchor')
+const viewportAnchor = useTemplateRef<HTMLSpanElement>('viewportAnchor')
 const term = shallowRef<Terminal>()
 const fatalError = ref('')
 const scrollbackInput = useTemplateRef('scrollbackInput')
@@ -757,7 +757,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     if (local.length === 1) pinchLocked = false
     const point = local.length === 1 && event.touches.length === 1 ? local[0] : undefined
     touch = point ? { x: point.clientX, y: point.clientY, remaining: 0 } : undefined
-    if (!event.cancelable || pinchLocked || event.touches.length !== 2 || local.length !== 2) return
+    if (!event.cancelable || event.touches.length !== 2 || local.length !== 2) return
     const first = local[0]!
     const second = local[1]!
     const startDist = distance(first, second)
@@ -929,8 +929,8 @@ function composerEnter(e: KeyboardEvent) {
 let inputGen = 0
 let synced = ''
 let sentinel = false
-let composition: { gen: number; input: HTMLInputElement } | undefined
-let discardedCompositionInput: HTMLInputElement | undefined
+type RealtimeComposition = { gen: number; input: HTMLInputElement; ended: boolean }
+let composition: RealtimeComposition | undefined
 let compositionTimer = 0
 
 function realtimeActive() {
@@ -946,16 +946,34 @@ function writeRealtimeMirror() {
   if (sentinel) input.setSelectionRange(1, 1)
 }
 
+function restoreSentinelCaret() {
+  const input = realtimeInput.value
+  if (sentinel && input && document.activeElement === input && input.value === INPUT_SENTINEL &&
+      input.selectionStart === 0 && input.selectionEnd === 0) {
+    input.setSelectionRange(1, 1)
+  }
+}
+
+function realtimeFocus() {
+  writeRealtimeMirror()
+  queueMicrotask(restoreSentinelCaret)
+}
+
 function resetRealtimeInput() {
   inputGen++
   synced = ''
   sentinel = false
-  writeRealtimeMirror()
+  const input = realtimeInput.value
+  if (input && composition?.input === input) input.value = ''
+  else writeRealtimeMirror()
 }
 
 function syncRealtime(input: HTMLInputElement): boolean {
   const text = inputText(input.value, sentinel, input.selectionEnd)
-  const baseline = syncInput(synced, text, realtimeActive(), (data) => sendInput(encoder.encode(data)))
+  const active = realtimeActive()
+  const control = active && ctrlSticky.value && !synced && stickyControl(text)
+  if (control) return sendStickyControl(control)
+  const baseline = syncInput(synced, text, active, (data) => sendInput(encoder.encode(data)))
   if (baseline === null) {
     resetRealtimeInput()
     return false
@@ -980,8 +998,17 @@ function startComposition(event: CompositionEvent) {
   const input = realtimeInput.value
   if (!input || input !== event.currentTarget || !realtimeActive()) return
   clearTimeout(compositionTimer)
-  discardedCompositionInput = undefined
-  composition = { gen: inputGen, input }
+  composition = { gen: inputGen, input, ended: false }
+}
+
+function flushComposition(started: RealtimeComposition): boolean {
+  if (composition !== started) return false
+  clearTimeout(compositionTimer)
+  composition = undefined
+  if (started.input !== realtimeInput.value) return false
+  if (canCommitComposition(started.gen, inputGen, realtimeActive())) return syncRealtime(started.input)
+  writeRealtimeMirror()
+  return false
 }
 
 function endComposition(event: CompositionEvent) {
@@ -990,19 +1017,10 @@ function endComposition(event: CompositionEvent) {
     if (event.currentTarget === realtimeInput.value) writeRealtimeMirror()
     return
   }
+  started.ended = true
   clearTimeout(compositionTimer)
   // 最后一次 input 可能紧跟在 compositionend 之后，合并到同一次提交。
-  compositionTimer = window.setTimeout(() => {
-    if (composition !== started) return
-    composition = undefined
-    if (started.input !== realtimeInput.value) return
-    if (canCommitComposition(started.gen, inputGen, realtimeActive())) {
-      syncRealtime(started.input)
-    } else {
-      discardedCompositionInput = started.input
-      writeRealtimeMirror()
-    }
-  }, 0)
+  compositionTimer = window.setTimeout(() => flushComposition(started), 0)
 }
 
 function realtimeBlur() {
@@ -1019,32 +1037,27 @@ function realtimeBeforeInput(event: InputEvent) {
 }
 
 function sendStickyControl(bytes: Uint8Array) {
-  sendInput(bytes)
+  const sent = sendInput(bytes)
   ctrlSticky.value = false
   resetRealtimeInput()
+  return sent
 }
 
 function realtimeEdit(event: InputEvent) {
   const input = realtimeInput.value
   if (!input || event.currentTarget !== input || composition?.input === input) return
+  const type = event.inputType ?? ''
+  if (event.isComposing || type === 'insertCompositionText' || type === 'deleteCompositionText') return
   if (!realtimeActive()) {
     resetRealtimeInput()
     return
   }
-  if (event.isComposing || event.inputType.includes('Composition') ||
-      (!event.inputType && input === discardedCompositionInput)) {
-    writeRealtimeMirror()
-    return
-  }
-  discardedCompositionInput = undefined
-  if (event.inputType === 'deleteContentBackward' && sentinel && !input.value) {
+  if (type === 'deleteContentBackward' && sentinel && !input.value) {
     if (sendInput(Uint8Array.of(0x7f))) writeRealtimeMirror()
     else resetRealtimeInput()
     return
   }
-  const control = ctrlSticky.value && event.inputType === 'insertText' && stickyControl(event.data ?? '')
-  if (control) sendStickyControl(control)
-  else syncRealtime(input)
+  syncRealtime(input)
 }
 
 function realtimePaste(event: ClipboardEvent) {
@@ -1061,17 +1074,18 @@ function realtimePaste(event: ClipboardEvent) {
 function submitRealtime() {
   const input = realtimeInput.value
   if (!input || !realtimeActive()) return
-  if (composition?.input === input) {
+  const pending = composition?.input === input ? composition : undefined
+  if (pending && !pending.ended) {
     resetRealtimeInput()
     return
   }
-  if (!syncRealtime(input)) return
+  if (!(pending ? flushComposition(pending) : syncRealtime(input))) return
   sendInput(Uint8Array.of(0x0d))
   resetRealtimeInput()
 }
 
 function realtimeKey(event: KeyboardEvent) {
-  if (event.isComposing || event.keyCode === 229 || composition?.input === event.currentTarget) return
+  if (event.isComposing || event.keyCode === 229 || (composition?.input === event.currentTarget && !composition.ended)) return
   if (event.ctrlKey || event.altKey || event.metaKey) return
   if (event.key === 'Enter') {
     if (!event.shiftKey) {
@@ -1103,9 +1117,9 @@ function realtimeKey(event: KeyboardEvent) {
 
 const selection = shallowRef<{ snapshot: SelectionSnapshot; window: SelectionWindow }>()
 const selectionOpen = computed(() => selection.value !== undefined)
-const selectionLines = computed(() => {
+const selectionText = computed(() => {
   const view = selection.value
-  return view?.snapshot.lines.slice(view.window.start, view.window.end) ?? []
+  return view ? selectionWindowText(view.snapshot, view.window) : { before: '', fromAnchor: '' }
 })
 const selectionRemaining = computed(() => {
   const view = selection.value
@@ -1137,7 +1151,7 @@ async function toggleSelection() {
   if (selection.value !== view || !scroller || !snapshot.lines.length) return
   if (snapshot.atBottom) scroller.scrollTop = scroller.scrollHeight
   else {
-    const anchor = viewportAnchor.value?.[0]
+    const anchor = viewportAnchor.value
     if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top
   }
 }
@@ -1316,17 +1330,14 @@ function reloadPage() {
         </div>
         <div ref="selectionScroll" class="terminal-selection-scroll min-h-0 flex-1 px-2" tabindex="0"
           role="region" aria-label="终端文本">
-          <template v-if="selectionLines.length">
+          <template v-if="selection.snapshot.lines.length">
             <div class="terminal-selection-chrome py-1 text-xs text-[var(--limpet-muted)]">
               <button v-if="selectionRemaining.before" class="control" @click="loadSelection('before')">
                 加载更早（{{ selectionRemaining.before }} 行）
               </button>
               <span v-else class="block py-1">{{ selection.snapshot.truncatedBefore ? '已到本次快照边界' : '已到最早保留行' }}</span>
             </div>
-            <pre class="terminal-selection-text" :style="{ fontSize: fontSize + 'px' }"><span
-              v-for="(line, index) in selectionLines" :key="line.start"
-              :ref="line === selection.snapshot.lines[selection.snapshot.anchorIndex] ? 'viewportAnchor' : undefined"
-            >{{ line.text + (index < selectionLines.length - 1 ? '\n' : '') }}</span></pre>
+            <pre class="terminal-selection-text" :style="{ fontSize: fontSize + 'px' }">{{ selectionText.before }}<span ref="viewportAnchor"></span>{{ selectionText.fromAnchor }}</pre>
             <div v-if="selectionRemaining.after" class="terminal-selection-chrome py-1 text-xs">
               <button class="control" @click="loadSelection('after')">加载更新（{{ selectionRemaining.after }} 行）</button>
             </div>
@@ -1368,7 +1379,8 @@ function reloadPage() {
         <input ref="realtimeInput" type="text" aria-label="实时输入" placeholder="实时输入"
           class="terminal-realtime min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-control)] px-2"
           autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" :disabled="status !== 'connected'"
-          @focus="writeRealtimeMirror" @blur="realtimeBlur" @keydown="realtimeKey" @beforeinput="realtimeBeforeInput"
+          @focus="realtimeFocus" @click="restoreSentinelCaret" @blur="realtimeBlur"
+          @keydown="realtimeKey" @beforeinput="realtimeBeforeInput"
           @input="realtimeEdit" @compositionstart="startComposition" @compositionend="endComposition" @paste="realtimePaste" />
         <button type="submit" class="control shrink-0" aria-label="发送回车" title="发送回车"
           :disabled="status !== 'connected'" @pointerdown="keepRealtimeFocus">

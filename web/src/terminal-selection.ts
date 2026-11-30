@@ -102,6 +102,14 @@ export function remainingSelectionRows(snapshot: SelectionSnapshot, window: Sele
   }
 }
 
+export function selectionWindowText({ lines, anchorIndex }: SelectionSnapshot, { start, end }: SelectionWindow) {
+  const before = lines.slice(start, anchorIndex).map((line) => line.text)
+  return {
+    before: before.length ? before.join('\n') + '\n' : '',
+    fromAnchor: lines.slice(anchorIndex, end).map((line) => line.text).join('\n'),
+  }
+}
+
 export type ContextGesture = { source: string; time: number }
 
 export function isTouchContextMenu(

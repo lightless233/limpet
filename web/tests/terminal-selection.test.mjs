@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  expandSelectionWindow, initialSelectionWindow, isTouchContextMenu, remainingSelectionRows, snapshotSelection,
+  expandSelectionWindow, initialSelectionWindow, isTouchContextMenu, remainingSelectionRows, selectionWindowText, snapshotSelection,
 } from '../src/terminal-selection.ts'
 
 function buffer(length, viewportY, baseY, text = String, wraps = () => false) {
@@ -40,6 +40,22 @@ test('snapshot merges wrapped wide characters and preserves a wrapped row zero',
   assert.equal(empty.anchorIndex, -1)
   assert.deepEqual(initialSelectionWindow(empty), { start: 0, end: 0 })
   assert.deepEqual(remainingSelectionRows(empty, initialSelectionWindow(empty)), { before: 0, after: 0 })
+  assert.deepEqual(selectionWindowText(empty, initialSelectionWindow(empty)), { before: '', fromAnchor: '' })
+})
+
+test('window text splits at the anchor without adding or losing line breaks', () => {
+  const text = ['外', '一', '二', '', '锚', '后', '界外']
+  const snapshot = snapshotSelection(buffer(7, 4, 6, (row) => text[row], (row) => row === 2), 2)
+  assert.deepEqual(selectionWindowText(snapshot, { start: 1, end: 5 }), {
+    before: '一二\n\n', fromAnchor: '锚\n后',
+  })
+  assert.deepEqual(selectionWindowText(snapshot, { start: 3, end: 4 }), {
+    before: '', fromAnchor: '锚',
+  })
+  const blankAnchor = snapshotSelection(buffer(7, 3, 6, (row) => text[row]), 2)
+  assert.deepEqual(selectionWindowText(blankAnchor, { start: 2, end: 5 }), {
+    before: '二\n', fromAnchor: '\n锚',
+  })
 })
 
 test('freeze uses the half-open viewport with separate hard limits for each wrapped edge', () => {
