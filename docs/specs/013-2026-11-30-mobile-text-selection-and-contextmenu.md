@@ -1,7 +1,7 @@
 # Spec 013：移动端输入托管（实时同步输入框 + 禁弹键盘）、双指缩放字号与只读文本选择层
 
 - 日期：2026-11-30
-- 状态：已定稿（完成多轮 GPT 审计收敛，可执行）
+- 状态：已实施并验收（自动化验收通过，§6.4 真机待用户确认）
 - 来源与前置实证：2026-11-30 手机端长按选中复制故障排查、Orca 移动端交互参考及源码核查，各前置事实与验证边界如下：
   - **已实证（`@xterm/xterm@6.0.0` `contextmenu`、焦点与 `disableStdin` 副作用）**：
     - `xterm.js` 在非 Firefox 浏览器下于终端元素监听 `contextmenu` 并调用 `rightClickHandler`（Firefox 挂在右键 `mousedown` 上；所查 Gecko 长按路径直接派发 `contextmenu` 而不先发右键 `mousedown`），将隐藏的可编辑 `.xterm-helper-textarea` 移动至点击/长按坐标并立即执行 `textarea.focus()`，同时把 `selectionText` 写入 `textarea` 并 `select()`。`rightClickSelectsWord` 取自基于 `navigator.platform` 判定的 `isMac`（不能直接等同于所有桌面设备），手机端默认为 `false`。

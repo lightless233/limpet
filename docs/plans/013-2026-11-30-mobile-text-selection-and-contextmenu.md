@@ -1,7 +1,8 @@
 # Plan 013：移动端输入托管（实时同步输入框 + 禁弹键盘）、双指缩放字号与只读文本选择层
 
 - 日期：2026-11-30
-- 对应 Spec：[Spec 013](../specs/013-2026-11-30-mobile-text-selection-and-contextmenu.md)（已定稿，可执行）
+- 对应 Spec：[Spec 013](../specs/013-2026-11-30-mobile-text-selection-and-contextmenu.md)
+- 状态：已实施并验收（自动化验收通过，Spec §6.4 真机待用户确认）
 - 执行方式：DELEGATED（按 `U1 → U2 → U3` 顺序推进，供后续交付执行方实施与验收）
 - 约束基线：
   - **环境隔离与上线红线**：U3 端到端测试严格遵循根 `AGENTS.md`，一律显式使用 `LIMPET_HOME=~/.limpet-dev` 与绝对路径 `SERVER_BIN`、独立空闲端口；两段浏览器测试服务（本轮专项与既有 `tests/limet-reconnect-browser-test.mjs`）**必须严格串行启停**（前一段在 `try/finally` 中关闭自身创建的会话、等待对应 worker socket 消失、删除自身创建的会话 UUID 归档并用普通 `kill` 停服释放 `server.lock` 后，再启动下一段）；**严禁**主动修改 `~/.limpet-dev/settings.json` 或修改既有 `tests/limet-reconnect-browser-test.mjs`，**严禁**触碰 `~/.limpet`、`/opt/limpet` 与 `deploy/install.sh`；不引入仅服务于测试的生产后门。
