@@ -362,3 +362,34 @@ func TestWebLaunchKeepsWebSessionMode(t *testing.T) {
 		t.Fatal("web launch activated CLI resize semantics")
 	}
 }
+
+func TestWebPresetForegroundAfterSlowLogin(t *testing.T) {
+	m := testManager(t)
+	bin := loginFixture(t)
+	home := filepath.Dir(bin)
+	writeLaunchFixture(t, filepath.Join(home, ".zshrc"), `export PATH="$HOME/bin:$PATH"
+if [[ -t 0 ]]; then
+    printf 'starting login shell\n'
+    read -t 2 ignored || true
+fi
+`, 0o600)
+	writeLaunchFixture(t, filepath.Join(bin, "codex"), "#!/bin/sh\nprintf '\\033]7501;state=idle:app=codex\\007'\nsleep 15\n", 0o700)
+	id := createWeb(t, m, `{"preset":"codex"}`)["id"]
+	path := filepath.Join(m.workersDir, id+".sock")
+	ack, err := probeWorker(path, id)
+	if err != nil || ack.Harness != "" {
+		t.Fatalf("仅登录 Shell 在前台时启用了 Harness: %+v, %v", ack, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		ack, err = probeWorker(path, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ack.Harness == "codex" && ack.Status != nil && ack.Status.State == "idle" {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("同 PGID exec 到 Codex 后未获得前台实证: %+v, status=%+v", ack, ack.Status)
+}

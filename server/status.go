@@ -564,6 +564,9 @@ func (f *foregroundProcess) inspect() foregroundIdentity {
 		}
 		next.shell = isShell(name) && next.group == f.base && f.shell
 		next.wrapper = name == "node" || name == "nodejs" || name == "bun" || name == "deno"
+		if f.direct && next.group == f.base && isShell(name) {
+			next.wrapper = true // the Web preset still needs to exec its target
+		}
 		if next.shell {
 			return next
 		}

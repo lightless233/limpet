@@ -75,26 +75,35 @@ async function portFree(port) {
   })
 }
 async function startServer() {
-  server = spawn(SERVER_BIN, {
+  const child = server = spawn(SERVER_BIN, {
     cwd: repoRoot,
     env: { ...process.env, LIMPET_ADDR: `127.0.0.1:${PORT}` },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'inherit', 'inherit'],
   })
-  server.stdout.resume()
-  server.stderr.resume()
+  let spawnError
+  child.once('error', (error) => { spawnError = error })
+  let lastError
   const t0 = Date.now()
   while (Date.now() - t0 < 10000) {
+    if (spawnError) throw spawnError
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`server 启动时退出（exit=${child.exitCode}，signal=${child.signalCode}）`)
+    }
     try {
-      if ((await fetch(`${BASE}/api/term`)).ok) return
-    } catch {}
+      const response = await fetch(`${BASE}/api/term`)
+      if (response.ok) return
+      lastError = new Error(`检测 server 就绪返回 HTTP ${response.status}`)
+    } catch (error) {
+      lastError = error
+    }
     await sleep(100)
   }
-  throw new Error('server 未在 10s 内就绪')
+  throw new Error('server 未在 10s 内就绪', { cause: lastError })
 }
 async function stopServer() {
   const s = server
   server = null
-  if (!s) return
+  if (!s?.pid || s.exitCode !== null || s.signalCode !== null) return
   s.kill('SIGTERM')
   await new Promise((r) => s.once('exit', r))
 }
@@ -105,7 +114,7 @@ async function stopServer() {
 //   stall    现有 WebSocket 连接上 server → 浏览器方向的字节全部丢弃（无声失联）
 //   authdown 对新到的 GET /api/term 直接回 302（Access 登录态失效）
 let mode = 'normal'
-let wsOpens = 0 // 经中继建立的 WebSocket 连接数（页面的每次接入算一次）
+let wsOpens = 0 // 经中继建立的终端 WebSocket 连接数
 const conns = new Set()
 const relay = createServer((client) => {
   const upstream = connect(PORT, '127.0.0.1')
@@ -127,7 +136,8 @@ const relay = createServer((client) => {
         return
       }
       c.ws = /^GET \/api\/ws\//.test(first)
-      if (c.ws) wsOpens++
+      c.terminal = /^GET \/api\/ws\/term\//.test(first)
+      if (c.terminal) wsOpens++
       if (mode === 'authdown' && !c.ws) {
         // 中继只检查每条 TCP 连接的第一个请求，模拟 Access 时避免复用 HTTP 连接。
         const headers = first.replace(/\r\nConnection:[^\r\n]*/i, '')
@@ -151,8 +161,12 @@ const relay = createServer((client) => {
   client.on('error', drop)
   upstream.on('error', drop)
 })
-const relayCut = () => {
-  for (const c of conns) { c.client.destroy(); c.upstream.destroy() }
+const relayCut = ({ terminalOnly = false } = {}) => {
+  for (const c of conns) {
+    if (terminalOnly && !c.terminal) continue
+    c.client.destroy()
+    c.upstream.destroy()
+  }
 }
 const relayStall = () => {
   for (const c of conns) if (c.ws) c.stalled = true
@@ -270,20 +284,26 @@ try {
   console.log('S3 网络闪断与旧核对结果')
   let releaseCheck
   const holdCheck = new Promise((resolve) => { releaseCheck = resolve })
+  const checking = Promise.withResolvers()
   const listURL = `${ORIGIN}/api/term`
   await page.route(listURL, async (route) => {
+    checking.resolve(route.request())
     await holdCheck
     await route.fulfill({ json: [] })
   }, { times: 1 })
-  const checking = page.waitForRequest(listURL, { timeout: 8000 })
+  const checkRequested = page.waitForRequest(listURL, { timeout: 8000 })
   try {
-    relayCut()
-    await checking
+    // Keep the global events connection healthy so its auth probe does
+    // not race the terminal's delayed session check on the same URL.
+    relayCut({ terminalOnly: true })
+    const seenRequest = await checkRequested
+    const oldRequest = await checking.promise
+    has('拦截的是同一条在途核对请求', seenRequest === oldRequest)
     has('会话核对仍挂起时徽标已显示「重连中」', (await badgeText()) === '重连中')
     await page.evaluate(() => window.dispatchEvent(new Event('online')))
     await waitBadge('已连接')
     has('online 可以在核对返回前接回会话', true)
-    const oldResponse = page.waitForResponse(listURL, { timeout: 5000 })
+    const oldResponse = page.waitForResponse((response) => response.request() === oldRequest, { timeout: 5000 })
     releaseCheck()
     await oldResponse
     await sleep(250)
@@ -439,7 +459,7 @@ try {
   }, { times: 1 })
   const checkingComposerSession = page.waitForRequest(listURL, { timeout: 8000 })
   try {
-    relayCut()
+    relayCut({ terminalOnly: true })
     await checkingComposerSession
     await waitBadge('重连中')
     await draft.press('Enter')
@@ -510,17 +530,33 @@ try {
   has('关闭完成后会话从列表移除', true)
 } catch (e) {
   has(`执行中断：${e instanceof Error ? e.message.split('\n')[0] : e}`, false)
+  console.error(e)
 } finally {
-  for (const id of ids) await fetch(`${BASE}/api/term/${id}/close`, { method: 'POST' }).catch(() => {})
+  async function cleanup(label, action) {
+    try {
+      await action()
+    } catch (error) {
+      has(label, false, error.message)
+      console.error(error)
+    }
+  }
+  for (const id of ids) {
+    await cleanup(`关闭测试会话 ${id}`, async () => {
+      const response = await fetch(`${BASE}/api/term/${id}/close`, { method: 'POST' })
+      if (!response.ok && response.status !== 404) {
+        throw new Error(`HTTP ${response.status}: ${await response.text()}`)
+      }
+    })
+  }
   // 有界等待本轮创建的 worker 全部退出（socket 消失），替代固定时长的盲等。
   const t0 = Date.now()
   while (Date.now() - t0 < 15000 && ids.some((id) => existsSync(workerSock(id)))) await sleep(100)
-  await browser?.close().catch(() => {})
+  const survivors = ids.filter((id) => existsSync(workerSock(id)))
+  has('清理本轮 worker sockets', survivors.length === 0, survivors.join(', '))
+  await cleanup('关闭测试浏览器', () => browser?.close())
   relay.close()
-  await stopServer().catch(() => {})
-  try {
-    rmSync(markFile, { force: true })
-  } catch {}
+  await cleanup('停止测试 server', stopServer)
+  await cleanup('清理输入标记', () => rmSync(markFile, { force: true }))
 }
 console.log(pass ? '=> 通过' : '=> 失败')
 process.exit(pass ? 0 : 1)

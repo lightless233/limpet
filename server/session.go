@@ -197,7 +197,11 @@ func startSession(paths sessionPaths, id string, config *workerConfig, first *vi
 		return nil, fmt.Errorf("启动 %s 失败: %w", filepath.Base(argv[0]), err)
 	}
 	s.cmd, s.ptmx = cmd, ptmx
-	s.status.start(ptmx, cmd.Process.Pid, filepath.Base(argv[0]), paths.socketDir, id)
+	command := filepath.Base(argv[0])
+	if config != nil && config.webCommand != "" {
+		command = config.webCommand
+	}
+	s.status.start(ptmx, cmd.Process.Pid, command, paths.socketDir, id)
 	// 录制在 PTY 启动成功后才建立：检查点按稳态快照调度落盘，退出前由 finish
 	// 调 close() 完成最终落盘。
 	s.rec = newRecording(id, paths.histDir, defaultSnapshotSchedule, s.captureSnapshot)

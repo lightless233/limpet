@@ -33,6 +33,7 @@ type workerConfig struct {
 	Dims            viewerDims
 	Name            string
 	WaitFirstViewer bool
+	webCommand      string
 }
 
 type webLaunchConfig struct {
@@ -110,7 +111,8 @@ func runWorker(uuid string, paths sessionPaths) error {
 		}
 		config = &workerConfig{
 			Argv: web.Argv, Cwd: web.Cwd, Name: web.Name,
-			Dims: viewerDims{Cols: gridCols, Rows: gridRows},
+			Dims:       viewerDims{Cols: gridCols, Rows: gridRows},
+			webCommand: web.Cmd,
 		}
 		command = web.Cmd
 	} else {
