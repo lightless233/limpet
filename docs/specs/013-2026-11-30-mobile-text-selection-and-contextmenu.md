@@ -1,12 +1,12 @@
 # Spec 013：移动端长按误弹键盘隔离与只读文本选择层
 
 - 日期：2026-11-30
-- 状态：待审计（草案）
+- 状态：待复审（已按首轮审计修订）
 - 来源与前置实证：2026-11-30 手机端长按选中与复制故障排查及源码核查，各前置事实与验证边界如下：
-  - **已实证（`@xterm/xterm@6.0.0` `contextmenu` 与焦点机制）**：`xterm.js` 在终端元素上监听 `contextmenu` 并调用 `rightClickHandler`，将隐藏的可编辑 `.xterm-helper-textarea` 移动至点击/长按坐标（`20×20px`、`z-index: 1000`）后立即执行 `textarea.focus()`，同时把 `selectionText` 写入 `textarea` 并 `select()`。移动端 `rightClickSelectsWord` 默认为 `false`（仅 `isMac` 为 `true`），导致手机端长按终端时在手指正下方聚焦了一个空的可编辑输入框，直接触发虚拟键盘弹出且系统菜单仅显示「粘贴」。
-  - **已实证（`@xterm/addon-webgl@0.19.0` 与触控选区边界）**：[TerminalView.vue](file:///home/lightless/program/limpet/web/src/components/TerminalView.vue) 在支持硬件 WebGL2 的设备上启用 `WebglAddon`，`RenderService` 会卸载 `DomRenderer` 并移除 `.xterm-rows`，终端内容区仅保留 `<canvas>` 位图；同时 `xterm.js` 的 `SelectionService` 仅监听 `mousedown` / `mousemove` / `mouseup` 而无触控选区实现，且 [TerminalView.vue](file:///home/lightless/program/limpet/web/src/components/TerminalView.vue) 为绕开 `xterm.js 6.0.0` 触摸纵滚回归对单指垂直 `touchmove` 调用了 `event.preventDefault()`。因此即使 CSS 设置 `user-select: text`，也无法在画布上通过原生触摸长按选词并跨屏拖拽选择。
-  - **已实证（缓冲区 API 能力）**：`xterm.js` `terminal.buffer.active`（覆盖 `normal` 主屏与 `alternate` 备用屏）提供 `baseY`、`viewportY`、`length` 及 `getLine(y)`（含 `isWrapped` 软换行标记与 `translateToString(trimRight)`），可稳定提取保持逻辑行完整性与空格原貌的只读纯文本快照。
-  - **待真机手工验收边界（归入 §5.4）**：iOS Safari 与 Android Chrome 真机下的触控 `contextmenu` 事件属性表现、虚拟键盘抑制效果、原生水滴手柄跨屏边缘自动滚屏手感、以及轻点终端打字与输入条粘贴体验，须由真机实测最终确认（自动化浏览器测试仅覆盖通路与契约，不替代真机触控手感）。
+  - **已实证（`@xterm/xterm@6.0.0` `contextmenu` 与焦点机制）**：`xterm.js` 在非 Firefox 浏览器下于终端元素监听 `contextmenu` 并调用 `rightClickHandler`（Firefox 挂在右键 `mousedown` 上），将隐藏的可编辑 `.xterm-helper-textarea` 移动至点击/长按坐标并立即执行 `textarea.focus()`，同时把 `selectionText` 写入 `textarea` 并 `select()`。`rightClickSelectsWord` 取自基于 `navigator.platform` 判定的 `isMac`（不能直接等同于所有桌面设备），手机端默认为 `false`，导致手机长按终端时在手指正下方聚焦了一个空的可编辑输入框，直接触发虚拟键盘弹出且系统菜单仅显示「粘贴」。此外，`xterm.js` 在 `mousedown` 监听器中也会独立调用 `focus()`。
+  - **已实证（`@xterm/addon-webgl@0.19.0` 与触控选区边界）**：[TerminalView.vue](file:///home/lightless/program/limpet/web/src/components/TerminalView.vue) 在支持硬件 WebGL2 的设备上启用 `WebglAddon`，`RenderService` 会替换并销毁 `DomRenderer`、清除旧 `.xterm-rows`，终端正文由 `<canvas>` 位图绘制（输入助手及其他辅助 DOM 仍保留）；同时 `xterm.js` 的 `SelectionService` 仅监听 `mousedown` / `mousemove` / `mouseup` 而无触控选区实现，且 [TerminalView.vue](file:///home/lightless/program/limpet/web/src/components/TerminalView.vue) 会在单指垂直手势应由 `xterm` 历史滚动处理时取消 `touchmove`。因此即使 CSS 设置 `user-select: text`，也无法在画布上通过原生触摸长按选词并跨屏拖拽选择。
+  - **已实证（缓冲区 API 能力与复制语义）**：`xterm.js` `terminal.buffer.active`（覆盖 `normal` 主屏与 `alternate` 备用屏）提供 `baseY`、`viewportY`、`length` 及 `getLine(y)`（含 `isWrapped` 软换行标记与 `translateToString(trimRight)`）。按行裁剪尾部空单元格、合并 `isWrapped` 续行并将 `\u00a0` 转为普通空格的生成结果与 `xterm.js` 原生剪贴板复制语义一致（反映当前缓冲区内容，不还原原始 PTY 字节流，也不保留 TUI 擦除后的空白网格列距）。
+  - **真机边界与拦截范围声明（归入 §5.4）**：本 Spec 的触控拦截覆盖到达终端宿主的 `contextmenu` → `xterm.js` `rightClickHandler` 路径；iOS Safari 与 Android Chrome 真机下长按是否触及浏览器自身的命中聚焦路径或系统 callout、原生水滴手柄跨屏边缘自动滚屏手感、以及轻点终端打字与输入条粘贴体验，须由真机实测最终确认（自动化浏览器测试仅覆盖通路与契约，不替代真机触控手感）。
 - 关联：
   - **零后端改动**：完全保持 `server/`、`go.mod`、`go.sum` 及 WebSocket / control 协议不变；
   - 延续 [Spec 005](005-2026-11-23-heartbeat-auto-reconnect-and-systemd.md) 自动重连与不抢焦契约、[Spec 007](007-2026-11-26-web-ui-pwa-and-lock-width.md) 移动端底部快捷键栏与输入条契约、[Spec 008](008-2026-11-28-xtermjs-webgl-frontend.md) 桌面剪贴板与 WebGL 渲染契约，以及 [Spec 009](009-2026-11-28-configurable-scrollback.md) 大规模 scrollback 性能基线。
@@ -18,20 +18,20 @@
 
 ## 一、触控 `contextmenu` 隔离与粘贴通路契约
 
-### 1.1 终端宿主捕获阶段触控拦截
+### 1.1 终端宿主触控拦截与来源判定
 
-- 在终端挂载宿主容器（`.terminal-host`）上于 **捕获阶段（`capture: true`）** 监听 `contextmenu`：
-  - 当判定本次 `contextmenu` 属于触控来源时，调用 `event.preventDefault()` 与 `event.stopPropagation()`，使其在到达 `xterm.js` 内部元素监听器前终止，绝不触发 `rightClickHandler` 对 `.xterm-helper-textarea` 的重定位与聚焦；
-  - 当判定属于非触控（如桌面鼠标右键）时，**完全放行**，保持原有 `xterm.js` 右键选区/粘贴菜单行为不变。
-- **触控来源精准判定规则**：
-  1. 若 `contextmenu` 事件自身携带非空 `pointerType`（部分现代浏览器 `PointerEvent` 扩展字段）：仅当为 `'touch'` 或 `'pen'` 时判定为触控拦截；若为 `'mouse'` 则直接放行；
-  2. 若事件缺失 `pointerType` 或为空字符串，则依据终端宿主内记录的最近一次指针按下/触摸来源（如 `pointerdown` / `touchstart` 与 `mousedown` 的区分）判定：最近输入为触控（`'touch'` / `'pen'`）时拦截，最近输入为 `'mouse'` 时放行；
-  3. 若既无事件 `pointerType` 又无任何先验指针记录（如直接合成的 `contextmenu` 事件），则仅在 `matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches` 时拦截，确保带有精确指针的桌面/二合一设备右键不被误伤。
-- 在 `@media (pointer: coarse)` 下，仅对 `.terminal-host` 及其内部终端画布施加 `-webkit-touch-callout: none`；**严禁**对只读文本选择层、输入条 `<textarea>` 或回滚设置输入框施加 `-webkit-touch-callout: none` 或 `user-select: none`。
+- 在终端挂载宿主容器（`.terminal-host`）上，于事件到达 `xterm.js` 内部右键处理器之前拦截触控来源的 `contextmenu`：
+  - 当判定本次 `contextmenu` 属于触控来源时，阻止其默认行为并终止传播，确保绝不触发 `xterm.js` 的 `rightClickHandler` 对 `.xterm-helper-textarea` 的重定位与聚焦；
+  - 当判定属于鼠标右键或键盘调出的上下文菜单时，**完全放行**，保持原有右键选区/粘贴菜单行为不变。
+- **按本次手势窗口精确判定来源（防兼容事件覆盖与陈旧状态污染）**：
+  1. 若 `contextmenu` 事件自身携带非空 `pointerType`：`'touch'` 或 `'pen'` 判定拦截，`'mouse'` 直接放行；
+  2. 若 `contextmenu` 事件缺失 `pointerType` 或为空字符串，则依据本次手势窗口内终端宿主收到的最近一次指针按下来源（如 `pointerdown`）判定：**绝不**让触摸手势末尾浏览器补发的兼容 `mousedown` 覆盖该次触摸记录；同时任何键盘按键操作（`keydown`）均清除先前的触控手势标记，确保陈旧触摸记录不误伤随后键盘触发的上下文菜单；
+  3. 若既无事件 `pointerType` 又无未失效的先验手势记录，仅在纯触控环境（`(pointer: coarse)` 且非 `(any-pointer: fine)`）下拦截，确保主指针为精确指针或同时连接鼠标的设备不被误伤。
+- 在 `@media (pointer: coarse)` 下，仅对终端画布宿主施加 `-webkit-touch-callout: none`；**严禁**对只读文本选择层、输入条 `<textarea>` 或回滚设置输入框施加 `-webkit-touch-callout: none` 或 `user-select: none`。
 
 ### 1.2 轻点输入与移动端粘贴通路
 
-- **保留单指轻点终端输入**：拦截仅限于触控 `contextmenu`（长按菜单）；单指轻点（tap）终端区域仍按原有路径聚焦终端并唤起软键盘，支持直接按键输入及移动快捷键栏组合发送。
+- **保留单指轻点终端输入**：拦截仅限于触控 `contextmenu`（长按菜单）；单指轻点（tap）终端区域仍保持原有轻点聚焦终端与唤起软键盘的路径，支持直接按键输入及移动快捷键栏组合发送。
 - **移动端粘贴路径不变且可用**：
   - 既有底部「输入条」（`<textarea id="terminal-draft">`）及顶栏工具弹窗均位于 `.terminal-host` 外部，不处于触控 `contextmenu` 拦截范围内，保持系统原生长按选词、拖拽与「粘贴」上下文菜单；
   - 手机端粘贴长文本/剪贴板内容时，用户可通过打开底部「输入条」长按原生粘贴（支持粘贴后预览编辑，再点「发送」或「仅发字」），或轻点终端后直接通过手机输入法工具栏的剪贴板/粘贴快捷项输入。
@@ -39,81 +39,82 @@
 
 ## 二、移动端只读文本选择层入口、互斥与生命周期契约
 
-### 2.1 底部快捷栏入口与布局约束
+### 2.1 底部快捷栏入口、混合指针与可用态边界
 
 - 在底部快捷键栏（`.terminal-footer.terminal-keys`）右侧固定操作区（与「输入条」按钮并排，不随左侧可横滑快捷键条滚出可视区）新增「选择文本」切换按钮：
   - 必须使用 `<button type="button">`，具备明确的 `aria-label="选择文本"`、`title="选择文本"`，并通过 `aria-pressed` 准确反映选择层当前开启状态；
   - 遵循 Spec 007 粗指针热区基线（`@media (pointer: coarse)` 下最小 `44×44` CSS px，`min-inline-size` / `min-block-size` 布局）与 `360px` / `375px` 窄屏零页面横向溢出；
-  - 在桌面宽屏细指针（`@media (min-width: 768px) and (pointer: fine)`）下随 `.terminal-keys` 隐藏；在任何窄视口或粗指针设备下可见可用。
-- **可用态与禁用边界**：
-  - 当底层尚未建立活跃 `Terminal` 实例（首次连接 `ready` 到达前）或已进入致命错误态（`fatalError`）时，「选择文本」按钮呈 `disabled`；
-  - 当会话正常结束（`status === 'ended'`）且 `Terminal` 仍保留末屏与历史缓冲区供用户查看时，**允许**打开选择层复制终态输出；
-  - 无论当前处于「自适应模式」还是「锁定原宽模式」，只要存在活跃 `Terminal` 实例均允许开启选择层。
+  - **混合指针与断点规则**：直接沿用既有 `.terminal-keys` 可见性规则——在宽度 `≥ 768px` 且主指针为 `fine` 的设备上随快捷键栏隐藏；在窄屏或粗指针设备下可见可用。
+- **区分「新开」与「已打开操作」的禁用边界**：
+  - **选择层未打开时**：仅当尚无可用 `Terminal` 实例（首次接入 `ready` 前）或已进入致命错误态（`fatalError`）时「选择文本」按钮呈 `disabled`；当会话正常结束（`status === 'ended'`）或登录失效终态（`status === 'authExpired'`）且页面仍保留本地 `Terminal` 画面时，**允许**打开选择层复制当前保留的终端输出；无论处于「自适应模式」还是「锁定原宽模式」均允许打开；
+  - **选择层已打开时**：底部「选择文本」关闭按钮与顶栏「滚到底部」按钮**始终保持可用**，绝不因后台自动重连短暂销毁/重建 `Terminal` 实例而被禁用。
 
-### 2.2 焦点控制、输入条互斥与控件联动
+### 2.2 焦点控制、输入条互斥与关联控件联动
 
 - **打开选择层时**：
   1. 主动使终端失焦（收起已打开的虚拟键盘）；
-  2. 若底部「输入条」当前处于打开状态，自动收起输入条（**保留 `draft` 草稿文本不清空**），确保同一时刻仅激活一种辅助模式，最大化中间阅读与拖拽选区垂直空间；
-  3. 若存在通过外接/系统键盘留下的终端内部选区或仅是普通切换，选择层开启后呈现独立只读文本视图，**绝不**将焦点移入任何 `<textarea>` 或可编辑节点。
-- **退出选择层时**（包括点击选择层模式条「完成」按钮、再次点击底部「选择文本」按钮，或外接键盘按下 `Escape`）：
+  2. 若底部「输入条」当前处于打开状态，直接收起输入条（**保留 `draft` 草稿文本不清空**，且收起时不触发回焦终端分支），确保同一时刻仅激活一种辅助模式，最大化中间阅读与拖拽选区垂直空间；
+  3. 呈现独立只读文本视图，**绝不**将焦点移入任何 `<textarea>` 或可编辑节点。
+- **退出选择层时**（包括点击选择层模式条「完成」按钮、再次点击底部「选择文本」按钮，或在无顶层弹窗阻挡时按下 `Escape`）：
   - 关闭选择层恢复显示底层终端；
   - **严禁在退出时主动调用 `terminal.focus()`**，避免在用户刚完成复制后意外再次顶起手机虚拟键盘遮挡屏幕。
 - **选择层打开期间的关联控件行为**：
-  - 点击底部「输入条」按钮：自动关闭选择层，并立即打开且聚焦「输入条」（与从正常终端打开输入条一致，恢复保留的草稿）；
+  - 点击底部「输入条」按钮：关闭选择层并立即作为用户显式发起的编辑路径打开且聚焦「输入条」（恢复保留的草稿）；
   - 底部快捷键栏左侧的终端控制按键（`Esc`、`Ctrl+C`、`Tab`、方向键、`Enter` 及粘性 `Ctrl`）在选择层打开期间统一置为 `disabled`，防止用户误触盲按向隐藏在背后的实时终端发送控制字符；
-  - 顶栏「滚到底部」按钮在选择层打开期间保持可用，点击后将选择层文本容器平稳滚动到底部；
-  - 顶栏切换「锁定原宽」（重建连接实例）或发生不可恢复错误（`fatalError`）时，自动关闭选择层。
+  - 顶栏「滚到底部」按钮在选择层打开期间将当前已展示的选择层文本内容滚到底部（**不**隐式自动触发「加载更新」）；
+  - 顶层原生 `popover`（快速切换会话、终端工具）可在选择层上方打开；当任一 `popover` 处于打开状态时，`Escape` 优先关闭弹窗，**不得**连带关闭选择层；
+  - 切换会话、手动切换「锁定原宽」、保存新回滚行数触发重建连接，或发生不可恢复错误（`fatalError`）时，自动关闭选择层。
 
 ### 2.3 底层终端存活、`inert` 隔离与重连防抢焦
 
-- **底层终端保持存活与静默更新**：选择层打开期间，底层的 WebSocket 连接与 `Terminal` 实例继续保持运行并正常接收、解析后台输出与心跳，不断线也不暂停写入；选择层展示的是打开瞬间抓取并冻结的缓冲区快照，不受后台持续刷屏顶跑。
+- **冻结快照归属当前页面会话**：选择层打开期间，底层 WebSocket 与 `Terminal` 实例继续运行、重连与解析后台输出；**自动重连过程必须完整保留当前已打开的选择层与冻结快照**（不清空已加载文本与选区），直到用户退出、切换会话、手动触发模式/回滚重建或发生 `fatalError`。
 - **覆盖隔离与 `inert` 范围收窄**：
-  - 选择层覆盖于终端视口区域（`.terminal-viewport`）之上，覆盖期间底层终端承载节点设置 `inert` 与 `aria-hidden="true"`，防止读屏穿透或误触底层画布；
-  - 既有断线/重连（`status === 'connecting' || status === 'reconnecting'`）的 `inert` 隔离**必须仅作用于底层终端承载节点，严禁施加在选择层外壳上**：即使用户在选择文本过程中遭遇手机切网、锁屏恢复导致的后台自动重连，选择层仍保持完全可滚、可长按拖拽选择、可复制且可随时退出，且网络重连重建完成后不得静默清空用户正在选择的内容。
-- **重连后防抢焦**：重连收到 `ready` 并执行默认自动聚焦检查时，若选择层当前处于打开状态，**绝不**调用 `terminal.focus()`。
+  - 选择层覆盖于终端视口区域之上，覆盖期间对底层终端承载区（含横向滚动条）设置 `inert` 与 `aria-hidden="true"`，防止读屏穿透或误触底层画布；
+  - 既有断线/重连（`status === 'connecting' || status === 'reconnecting'`）的 `inert` 隔离**必须仅作用于底层终端承载区，严禁施加在选择层外壳上**：即使用户在选择文本过程中遭遇网络闪断或后台自动重连，选择层仍保持完全可滚、可长按拖拽选择、可复制且可随时退出。
+- **重叠重连后严格防抢焦**：凡在连接建立/重连期间曾与打开的选择层存在时间重叠的重连轮次——无论是「保持选择层打开直到 `ready`」，还是「重连途中先退出选择层、随后 `ready` 到达」——该轮 `ready` 就绪后均**不得**自动调用 `terminal.focus()`（继续保留既有输入条及打开弹窗的防抢焦条件）。
 
 ## 三、缓冲区快照提取、软换行还原与有界分窗加载契约
 
-### 3.1 缓冲区读取与逻辑行规范化
+### 3.1 读取时点与逻辑行规范化
 
-- 从 `terminal.buffer.active` 读取文本内容（兼容 `normal` 主屏与运行 `vim` / `less` / `htop` / TUI 时的 `alternate` 备用屏）。
+- 在打开选择层的瞬间，读取当时已完成解析的 `terminal.buffer.active`（兼容 `normal` 主屏与 `alternate` 备用屏）；会话在选择层打开后进入 `ended` 终态时，保留既有冻结快照不被清空。
 - **物理行提取与软换行还原**：
-  - 对每条物理行调用 `translateToString(true)` 裁剪行尾未写入的空单元格（含宽字符在行尾触发自动折行留下的尾随空位），同时保留程序实际输出的中间空格；
-  - 若某物理行 `isWrapped === true`（由终端自动折行产生，而非程序输出 `\n`），将其无分隔符拼接回上一逻辑行末尾，确保窄屏手机下被折断的长命令、URL 或自然段落恢复为完整连续的一行；
-  - 将单元格内的不换行空格 `\u00a0` 规范化为普通空格 `' '`，避免复制命令或代码到编辑器/终端后引发语法或匹配异常。
+  - 对每条物理行调用 `translateToString(true)` 裁剪行尾未写入的空单元格（含宽字符行尾折行留下的尾随空位），同时保留程序实际输出的中间空格；
+  - 若某物理行 `isWrapped === true`，将其无分隔符拼接回上一逻辑行末尾，把窄屏下被自动折断的长命令、URL 或自然段落恢复为完整连续的一行；
+  - 将单元格内的不换行空格 `\u00a0` 规范化为普通空格 `' '`，避免复制命令或代码后引发语法或匹配异常。
 - **尾部空行裁剪与全空态**：
   - 裁剪整个提取结果末尾的连续空白行直至最后一个非空内容行（保留内容中间的真实空行）；
-  - 若缓冲区无任何非空行，选择层显示简洁只读空态提示（如「当前终端暂无可选文本」），不渲染可报错或误导的空白可编辑框。
+  - 若裁剪后无任何非空行，选择层显示简洁只读空态提示（如「当前终端暂无可选文本」），跳过滚动定位。
 
-### 3.2 有界一次性冻结快照与跨屏分窗渲染
+### 3.2 有界一次性冻结快照、半开区间与跨屏分窗
 
-为兼顾手机端「一次跨多屏大段落复制」与 [Spec 009](009-2026-11-28-configurable-scrollback.md) 高达 `1,000,000` 行 scrollback 下的低内存与打开瞬时响应：
+为兼顾手机端「一次跨多屏大段落复制」与 [Spec 009](009-2026-11-28-configurable-scrollback.md) 高达 `1,000,000` 行 scrollback 下的低内存与打开瞬时响应，并彻底消除超长逻辑行导致的界线冲突：
 
-- **有界一次性冻结快照（防行号漂移与内存爆炸）**：
-  - 在用户打开选择层的瞬间，以当前终端视口顶部物理行 `anchorY = buffer.viewportY`（以及视口底缘 `viewportBottom = anchorY + terminal.rows`）为基准，从 `buffer` 一次性向回最多冻结 **`10,000`** 个物理行、向后（仅当视口停在历史回滚区上方时）最多冻结 **`2,000`** 个物理行；
-  - 冻结窗口的起点与终点按 `isWrapped` 向外扩展对齐到完整逻辑行边界；为防止极端单行无限无换行输出突破预算，单侧边界对齐最多额外延伸 **`200`** 个物理行；
-  - 逻辑行合并后，以冻结快照数组中每条逻辑行对应的起始物理行号作为位置锚点；此后的向上/向下展开**仅读取该冻结快照**，彻底免疫后台持续输出触发旧行淘汰（scrollback trim）或重连清屏导致的索引漂移、重复或漏行。
-- **首屏 DOM 分窗渲染**：
-  - 首屏不一次性向 DOM 注入全部 `10,000+` 行，而是围绕打开瞬间视口切出首屏渲染窗口：从视口顶部向回最多 **`1,500`** 个物理行、自视口顶部向后最多 **`500`** 个物理行（均对齐到冻结快照中的完整逻辑行）；
-  - 渲染文本区保持极简 DOM 结构（避免万级 `<div>`/`<span>` 节点树拖垮手机浏览器的原生文本选区与滚动重排），同时支持在打开后精准定位：
-    - 若打开时终端正贴底显示（`viewportY >= baseY`），选择层打开后自动滚动至内容底部；
-    - 若打开时用户已在回看更早历史（`viewportY < baseY`），选择层打开后精准滚动，使对应原 `viewportY` 的逻辑行对齐至阅读视口顶部。
-- **前后增量展开与阅读位置补偿**：
-  - 当冻结快照中在当前渲染窗口之前仍有更早逻辑行时，文本区顶部提供轻量「加载更早（剩余 N 行）」操作条；点击后向渲染窗口前部追加最多 **`2,000`** 个物理行对应的逻辑行，并在 DOM 更新后按 `scrollHeight` 增量同步补偿 `scrollTop`，保证用户当前正在阅读/查看的文字在屏幕上静止不跳动；
-  - 当冻结快照在当前窗口之后仍有更新内容时，文本区底部提供「加载更新（剩余 N 行）」操作条，每次向后追加最多 **`2,000`** 个物理行对应的逻辑行；
-  - 当已展开至冻结快照最早边界、而打开瞬间缓冲区中仍存在超越 `10,000` 行冻结上限的更早历史时，在顶部明确提示「已显示本次快照最早内容（最多保留打开前 10,000 行）」，避免用户误以为历史丢失。
+- **有界一次性冻结快照（半开区间与硬边界优先）**：
+  - 以打开瞬间的当前视口顶部物理行 `anchorRow = buffer.viewportY` 与视口底缘（含当前可见区）`viewportEnd = min(buffer.length, anchorRow + terminal.rows)` 为基准，定义冻结物理行半开区间 `[freezeStart, freezeEnd)`：
+    1. 基础冻结范围：`baseStart = max(0, anchorRow - 10_000)`，`baseEnd = min(buffer.length, viewportEnd + 2_000)`；
+    2. 逻辑行边界对齐：尝试沿 `isWrapped` 向外扩展完整逻辑行，但**单侧额外延伸严格以 `200` 物理行为硬上限**；若该逻辑行跨越超过硬上限，则按硬上限直接截断为冻结快照内的片段（**硬边界优先**，绝不突破内存/行数预算）；
+    3. 若缓冲区第 `0` 行本身因上游 scrollback 淘汰而呈现 `isWrapped === true`，照常将其视为本次冻结快照首条逻辑行的起点；
+  - 记录该冻结逻辑行列表、每条逻辑行在冻结快照内的相对位置锚点，以及在 `freezeStart > 0` 时标记 `truncatedBefore = true`（表示缓冲区中存在超越本次冻结上限的更早历史）。后续一切展开操作仅读取该冻结快照。
+- **首屏 DOM 分窗与增量展开（整条已冻结逻辑行优先）**：
+  - 首屏渲染从 `anchorRow` 所在逻辑行起，向回取目标 `1,500` 物理行、向后取目标 `500` 物理行，并按已冻结逻辑行边界取整；
+  - 每次点击「加载更早」或「加载更新」时，向对应方向扩展目标 `2,000` 物理行并按已冻结逻辑行边界取整；**当单条已冻结逻辑行本身跨度超过目标预算时，至少完整推进该 `1` 条逻辑行**，避免零推进卡死；
+  - 顶部/底部操作条展示的剩余行数与「已显示本次快照最早内容」提示均严格依据当前实际冻结范围计算。
+- **视口精准定位与阅读位置补偿**：
+  - **自适应与锁定原宽模式均以 `terminal.buffer.active` 的 `viewportY` / `baseY` 作为锚点依据**；
+  - 非空快照打开后：若 `viewportY >= baseY`，或原 `viewportY` 落在已被裁剪的尾部空行区，直接滚动至内容底部；否则定位到对应 `viewportY` 的逻辑行（在可滚动范围内尽量靠顶）；
+  - 向上点击「加载更早」插入更早文本（包括最后一次展开将顶部操作条替换为边界提示的高度变化场景）后，保持用户当前阅读的文字位置在屏幕上静止不跳动（使用单一位置补偿机制，禁止与浏览器原生滚动锚定互相叠加导致位置偏移）。
 
 ### 3.3 只读文本区排版、双主题选区高亮与原生菜单兼容性
 
 - **纯文本只读容器**：
   - 必须采用非可编辑语义容器（如 `<pre>`），严禁使用 `<textarea>`、`readonly <input>` 或 `contenteditable`；
-  - 字体与排版：`font-family: var(--limpet-mono)`、与当前终端同步的 `fontSize`、`line-height` 保持舒适可读、`white-space: pre-wrap`、`overflow-wrap: anywhere`、`user-select: text`、`-webkit-user-select: text`、`overscroll-behavior: contain`；
-  - 选择层顶部轻量模式条（标题/简明提示「长按文字拖拽选择并复制」与「完成」按钮）属于操作 chrome，应用 `user-select: none`（禁止覆盖到文本正文容器上）并适配左右安全区 `env(safe-area-inset-*)`，防止全选或拖过顶边时把按钮文字一起选中。
+  - 使用与终端一致的等宽字体栈及当前终端字号，保留换行并允许超长无空格串自动换行，开启原生 `user-select: text` 与 `overscroll-behavior: contain`；
+  - 选择层顶部轻量模式条（简洁提示与「完成」按钮）属于交互 chrome，应用 `user-select: none` 并遵守左右安全区 `env(safe-area-inset-*)`，防止拖拽/全选误选中按钮文字。
 - **双主题高对比与原生选区样式**：
-  - 在暗色（`#121417` 背景 / `#E6EAF0` 文字）与浅色（`#f3f2ee` 背景 / `#1f242c` 文字）两套主题下保持正文对比度 `≥ 4.5:1`，并通过 `::selection` 统一选区高亮配色（暗色 `#60a5fa66`、浅色 `#bfd8f2`），与终端画布主题无缝衔接。
+  - 在暗色与浅色两套主题下均保持正文高对比可读（`≥ 4.5:1`）及清晰可见的 `::selection` 选区高亮，与终端画布主题无缝融合。
 - **不叠加自定义浮动复制气泡**：
-  - 触控端系统在长按选中文字后会自动弹出原生操作栏（复制 / 全选 / 翻译 / 分享）；本 Spec **不**额外渲染拦截 `selectionchange` 的浮动复制气泡，避免与系统原生菜单及水滴拖拽手柄遮挡碰撞。
+  - 触控端系统在长按选中文字后会自动弹出原生操作栏；本 Spec **不**额外渲染拦截 `selectionchange` 的浮动复制气泡，避免与系统原生菜单及水滴拖拽手柄遮挡碰撞。
 
 ## 四、非目标
 
@@ -130,29 +131,29 @@
 ### 5.1 构建与后端零变动基线
 
 1. **后端零改动**：`server/`、`go.mod`、`go.sum` 无任何修改。
-2. **前端构建与单测**：`cd web && pnpm build`（`vue-tsc -b` + `vite build`）与 `cd web && pnpm test` 全部通过；使用 `PKG_CONFIG_PATH="$HOME/.local/opt/limpet-toolchain/install-1.0.1/usr/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" go build -tags limpet_embed` 内嵌编译成功。
+2. **前端构建与单测**：`cd web && pnpm build`（`vue-tsc -b` + `vite build`）与 `cd web && pnpm test` 全部通过；使用 `PKG_CONFIG_PATH="$HOME/.local/opt/limpet-toolchain/install-1.0.1/usr/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" go build -tags limpet_embed ./server` 内嵌编译成功。
 
 ### 5.2 纯逻辑单元测试（`web/tests/`）
 
-3. **缓冲区快照提取与分窗逻辑全覆盖**：
-   - `isWrapped` 跨多行软换行无分隔合并（含中文宽字符行尾自动折行、`translateToString(true)` 去除尾部 padding、显式中间空格保留与 `\u00a0` 转 `' '`）；
-   - 末尾连续空行裁剪至最后非空行，以及全空缓冲区返回空状态标识；
-   - 围绕 `viewportY` 的有界冻结上下界（向回最多 `10,000` 物理行、向后最多 `2,000` 物理行）及逻辑行边界对齐与单侧 `200` 行安全上限；
-   - 首屏视口前后分窗切片与视口锚点逻辑行切分（前段 / 视口起点之后段），以及「加载更早」「加载更新」增量步进（每次最多 `2,000` 物理行）与冻结边界 / 截断提示状态；
-   - 触控 vs 鼠标 `contextmenu` 判定覆盖：事件 `pointerType` 为 `'touch'`/`'pen'` vs `'mouse'`、缺省 `pointerType` 依赖最近指针记录、以及无先验指针时按粗/细指针媒体特性降级。
+3. **缓冲区快照提取、边界冲突消解与触控判定全覆盖**：
+   - `isWrapped` 跨多行软换行无分隔合并（含中文宽字符折行、`translateToString(true)` 去尾空、保留显式中间空格与 `\u00a0` 转 `' '`）；
+   - 缓冲第 `0` 行为 `isWrapped` 续行时的安全处理、末尾连续空行裁剪、锚点 `viewportY` 落在被裁空行区时的定位回退，以及全空缓冲区返回空态标识；
+   - 半开区间冻结硬边界（向回 `10,000` / 自 `viewportEnd` 向后 `2,000` / 对齐上限 `200`）与单条超过 `2,000` 物理行的超长逻辑行在硬边界截断及展开「至少推进 1 条」的协同；
+   - 首屏视口分窗、前后增量展开与剩余行数/截断提示标志；
+   - 触控 vs 鼠标 `contextmenu` 判定全路径：事件 `pointerType` 为 `'touch'`/`'pen'` vs `'mouse'`、缺省 `pointerType` 时「`pointerdown(touch)` → 兼容 `mousedown` → `contextmenu`」仍判定为触控拦截、「陈旧触摸后发生 `keydown` → 键盘触发 `contextmenu`」放行、同页随后真实鼠标右键放行，以及无先验记录时按粗/细指针能力降级。
 
 ### 5.3 自动化浏览器验收与既有回归（`LIMPET_HOME=~/.limpet-dev`）
 
-4. **专项 Playwright 端到端验证（移动触控与桌面双场景）**：
-   - **移动端长按不误弹键盘与不触发空粘贴**：在移动视口 + `hasTouch: true` 下向终端画布派发触控来源 `contextmenu`（覆盖带 `pointerType: 'touch'` 与缺失 `pointerType` 但先发生 `touchstart`/`pointerdown` 两类路径），验证事件被取消、`.xterm-helper-textarea` 保持初始离屏位置且未获得焦点；轻点终端后确认终端仍可正常聚焦输入；
-   - **桌面右键零回归**：在桌面细指针下派发鼠标右键 `contextmenu`，验证事件未被拦截，`.xterm-helper-textarea` 仍按 `xterm.js` 原生逻辑响应；
-   - **底部入口、跨屏长文复制、锚点定位与加载补偿**：在 375px 窄屏（无页面横向溢出）下点击底部「选择文本」进入只读层，验证文本容器为非 `<textarea>`/`contenteditable` 元素且 `user-select: text`、支持跨行长段落（含长行软换行还原与中文文本）通过浏览器原生 Selection API 选中并读回完整连续无断行错位文本；验证历史回看中段打开时精确对齐对应视觉行、点击「加载更早」后阅读位置保持稳定不跳回顶部、贴底打开时自动滚动到底部；
-   - **互斥、重连保护与后台输出隔离**：验证打开选择层收起输入条但保留 `draft`、禁用左滑快捷键、重连期间选择层无 `inert` 且重连 `ready` 不抢焦点、后台持续输出不冲改已打开的选择层内容、退出选择层后不聚焦 `.xterm-helper-textarea`、会话 `ended` 仍可打开选择层复制末屏；验证暗/浅双主题与 `adaptive` / `lockedWidth` 双模式可用。
+4. **专项 Playwright 端到端验证（移动触控、混合指针与桌面场景）**：
+   - **移动端长按拦截与轻点输入保留**：在移动视口（`hasTouch: true`）建立**已失焦基线**并记录 `.xterm-helper-textarea` 初始坐标，向终端宿主派发触控 `contextmenu`（覆盖带 `pointerType: 'touch'` 及「`touchstart`/`pointerdown(touch)` + 兼容 `mousedown` + 无 `pointerType` `contextmenu`」），验证事件被取消、`.xterm-helper-textarea` 未发生本次重定位且未获焦；在主指针为 `fine` 且支持触控（`hasTouch: true`）设备上同样拦截触控菜单；通过 Playwright 触控 tap 轻点终端后验证可正常聚焦输入；
+   - **桌面右键零回归**：在同页面或桌面细指针下派发鼠标右键 `contextmenu`，验证事件未被拦截，`.xterm-helper-textarea` 按 `xterm.js` 原生逻辑响应；
+   - **底部入口、跨屏长文复制、锚点定位与展开补偿**：在 `375px` 窄屏（零页面横向溢出）下点击底部「选择文本」进入只读层，验证文本容器为非 `<textarea>`/`contenteditable` 且 `user-select: text`、支持跨越多个视口高度且含窄屏折行长段落/中文的原生 DOM `Selection` 选中并读出完整连续文本；在**默认 `10,000` scrollback** 下写入约 `2,500` 行测试真实历史回看打开定位与点击「加载更早」（含最后一次展开将顶部按钮替换为边界提示）后阅读位置坐标稳定不变；验证贴底打开自动滚到底部（超过 `10,000` 行冻结边界分支由 U1 单测保证，不修改全局 `settings.json`）；
+   - **互斥、重连不丢快照、不抢焦与终态覆盖**：验证打开选择层收起输入条并保留 `draft`、禁用左侧快捷键、顶层 `popover` 打开时按 `Escape` 优先关弹窗而不关选择层；分别验证「重连期间选择层保持打开直到 `ready`」与「重连途中先退出选择层、随后 `ready` 到达」均不触发 `terminal.focus()`，且重连短暂销毁 `term` 期间底部关闭按钮与顶栏「滚到底部」均保持可用、选择层无 `inert` 且快照完整保留；验证后台持续输出不冲改已打开的选择层、退出选择层后不聚焦 `.xterm-helper-textarea`；验证会话正常 `ended`（确认末行输出已渲染入屏后）及 `authExpired` 保留本地 `term` 时仍可打开选择层复制；覆盖暗/浅双主题及自适应/锁定原宽双模式。
 5. **既有浏览器回归全绿**：使用同轮内嵌二进制运行 `tests/limet-reconnect-browser-test.mjs` 全部场景（S1–S10）通过。
 
 ### 5.4 真机手工验收边界（自动化通过后交由用户确认）
 
 6. 自动化环境仅验证通路、DOM 契约与事件隔离，以下依赖手机操作系统与输入法原生的交互表现由用户真机实测拍板：
-   - iOS Safari 与 Android Chrome 下长按终端画布不再弹出虚拟键盘和空「粘贴」菜单；
+   - iOS Safari 与 Android Chrome 下长按终端画布不再弹出虚拟键盘、系统 callout 和空「粘贴」菜单；
    - 进入「选择文本」层后原生长按选词、拖动蓝色水滴手柄跨多屏边缘自动滚屏与系统「复制」手感；
    - 单指轻点终端唤起键盘输入与通过底部「输入条」长按原生粘贴的日常流程顺畅度。
