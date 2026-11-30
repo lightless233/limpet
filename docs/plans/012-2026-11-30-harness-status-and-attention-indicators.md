@@ -77,7 +77,13 @@ U1（Worker 侧 OSC 7501 状态机、查询放行/去重、TIOCGPGRP 前台进�
      - 徽标显示 `s.harness || s.cmd`，保留并复用 `codex` / `agy` 明暗主题色；
      - 按 Spec §3.1 实现 `working`（左色条 + 流光扫描 + 旋转图标 + `工作中`）、`done`（完成瞬间 1.2s 高亮脉冲与勾选弹出 + 未读保持绿色高亮直至查看）、`blocked`（琥珀色左色条 + 柔和呼吸高亮 + `待审批`/`待回复`/`待登录` + `message` 悬浮提示）、`error`（红色左色条 + 底色 + `出错`）及 `prefers-reduced-motion: reduce` 静态高对比降级；
      - 同步更新 `TerminalView.vue` 的 `#quick-switch` 列表状态指示。
-- **完成证据**：`cd web && pnpm build`（`vue-tsc -b` + `vite build`）通过，前端状态机与未读提醒单元测试全部通过。
+  4. **静默刷新解耦（`web/src/sessions.ts`、`web/src/App.vue`、`web/src/components/SessionList.vue`、`web/src/components/TerminalView.vue`）**：
+     - 将内部防并发标志 `inFlight` 与手动刷新按钮旋转态 `refreshing` 分离，仅显式非静默刷新（如点击刷新按钮或重试按钮）置 `refreshing = true`；
+     - 梳理 `App.vue` 生命周期/返回/终端 `refresh-sessions` 回调及后台轮询、事件流补拉、切会话等自动刷新入口统一走 `{ silent: true }`，确保静默刷新在途期间不触发按钮旋转或禁用，且手动点击可凭递增版本号覆盖前序静默请求并在完成时正确复位 `refreshing` 与 `inFlight`。
+  5. **网页端 `Shift + Enter` 换行（`web/src/components/TerminalView.vue`）**：
+     - 在 `TerminalView.vue` 通过 `terminal.parser.registerCsiHandler` 被动追踪 Kitty keyboard 栈（`CSI > / = / < u`、区分主/备用屏或随 `ESC c` / `CSI ! p` / `disposeConnection` 复位，**不**主动回复 `CSI ? u`）；
+     - 在 `attachCustomKeyEventHandler` 中拦截纯 `Shift + Enter`：`keydown` 调用 `event.preventDefault()` 并发送 `kittyFlags > 0 ? '\x1b[13;2u' : '\x1b\r'` 返回 `false`，`keypress`/`keyup` 同样返回 `false` 防止 xterm.js 额外输出 `\r` 误提交；保留 `composerEnter` 原 `Shift + Enter` 换行行为；补充 Kitty keyboard 栈追踪纯逻辑单测。
+- **完成证据**：`cd web && pnpm build`（`vue-tsc -b` + `vite build`）通过，前端状态机、未读提醒与 Kitty keyboard 栈追踪单元测试全部通过。
 
 ### U4：隔离环境真实浏览器验收、未实证契约补验与收尾清理
 
@@ -88,6 +94,8 @@ U1（Worker 侧 OSC 7501 状态机、查询放行/去重、TIOCGPGRP 前台进�
      - 后台会话运行 mock `codex` 完成 `working → done`、`blocked`（审批）、`error` 时侧边栏实时切换显眼动效与徽标，无需等 5s 轮询；
      - 验证 `document.title` 切换为 `(1) Limpet` / `(2) Limpet` 与 `<link rel="icon">` 动态红点替换，点击进入会话后数字减 1 至恢复 `Limpet` 与 `/limpet.svg`；
      - 验证普通 Shell 内手启与退出 `codex` / `agy` 后徽标切换与清零；
+     - 验证后台 5s 定时静默刷新与切会话期间刷新按钮不旋转/不禁用，手动点击刷新按钮正常旋转并在完成后停止；
+     - 验证网页端终端按下 `Shift + Enter` 在 mock `codex` 与开启 Kitty keyboard 模式下均插入换行而不提交，在 Shell 中不产生 `;2u` 乱码，重连已开启 Kitty 的会话后仍生效；
      - 验证暗色/浅色主题及移动端窄屏 `#quick-switch` 展示正常；
      - 运行现有核心端到端回归（如 `tests/limet-reconnect-browser-test.mjs`），确认原有终端链路与快照录制无回归；
   3. **现场补验未实证外部契约**：在隔离测试环境中拉起已登录的真实 `agy`，完成一轮简短对话并正常退出，核实其真实 `working → done`（及正常退出序列）能准确驱动侧边栏完成动画与标签页红点消退（记录实际观测到的 OSC 7501 序列或行为；若因外部登录态缺失阻塞则明确向用户报告未验证项）；

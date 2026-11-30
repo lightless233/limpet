@@ -7,6 +7,8 @@
   - **已实证（`agy` 1.5.20）**：启动时发 `\x1b]7501;?\x07` 主动探测终端能力，收到 `libghostty` 协议应答后立刻开始上报 OSC 7501（`app=antigravity`，BEL `\x07` 结尾，如 `state=blocked:kind=auth:app=antigravity:msg=...`），但部分退出路径（如登录屏 `Ctrl+C`）仅发 `state=idle:app=antigravity` 而非 `state=clear`。
   - **已实证（Shell 内手动启动进程识别）**：在交互式 Shell（`bash`）PTY 内手动启动 `agy` 或 `codex` 时，通过 PTY 前台进程组（`TIOCGPGRP`）与 `/proc/<pid>/comm` 可稳定识别 `agy` 与 `codex`。
   - **已实证（`libghostty` Go 绑定）**：`go.mod` 当前锁定的 `go.mitchellh.com/libghostty@v0.0.0-20261123035439-5bbe1d0d0990` 已内置 `WithProgramStatus`（兼容 BEL 与 ST 结尾、自动 base64 解码 `msg`、自动经 `WritePty` 回复 `7501;?` 查询）与 `WithSemanticPrompt`（OSC 133）。
+  - **已实证（静默刷新误触发旋转动画）**：[sessions.ts](file:///home/lightless/program/limpet/web/src/sessions.ts) 的 `refresh({ silent: true })`（5s 定时轮询、`visibilitychange`/`focus`/`online`）与 [TerminalView.vue](file:///home/lightless/program/limpet/web/src/components/TerminalView.vue) 连接成功触发的 `refreshSessions` 均复用同一个 `refreshing` 响应式标志，导致侧边栏手动刷新按钮每 5 秒被禁用并触发 `animate-spin`。
+  - **已实证（迁移 xterm.js 后网页端 `Shift + Enter` 不能换行）**：`189a3bc` 迁移至 `@xterm/xterm` 6.0.0 后，xterm.js 对 `Enter`（`keyCode === 13`）忽略 `shiftKey` 且不处理 Kitty keyboard protocol（`CSI > / = / < u`），恒发送 `\r` 导致误提交；本地实测验证：`agy` 1.5.20 启动发送 `\x1b[>4m\x1b[>4;2m\x1b[>5u` 且支持 `shift+enter`（`\x1b[13;2u`）与 `alt+enter`（`\x1b\r`）换行；`codex` 0.172.0 在 `TERM=xterm-256color` 下实测 `\x1b[13;2u` 与 `\x1b\r` 均能插入换行（而 `\x1b[27;2;13~` 与 `\n` 被忽略）；在 `zsh` 中 `\x1b\r` 插入多行缓冲换行、在 `bash` 中无乱码，而无 Kitty 协议时发 `\x1b[13;2u` 会在 `bash`/`zsh` 产生 `;2u` 乱码。
   - **未实证外部契约（须在隔离实机验收阶段核实）**：受限于沙盒断网且未复用用户真实登录态，`agy` 登录后完整对话轮次的 `working → done` / `error` / 正常退出 OSC 7501 序列尚未现场实测（目前仅从二进制 `termstatus` 符号与 1.4.0/1.5.x 内嵌 changelog 确认其支持），实施后验收阶段须在隔离开发环境中实际跑一轮联网 `agy` 对话核验。
 - 关联：
   - 不修改既有 `/api/ws/term/{id}` 终端数据帧协议（[Spec 003](003-2026-11-23-libghostty-worker-host.md)、[Spec 004](004-2026-11-23-multi-view-session.md)、[Spec 005](005-2026-11-23-heartbeat-auto-reconnect-and-systemd.md)）；
@@ -19,6 +21,7 @@
 2. **精准感知四类状态**：基于原生 OSC 7501 协议结合前台进程兜底，识别并同步展示 `working`（工作中）、`done`（已完成）、`blocked`（待处理：等审批 / 等回复 / 等登录）与 `error`（出错），以及平静待命的 `idle`。
 3. **实时推送与侧边栏显眼动效**：突破现有 5 秒可见期轮询延迟，通过独立事件通道实时同步状态；在侧边栏会话行与移动端快速切换器中提供清晰醒目、明暗主题一致且尊重 `prefers-reduced-motion` 的视觉动效与状态标识。
 4. **标签页全局未读提醒与消退**：任一会话进入未查看的关注态（`done` / `blocked` / `error`）时，在浏览器标签页标题开头显示 `(x) Limpet` 并在 favicon 叠加小红点；用户点进对应会话或切回正在查看的前台会话后，对应数字与红点立即消退。
+5. **关联交互体验修复**：修复侧边栏后台静默刷新误触手动刷新按钮旋转与禁用，以及修复网页端终端 `Shift + Enter` 换行。
 
 ## 一、Harness 识别与 OSC 7501 协议契约（Worker 侧）
 
@@ -188,6 +191,19 @@
     - `document.title` 还原为 `"Limpet"`；
     - `<link rel="icon">` 还原为 `"/limpet.svg"`（`type="image/svg+xml"`，确保切换回 SVG 时 MIME 属性同步恢复，避免部分浏览器缓存失效）。
 
+### 3.3 关联交互修复契约（静默刷新解耦与网页端 `Shift + Enter` 换行）
+
+- **静默刷新不触发按钮动画**：
+  - 区分「内部请求在途防重叠（`inFlight`）」与「用户手动刷新视觉态（`refreshing`）」；
+  - 仅在显式非静默刷新（如用户点击侧边栏「刷新列表」或错误态「重试」按钮）时将 `refreshing` 置为 `true`（禁用按钮并旋转图标）；
+  - 所有后台定时轮询、前后台切回、网络恢复、事件流触发同步、切换/打开终端后的自动 `refreshSessions` 均走 `{ silent: true }`，不旋转、不禁用刷新按钮；若静默请求在途期间用户主动点击手动刷新，手动请求通过递增版本号覆盖前序静默请求，并在手动请求完成时正确复位 `refreshing` 与 `inFlight`。
+- **网页端终端 `Shift + Enter` 换行**：
+  - 在 [TerminalView.vue](file:///home/lightless/program/limpet/web/src/components/TerminalView.vue) 中通过 `terminal.parser.registerCsiHandler` 被动追踪 Kitty keyboard protocol 栈状态（`CSI > flags u` 压栈、`CSI = flags ; mode u` 设/改栈顶、`CSI < count u` 弹栈，区分主/备用屏或随 `ESC c` 复位 / `CSI ! p` 软复位 / 断连重建重置，支持重连后从 `libghostty` `FormatterExtraKittyKeyboard` 恢复；**不**主动应答 `CSI ? u` 查询，避免诱导 TUI 将其他按键全切入 Kitty 编码）；
+  - 在 `attachCustomKeyEventHandler` 中拦截纯 `Shift + Enter`（`event.key === 'Enter' && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey && !event.isComposing && event.keyCode !== 229`）：
+    - `keydown` 时调用 `event.preventDefault()` 并发送序列：当 Kitty keyboard 当前栈顶标志 `> 0` 时发送 `\x1b[13;2u`，否则发送 `\x1b\r`（`ESC + CR`），随后返回 `false`；
+    - `keypress` / `keyup` 时同样返回 `false`（不再重复发送），防止 xterm.js 额外吐出 `\r` 造成误提交；
+    - 保留现有移动输入条 `composerEnter` 的 `Shift + Enter` 换行行为不受影响。
+
 ## 四、非目标
 
 - **暂不实现完成音效（Web Audio）与系统通知（Web Notifications / Web Push）**：本轮按明确需求 hold；所建设的 `/api/ws/events` 与 `statusSeq` 状态机已天然兼容后续挂接音效与通知策略。
@@ -205,12 +221,14 @@
    - `server.sock` `status` 上报单飞防乱序（旧 `statusSeq` 晚到不覆盖新状态）；`/api/ws/events` 快照推送、增量广播、`session_ended` 清理、20s 心跳、慢消费者 `4001` 隔离与旧版 worker 无新字段平滑降级。
 2. **前端构建与逻辑验证**：
    - `cd web && pnpm build`（含 `vue-tsc -b`）通过零报错；
-   - 前端单元测试（Node 原生测试或轻量逻辑测试）覆盖 `attention` 状态机：未读计数去重、首次基线不误报、`working`/`idle` 不记未读、点进即消、`activeId` 在后台收信后切回获焦即消、`session_ended` 自动减数、动态 title `(x) Limpet` ↔ `Limpet` 与 favicon SVG ↔ 含红点图标切换逻辑。
+   - 前端单元测试（Node 原生测试或轻量逻辑测试）覆盖 `attention` 状态机：未读计数去重、首次基线不误报、`working`/`idle` 不记未读、点进即消、`activeId` 在后台收信后切回获焦即消、`session_ended` 自动减数、动态 title `(x) Limpet` ↔ `Limpet` 与 favicon SVG ↔ 含红点图标切换逻辑；以及 Kitty keyboard 栈追踪状态机单测。
 3. **隔离环境真实端到端验收**：
    - 在隔离目录与空闲端口编译并运行带 `-tags limpet_embed` 的 `limpet-server`，通过 Playwright 真实浏览器验证：
      - 多会话并存下，后台会话经 mock `codex` 完成一轮对话（`working → done`）及产生 `blocked` / `error` 时，侧边栏实时呈现对应显眼动效与标签，无需等待 5 秒轮询；
      - 未查看该会话时，网页 `document.title` 变为 `(1) Limpet`（多会话未读显示 `(2) Limpet`），`<link rel="icon">` 切换为带红点的 data URL；
      - 即使当前位于另一个会话或页面切入模拟后台态，事件仍实时送达；点进未读会话后，对应 `(x)` 减 1，全部查看后 `document.title` 恢复 `Limpet`、favicon 恢复 `/limpet.svg`；
      - 在普通 Shell 会话中手动启动与退出 `codex` / `agy`，侧边栏徽标动态切换并在退出回到 Shell 后清零残留状态；
+     - 5s 定时静默刷新与切会话自动刷新期间，侧边栏刷新按钮保持不旋转、不禁用；点击刷新按钮时正常旋转并在完成后停止；
+     - 网页端终端按下 `Shift + Enter`：在开启 Kitty keyboard 的场景（如 `agy` / 注入 `\x1b[>5u`）发出 `\x1b[13;2u` 且不附带多余 `\r`；在未开启 Kitty 的场景（如 `codex` / `zsh`）发出 `\x1b\r`，实测在 `codex` 中插入换行而不提交，在 `bash`/`zsh` 中不出现 `;2u` 乱码；重连已运行的 Kitty 会话后 `Shift + Enter` 仍生效；
      - 明暗双主题（`dark` / `light`）与窄屏移动端（`#quick-switch`）布局无溢出与明显视觉缺陷，且原有 WebSocket 终端重连/历史回归继续通过。
    - **未实证契约现场补验**：在隔离开发环境中实际启动登录后的 `agy` 并完成一轮真实对话，现场抓包/观测一次 `working → done` 与正常退出，确认侧边栏动效与红点消退完全闭环。
