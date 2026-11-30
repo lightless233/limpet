@@ -930,6 +930,7 @@ let inputGen = 0
 let synced = ''
 let sentinel = false
 let composition: { gen: number; input: HTMLInputElement } | undefined
+let discardedCompositionInput: HTMLInputElement | undefined
 let compositionTimer = 0
 
 function realtimeActive() {
@@ -979,6 +980,7 @@ function startComposition(event: CompositionEvent) {
   const input = realtimeInput.value
   if (!input || input !== event.currentTarget || !realtimeActive()) return
   clearTimeout(compositionTimer)
+  discardedCompositionInput = undefined
   composition = { gen: inputGen, input }
 }
 
@@ -994,8 +996,12 @@ function endComposition(event: CompositionEvent) {
     if (composition !== started) return
     composition = undefined
     if (started.input !== realtimeInput.value) return
-    if (canCommitComposition(started.gen, inputGen, realtimeActive())) syncRealtime(started.input)
-    else writeRealtimeMirror()
+    if (canCommitComposition(started.gen, inputGen, realtimeActive())) {
+      syncRealtime(started.input)
+    } else {
+      discardedCompositionInput = started.input
+      writeRealtimeMirror()
+    }
   }, 0)
 }
 
@@ -1020,15 +1026,17 @@ function sendStickyControl(bytes: Uint8Array) {
 
 function realtimeEdit(event: InputEvent) {
   const input = realtimeInput.value
-  if (!input || event.currentTarget !== input || event.isComposing || composition?.input === input) return
+  if (!input || event.currentTarget !== input || composition?.input === input) return
   if (!realtimeActive()) {
     resetRealtimeInput()
     return
   }
-  if (event.inputType.includes('Composition')) {
+  if (event.isComposing || event.inputType.includes('Composition') ||
+      (!event.inputType && input === discardedCompositionInput)) {
     writeRealtimeMirror()
     return
   }
+  discardedCompositionInput = undefined
   if (event.inputType === 'deleteContentBackward' && sentinel && !input.value) {
     if (sendInput(Uint8Array.of(0x7f))) writeRealtimeMirror()
     else resetRealtimeInput()
@@ -1071,7 +1079,7 @@ function realtimeKey(event: KeyboardEvent) {
       submitRealtime()
     } else if (props.activeHarness === 'agy' || props.activeHarness === 'codex') {
       event.preventDefault()
-      sendInput(encoder.encode('\x1b[13;2u]'))
+      sendInput(encoder.encode('\x1b[13;2u'))
       resetRealtimeInput()
     } else {
       // 单行框的隐式表单提交不应把 Shift+Enter 变成普通回车。
