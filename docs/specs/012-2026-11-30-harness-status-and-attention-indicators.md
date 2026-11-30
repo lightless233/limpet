@@ -1,7 +1,7 @@
 # Spec 012：AI Harness（agy / codex）状态识别、侧边栏显眼动效与标签页未读提醒
 
 - 日期：2026-11-30
-- 状态：已修订（按三轮 GPT 评审收口，待终审）
+- 状态：已修订（按四轮 GPT 评审收口，待最终核验）
 - 来源与前置实证：基于本轮只读实机探测、依赖源码核查与评审复核，各外部契约的实证边界如下：
   - **已实证（`codex` 0.172.0）**：在剥离 `TERM_PROGRAM`、`GHOSTTY_RESOURCES_DIR` 等环境变量、仅保留 `TERM=xterm-256color` 的纯 PTY 下默认发出 OSC 7501 完整生命周期：`state=idle:app=codex` → 启动初始化约 20ms 的 `working → idle` 短暂抖动 → 提交任务后 `state=working:app=codex` → 本轮正常完成后 `state=done:app=codex`（`Ctrl+C` 中断回 `idle` 而非 `done`）；发送 Focus-In `\x1b[I` 不清 `done`，用户按键后切回 `idle`；正常退出发 `\x1b]7501;state=clear\x1b\`。实测在 `TERM=xterm-256color` 下 `\x1b[13;2u` 与 `\x1b\r` 均能插入换行而不提交（`\x1b[27;2;13~` 与 `\n` 被忽略）。上游源码核实：`codex` 0.172.0 直接拉起继承 stdin 的 `$VISUAL`/`$EDITOR` 子进程（未新建进程组，保持同一 PGID），并在交接前发送 OSC 7501 根 `clear`。
   - **已实证（`agy` 1.5.20）**：启动时发 `\x1b]7501;?\x07` 主动探测终端能力，收到 `libghostty` 协议应答后立刻开始上报 OSC 7501（`app=antigravity`，BEL `\x07` 结尾，如 `state=blocked:kind=auth:app=antigravity:msg=...`），但部分退出路径（如登录屏 `Ctrl+C`）仅发 `state=idle:app=antigravity` 而非 `state=clear`；启动发送 `\x1b[>4m\x1b[>4;2m\x1b[>5u`，内置键位支持 `shift+enter`（`\x1b[13;2u`）与 `alt+enter`（`\x1b\r`）换行。
@@ -155,15 +155,19 @@
 
 ### 2.2 Worker → Server 启动对账、登记切点、控制通道与后台失效兜底
 
-- **启动顺序与空窗消除**：[main.go](file:///home/lightless/program/limpet/server/main.go) 保持 `newManager()`（内含单线程 `recoverWorkers()`）先行完成，再启动 `listenControl` + `serveControl`；**控制监听就绪后立刻执行一次有序对账 `reconcileWorkers()`**，逐一 `probeWorker` 活会话并经 `applyStatus` 补齐恢复空窗期内的状态或清理已失效会话，避免让 `recoverWorkers` 与控制请求并发读写 `m.registry`。
+- **分离「逻辑结束」与「残留 socket 清理（`dropStale`）」**：
+  - **逻辑结束（不删 socket）**：在 §2.3 同一串行序锁下幂等执行——从 `m.sessions` 摘除、标记 `m.registry` 结束、拒绝后续新接入与晚到 `status`、且仅在首次结束时广播 `session_ended`；**严禁调用 `os.Remove(h.socketPath)`**。`worker` 在收到 `kill` 置 `stopping` 后会立刻对 `probe` 返回 `ready: false`，但其子进程回收与 Spec 011 最终快照落盘仍在进行中，必须由 `worker` 自行在收尾完成后撤掉 socket；否则提前删掉 socket 会让并发在途的 `closeSession` / `stopWorkerAndWait` 误判收尾完成而提前返回成功。
+  - **残留 socket 清理（`dropStale`）**：仅当拨号确认 `staleSocket`（`ENOENT` / `ECONNREFUSED`），或 `closeSession` 内 `stopWorkerAndWait` 已等待 `worker` 自行撤掉 socket（或确认失效）返回后，才可调用 `dropStale` 执行 `os.Remove(h.socketPath)` 并补齐尚未提交的逻辑结束。
+  - 凡在 `reconcileWorkers()`、Web `create` 登记后对账、`listSessions` 或 `15s` 巡检中遇到身份匹配的 `Ready != nil && !*ack.Ready`（`ready: false`），或收到控制通道 `op: "ended"`，均**只执行逻辑结束，不删除 socket 文件**；仅对 `staleSocket` 调用 `dropStale`。
+- **启动顺序与空窗消除**：[main.go](file:///home/lightless/program/limpet/server/main.go) 保持 `newManager()`（内含单线程 `recoverWorkers()`）先行完成，再启动 `listenControl` + `serveControl`；**控制监听就绪后立刻执行一次有序对账 `reconcileWorkers()`**，逐一 `probeWorker` 活会话：对 `staleSocket` 执行 `dropStale`，对 `ready: false` 仅执行逻辑结束，其余有效响应经 `applyStatus` 补齐恢复空窗期内的状态，避免让 `recoverWorkers` 与控制请求并发读写 `m.registry`。
 - **Web `create` 登记切点对账与统一 `applyStatus`**：
-  - Web `create` 在获取 `m.mu` 完成 `m.sessions[id] = h` 与 `delete(m.pendingIDs, id)` 登记并释放锁后，**立刻补一次有界 `probeWorker` 对账**：若探测返回 `staleSocket`、或对已就绪过的同一 worker 返回身份匹配的 `Ready != nil && !*ack.Ready`（`ready: false`），则立即 `dropStale` / 标记结束并广播 `session_ended`；若返回有效状态则经 `applyStatus` 合并；**在返回 HTTP 200 前必须再次复核句柄仍处于存活状态（`m.get(id) != nil`）**，若在对账期间已结束则返回失败而非返回一个不可接入的会话 ID；CLI `register` 同理在登记后经 `applyStatus` 收敛（保留旧 worker `Ready == nil` 兼容语义）；
+  - Web `create` 在获取 `m.mu` 完成 `m.sessions[id] = h` 与 `delete(m.pendingIDs, id)` 登记并释放锁后，**立刻补一次有界 `probeWorker` 对账**：若探测返回 `staleSocket` 则执行 `dropStale`（含逻辑结束与广播 `session_ended`）；若对已就绪过的同一 `worker` 返回身份匹配的 `Ready != nil && !*ack.Ready`（`ready: false`），则**仅执行逻辑结束并广播 `session_ended`（不删 socket）**；若返回有效状态则经 `applyStatus` 合并；**在返回 HTTP 200 前必须再次复核句柄仍处于存活状态（`m.get(id) != nil`）**，若在对账期间已结束则返回失败而非返回一个不可接入的会话 ID；CLI `register` 同理在登记后经 `applyStatus` 收敛（保留旧 worker `Ready == nil` 兼容语义）；
   - `applyStatus` 统一合并来自 `control` `status`、`reconcileWorkers`、Web `create` 对账、CLI `register`、`listSessions` 与 `15s` 巡检的状态：已被标记结束或已移除的 `uuid` 拒绝晚到 `status`（不得复活）；存活会话仅当 `incoming.statusSeq > cached.statusSeq`（或首次登记）才提交并广播。
 - **控制通道新增 `op: "status"` 与 `op: "ended"`**：
   - `op: "status"`：携带 `uuid`、`harness`、`status`、`statusSeq`、`attentionSeq`，校验 `UUID` 合法后经 `applyStatus` 合并返回短确认；
-  - `op: "ended"`：worker 在 `session.finish` 收尾销毁前（不阻塞 PTY，短超时 `300ms` best-effort）经 `server.sock` 通知 server 该会话已自然结束；server 收到后立即标记结束、移除会话并广播 `session_ended`。
+  - `op: "ended"`：worker 在 `session.finish` 收尾销毁前（不阻塞 PTY，短超时 `300ms` best-effort）经 `server.sock` 通知 server 该会话已自然结束；server 收到后仅执行逻辑结束（从活跃会话摘除、拒绝新接入与晚到状态并广播 `session_ended`），由 worker 自己随后撤掉 socket（若 worker 意外残死导致 socket 残留，由后续 `staleSocket` 探测调用 `dropStale` 兜底清理）。
 - **独立于浏览器轮询的后台失效巡检（兜底 `SIGKILL` / `op: "ended"` 与丢包恢复）**：
-  - 当且仅当「存在在线 `/api/ws/events` 订阅者」或「内存缓存中存在未清关注态（`done`/`blocked`/`error`）的活会话」时，server 运行一个低频（`15s`）失效 socket 巡检：对活会话逐一 `probeWorker`——对 `staleSocket` 或匹配 `UUID` 的 `ready: false` 执行 `dropStale` + 广播 `session_ended`；**对成功的 `probe` 响应直接喂给 `applyStatus`**，一并修复最后一次 `clear` / `done` 因瞬态超时丢失的问题。
+  - 当且仅当「存在在线 `/api/ws/events` 订阅者」或「内存缓存中存在未清关注态（`done`/`blocked`/`error`）的活会话」时，server 运行一个低频（`15s`）失效巡检：对活会话逐一 `probeWorker`——对 `staleSocket` 执行 `dropStale`；对匹配 `UUID` 的 `ready: false` **仅执行逻辑结束（广播 `session_ended` 并拒绝新接入，不删除 socket）**；**对成功的 `probe` 响应直接喂给 `applyStatus`**，一并修复最后一次 `clear` / `done` 因瞬态超时丢失的问题。
 
 ### 2.3 Server → Web 全局事件流（`GET /api/ws/events`）
 
@@ -280,8 +284,8 @@
    - 每记录独立 `alertSeq` 语义：已读 A（`done`）→ 未读 B（`blocked`）→ `clear` B 重新露出 A 时不复亮、`blocked` 仅 `progress` 变更不分配新 `alertSeq`、容量内同 `ID` `<200ms` 快轮次 `done → working → done` 必推进 `alertSeq`；
    - `WritePty` 对 `\x1b]7501;?` 的 `16` 槽独立高优队列放行（满 64 槽 `queryQueue`、有活跃 viewer 时不被挤丢；自身满 16 槽丢旧保新不阻塞 `gridMu`；不动 `CSI c`）；per-viewer 期待窗口识别跨输出帧/重建 `continuation` 中的 `\x1b]7501;?` 查询，精确剥离 `50ms` 内完成的 BEL / 裸 `?` / 拆帧 ST（含在 `ESC` 与 `\` 断开），`50ms` 窗口内单按 `Esc` 后静默正常释放给 PTY、**`50ms` 超时与下一帧普通按键同时就绪时严格保序**，失配/溢出原样释放，剥离后夹带按键正确写入与晋升 `owner`，仅回包不晋升 `owner`；
    - 无 OSC 133 的普通 Shell 中 `1s` 低频检查覆盖：`agy` 仅发 `idle` 后退出、`SIGKILL` 强杀、`node` 包装器同 PGID 成员晚启动/先退出、回到 Shell 清空 `done`/`error`/`idle` 残留；以及直接启动 `codex`/`agy` 交出前台给外部进程或发出 OSC 7501 根 `clear`（覆盖同 PGID 拉起 Vim）时立即清空 `harness`、有效恢复后重新开启；
-   - 启动序先 `listenControl`/`serveControl` 就绪再 `reconcileWorkers()`、Web `create` 登记切点后有界 `probeWorker` 对账（含 `ready: false` 收口且不返回不可接入 ID，保留旧 worker `Ready == nil` 兼容）、统一 `applyStatus`（已结束会话拒绝晚到 `status` 不复活）、`op: "ended"` 自然退出即时通知、`status: null` 明确清空；
-   - 同一串行序锁保护的状态提交/结束与 `/api/ws/events` 原子切点/入队、单写者先发快照再发增量、满队列慢消费者踢出隔离、后台 `15s` 失效巡检（兼复用 `applyStatus` 修复丢失的最后一次 `clear` 并兜底 `ready: false` / `SIGKILL`）、`websocket.Accept` 同源检查。
+   - 启动序先 `listenControl`/`serveControl` 就绪再 `reconcileWorkers()`、Web `create` 登记切点后有界 `probeWorker` 对账（含 `ready: false` 逻辑结束不删 socket 且不返回不可接入 ID，保留旧 worker `Ready == nil` 兼容）、统一 `applyStatus`（已结束会话拒绝晚到 `status` 不复活）、`op: "ended"` 自然退出即时逻辑结束、`status: null` 明确清空；
+   - 同一串行序锁保护的状态提交/结束与 `/api/ws/events` 原子切点/入队、单写者先发快照再发增量、满队列慢消费者踢出隔离、后台 `15s` 失效巡检（复用 `applyStatus` 修复丢失的最后一次 `clear`，`staleSocket` 执行 `dropStale`，`ready: false` 仅逻辑结束）、`websocket.Accept` 同源检查；**另有并发关闭验收**：故意延迟 worker 收尾，让巡检先收到 `ready: false` 并提交逻辑结束（且仅广播一次 `session_ended`），确认已在途的 `closeSession` / `stopWorkerAndWait` 仍等到 worker 自行撤掉 socket 后才返回成功，而 `staleSocket` 路径仍能清理残留 socket 文件。
 2. **前端构建与逻辑验证**：
    - `cd web && pnpm build`（含 `vue-tsc -b`）通过零报错；
    - 前端单元测试覆盖：`attention` 状态机（`attentionSeq` 去重、首帧空/非空 WS `snapshot` 唯一基线、同页刷新保留未读、**后台收到 `done` → 聚焦切回无新消息 → 再失焦不复亮**、打开已有未读会话再失焦不复亮、前台收信即写 `seenSeq` 再切走不复亮、`session_ended` 及重连 `snapshot` 缺席 `knownAtConnect` ID 减数清理）、**建连在途期由 HTTP 新建的普通 Shell 不被紧随而来的旧 WS `snapshot` 误删**、HTTP vs WS 逆序合并与 `endedVersion` 挡住任意慢 HTTP（含未知 ID 缓冲与 `pendingRefetch`）、手动与静默刷新并发双向完成顺序、`favicon` `0 → 1 → 0` 异步竞态与 `type` 属性同步恢复，以及 `Shift + Enter` 按前台实证 `harness` 开关、修饰键、`isComposing` / **`compositionend` 宏任务延迟清标志且旧 `compositionGen` 不覆写新一轮组合态**、`keydown`/`keypress`/`keyup` 分发逻辑。

@@ -1,7 +1,7 @@
 # Plan 012：AI Harness（agy / codex）状态识别、侧边栏显眼动效与标签页未读提醒
 
 - 日期：2026-11-30
-- 对应 Spec：[Spec 012](../specs/012-2026-11-30-harness-status-and-attention-indicators.md)（已修订，待终审）
+- 对应 Spec：[Spec 012](../specs/012-2026-11-30-harness-status-and-attention-indicators.md)（已修订，待最终核验）
 - 执行方式：DELEGATED（按 `U1 → U2 → U3 → U4` 顺序推进，供后续交付执行方实施与验收）
 - 约束基线：
   - **环境隔离与上线红线**：Go 单测统一使用 `t.TempDir()`；U4 端到端测试严格遵循根 `AGENTS.md`，一律显式使用 `LIMPET_HOME=~/.limpet-dev` 与绝对路径 `SERVER_BIN`、独立空闲端口；U4 两段测试服务（本轮功能浏览器验收与 `tests/limet-reconnect-browser-test.mjs`）**必须严格串行启停**（前一段关闭测试会话并停服释放 `server.lock` 后再跑下一段），不与手头既有 `~/.limpet-dev` 服务争锁；**严禁**触碰 `~/.limpet`、`/opt/limpet` 与 `deploy/install.sh`；不要加入仅服务于测试的生产后门开关。
@@ -47,13 +47,14 @@ U1（Worker 侧有序队列与超载有损降级、per-viewer 有序输入路径
 - **目标**：消除启动与创建登记窗口的状态遗漏，提供后台独立失效兜底与同序原子事件广播。
 - **涉及文件**：`server/main.go`、`server/control.go`、`server/manager.go`、`server/handlers.go`、新增事件总线（`server/events.go`）及测试（`server/events_test.go`、`server/control_test.go`、`server/manager_test.go`）。
 - **关键改动与防坑点**：
-  1. **启动序与登记切点对账（`server/main.go`、`server/manager.go`）**：
+  1. **启动序、登记切点对账与「逻辑结束 vs 残留 socket 清理」分离（`server/main.go`、`server/manager.go`）**：
      - 保持 `newManager()`（内含单线程 `recoverWorkers()`）先行完成，随后启动 `listenControl` + `serveControl`，就绪后立即执行一次有序 `reconcileWorkers()`，避免并发读写 `m.registry`；
-     - Web `create` 在 `m.sessions[id] = h; delete(m.pendingIDs, id)` 解锁后补一次有界 `probeWorker` 对账：对 `staleSocket` 或匹配 `UUID` 的 `ready: false`（worker 正在退出）直接清理并广播 `session_ended`，有效状态经 `applyStatus` 合并，且**在返回 HTTP 200 前复核句柄仍然存活**（不返回已死 ID，保留旧 worker `Ready == nil` 兼容）；CLI `register`、`reconcileWorkers`、`listSessions`、`control` `status` 与 `15s` 巡检均走同一 `applyStatus` 合并：已结束/移除的 `uuid` 拒绝晚到 `status` 不复活，存活会话仅当 `incoming.statusSeq > cached.statusSeq`（或首次登记）才提交并广播；
+     - 拆出 `markEnded`（同序锁下幂等从 `m.sessions` 摘除、记录结束、拒绝新接入与晚到 `status`、首次结束广播 `session_ended`，**不调用 `os.Remove(h.socketPath)`**），将 `dropStale`（调用 `os.Remove` 并补齐逻辑结束）严格限定于 `staleSocket` 及 `closeSession` 中 `stopWorkerAndWait` 完成之后；
+     - Web `create` 在 `m.sessions[id] = h; delete(m.pendingIDs, id)` 解锁后补一次有界 `probeWorker` 对账：对 `staleSocket` 调用 `dropStale`，对匹配 `UUID` 的 `ready: false` 仅调用 `markEnded`（不删 socket），有效状态经 `applyStatus` 合并，且**在返回 HTTP 200 前复核句柄仍然存活**（不返回已死 ID，保留旧 worker `Ready == nil` 兼容）；CLI `register`、`reconcileWorkers`、`listSessions`、`control` `status` 与 `15s` 巡检均走同一 `applyStatus` 合并：已结束/移除的 `uuid` 拒绝晚到 `status` 不复活，存活会话仅当 `incoming.statusSeq > cached.statusSeq`（或首次登记）才提交并广播；
      - `listedSession` 与 `manager.list()` 投影向 `GET /api/term` 输出可选 `harness`、`status`、`statusSeq`、`attentionSeq`；原样保留 `limpet ls` 列输出与旧版 worker 缺字段降级，`statusSeq > 0 && status == nil` 视为明确清空。
   2. **控制通道 `op: "status"` / `op: "ended"` 与后台 `15s` 失效巡检（`server/control.go`、`server/manager.go`）**：
-     - 校验 `UUID` 后分别走 `applyStatus` 或标记结束并广播 `session_ended`；
-     - 当存在在线 `/api/ws/events` 订阅者或未清关注态活会话时，运行 `15s` 低频巡检：对 `staleSocket` 或 `ready: false` 广播 `session_ended`，并对成功的 `probe` 响应直接喂给 `applyStatus`，兼顾兜底 `SIGKILL` 与修复丢失的最后一次 `clear` / `done`。
+     - 校验 `UUID` 后分别走 `applyStatus` 或仅执行 `markEnded`（不删 socket，由 worker 自行撤掉）；
+     - 当存在在线 `/api/ws/events` 订阅者或未清关注态活会话时，运行 `15s` 低频巡检：对 `staleSocket` 执行 `dropStale`，对 `ready: false` 仅执行 `markEnded`（广播 `session_ended` 并拒绝新接入，**不删 socket**），并对成功的 `probe` 响应直接喂给 `applyStatus`，兼顾兜底 `SIGKILL` 与修复丢失的最后一次 `clear` / `done`；在 `server/manager_test.go` 补并发收尾测试，故意延迟 worker 收尾让巡检先收到 `ready: false`，验证已在途的 `closeSession` / `stopWorkerAndWait` 仍等到 worker 自己撤掉 socket 才返回成功。
   3. **同序锁切点与 `/api/ws/events`（`server/events.go`、`server/main.go`）**：
      - 由 `websocket.Accept(w, r, nil)` 校验同源 `Origin`（不依赖放行 `GET` 的 `CrossOriginProtection`）；
      - 将「活会话状态写入 / 标记结束」「hub 订阅快照截取」「向订阅者有界队列（容量 `64`）入队」纳入同一串行序锁保护（网络写入始终在锁外由每连接单写入协程执行：先发 `snapshot`，再排空增量，队列满立即从 hub 摘除并隔离关闭，尽力发 `4001`，20s `ping` / 60s 超时 `4002`）。
