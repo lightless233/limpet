@@ -43,6 +43,8 @@ type viewer struct {
 	// 关闭原因（仅在赢得 closed 置位的那次写入，输出泵在 done 之后读取）。code 为 0 = 不发 DETACH。
 	dropCode   int
 	dropReason string
+	queryMatch int // output pump only
+	queryUntil atomic.Pointer[time.Time]
 }
 
 // 尺寸和 VT 字节共享一个队列，以网格应用顺序发送。只有尺寸事件的 data 为空。
@@ -91,10 +93,12 @@ type session struct {
 
 	curCols, curRows uint16 // 网格当前尺寸（跟随输入者）
 
-	rec        *recording
-	queryQueue chan []byte
-	inputMu    sync.Mutex
-	owner      *viewer // guarded by inputMu
+	rec           *recording
+	queryQueue    chan []byte
+	statusReplies chan []byte
+	status        *workerStatus
+	inputMu       sync.Mutex
+	owner         *viewer // guarded by inputMu
 
 	fedBytes atomic.Int64 // 已喂入真实网格的字节数（读循环在网格临界区内维护）
 
@@ -128,8 +132,10 @@ func startSession(paths sessionPaths, id string, config *workerConfig, first *vi
 	s := &session{
 		id: id, createdAt: time.Now(), cli: cli,
 		curCols: dims.Cols, curRows: dims.Rows, owner: first,
-		queryQueue: make(chan []byte, queryQueueSize),
-		viewers:    make(map[*viewer]struct{}), done: make(chan struct{}),
+		queryQueue:    make(chan []byte, queryQueueSize),
+		statusReplies: make(chan []byte, 16),
+		status:        newWorkerStatus(),
+		viewers:       make(map[*viewer]struct{}), done: make(chan struct{}),
 		stop: make(chan struct{}),
 	}
 	if first != nil {
@@ -164,6 +170,14 @@ func startSession(paths sessionPaths, id string, config *workerConfig, first *vi
 		libghostty.WithWritePty(func(_ *libghostty.Terminal, data []byte) {
 			s.onQueryReply(data)
 		}),
+		libghostty.WithProgramStatus(func(_ *libghostty.Terminal, report libghostty.ProgramStatus) {
+			s.status.enqueue(statusEvent{report: report})
+		}),
+		libghostty.WithSemanticPrompt(func(_ *libghostty.Terminal, prompt libghostty.TerminalSemanticPrompt) {
+			if prompt.Kind == libghostty.SemanticPromptStart {
+				s.status.enqueue(statusEvent{prompt: true})
+			}
+		}),
 	)...)
 	if err != nil {
 		return nil, err
@@ -183,6 +197,7 @@ func startSession(paths sessionPaths, id string, config *workerConfig, first *vi
 		return nil, fmt.Errorf("启动 %s 失败: %w", filepath.Base(argv[0]), err)
 	}
 	s.cmd, s.ptmx = cmd, ptmx
+	s.status.start(ptmx, cmd.Process.Pid, filepath.Base(argv[0]), paths.socketDir, id)
 	// 录制在 PTY 启动成功后才建立：检查点按稳态快照调度落盘，退出前由 finish
 	// 调 close() 完成最终落盘。
 	s.rec = newRecording(id, paths.histDir, defaultSnapshotSchedule, s.captureSnapshot)
@@ -307,6 +322,20 @@ func loginShell() string {
 
 // 查询回调在 VTWrite 期间同步执行，不能等待 PTY 的写入或输入锁。
 func (s *session) onQueryReply(data []byte) {
+	if bytes.HasPrefix(data, []byte(oscStatusPrefix)) {
+		reply := bytes.Clone(data)
+		select {
+		case s.statusReplies <- reply:
+			return
+		default:
+		}
+		select {
+		case <-s.statusReplies:
+		default:
+		}
+		s.statusReplies <- reply // one producer under gridMu, readers only free slots
+		return
+	}
 	if s.hasLiveViewer() {
 		return // 有 viewer 在看实时流：查询已随流转发，由浏览器应答
 	}
@@ -318,7 +347,19 @@ func (s *session) onQueryReply(data []byte) {
 }
 
 func (s *session) writeQueryReplies() {
-	for reply := range s.queryQueue {
+	for {
+		var reply []byte
+		select {
+		case reply = <-s.statusReplies:
+		default:
+			select {
+			case reply = <-s.statusReplies:
+			case reply = <-s.queryQueue:
+			}
+		}
+		if reply == nil {
+			return
+		}
 		s.inputMu.Lock()
 		_, err := s.ptmx.Write(reply)
 		s.inputMu.Unlock()
@@ -365,6 +406,9 @@ func (s *session) handleOutput(batch []byte) {
 	defer s.gridMu.Unlock()
 	if s.grid == nil || s.gridFrozen {
 		return
+	}
+	if s.status != nil {
+		s.status.noteActivity()
 	}
 	start := s.fedBytes.Load()
 	feedGround(s.grid, batch)
@@ -585,6 +629,9 @@ func (s *session) run() {
 
 func (s *session) finish(end exitMsg) {
 	s.ending.Store(true)
+	if s.status != nil {
+		s.status.finish()
+	}
 
 	s.viewersMu.Lock()
 	s.end = end
@@ -625,6 +672,9 @@ func (s *session) finish(end exitMsg) {
 	s.shadow.Close()
 	s.grid, s.shadow = nil, nil
 	close(s.queryQueue)
+	if s.statusReplies != nil {
+		close(s.statusReplies)
+	}
 	s.gridMu.Unlock()
 	close(s.done)
 }

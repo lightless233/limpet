@@ -323,3 +323,53 @@ func TestFormatVTExcludesPalette(t *testing.T) {
 		t.Fatalf("快照丢失 SGR 样式序列: %q", s)
 	}
 }
+
+func TestStatusQueryPriority(t *testing.T) {
+	s := &session{queryQueue: make(chan []byte, queryQueueSize),
+		statusReplies: make(chan []byte, 16), viewers: make(map[*viewer]struct{})}
+	grid, err := libghostty.NewTerminal(
+		libghostty.WithSize(gridCols, gridRows),
+		libghostty.WithProgramStatus(func(_ *libghostty.Terminal, _ libghostty.ProgramStatus) {}),
+		libghostty.WithWritePty(func(_ *libghostty.Terminal, data []byte) { s.onQueryReply(data) }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer grid.Close()
+	for range queryQueueSize {
+		grid.VTWrite([]byte("\x1b[c"))
+	}
+	if len(s.queryQueue) != queryQueueSize || len(s.statusReplies) != 0 {
+		t.Fatal("DA 没有走普通队列")
+	}
+	s.viewers[newViewer(nil, 0)] = struct{}{}
+	s.gridMu.Lock()
+	grid.VTWrite([]byte(oscStatusQuery + "\a\x1b[c"))
+	s.gridMu.Unlock()
+	select {
+	case reply := <-s.statusReplies:
+		if !bytes.HasPrefix(reply, []byte(oscStatusQuery+":states=")) {
+			t.Fatalf("查询应答 = %q", reply)
+		}
+	default:
+		t.Fatal("有活跃 viewer 且普通队列满时，丢掉了能力应答")
+	}
+	if len(s.queryQueue) != queryQueueSize {
+		t.Fatal("7501 应答占用了 DA 队列")
+	}
+	for i := range 17 {
+		s.gridMu.Lock()
+		s.onQueryReply([]byte(oscStatusQuery + ":" + strconv.Itoa(i) + "\a"))
+		s.gridMu.Unlock()
+	}
+	for i := 1; i <= 16; i++ {
+		select {
+		case reply := <-s.statusReplies:
+			if want := oscStatusQuery + ":" + strconv.Itoa(i) + "\a"; string(reply) != want {
+				t.Fatalf("能力应答未丢旧保新: %q，预期 %q", reply, want)
+			}
+		default:
+			t.Fatal("能力应答过早耗尽")
+		}
+	}
+}

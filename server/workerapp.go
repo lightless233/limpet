@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -269,6 +270,9 @@ func (w *workerHost) handleConn(fc *frameConn) {
 		ready := s != nil && !stopping && !s.ending.Load()
 		ack.OK, ack.Alive, ack.Ready = true, true, &ready
 		if ready {
+			if s.status != nil {
+				ack.statusSnapshot = s.status.snapshot()
+			}
 			ack.Busy = s.attached()
 			ack.CreatedAt = s.createdAt.UnixMilli()
 			if w.config != nil {
@@ -407,11 +411,11 @@ func (s *session) serveViewer(v *viewer, ack handshakeAck, replay bool) {
 		return
 	}
 	for i := 0; i < len(out); i += wsChunk {
-		if v.closed.Load() || fc.writeFrame(ftOutput, out[i:min(i+wsChunk, len(out))]) != nil {
+		if v.closed.Load() || v.writeOutput(out[i:min(i+wsChunk, len(out))]) != nil {
 			return
 		}
 	}
-	if len(cont) != 0 && fc.writeFrame(ftOutput, cont) != nil {
+	if len(cont) != 0 && v.writeOutput(cont) != nil {
 		return
 	}
 	go s.readViewer(v)
@@ -423,7 +427,7 @@ func (s *session) serveViewer(v *viewer, ack handshakeAck, replay bool) {
 		if v.closed.Load() {
 			return false
 		}
-		if fc.writeFrame(ftOutput, buf) != nil {
+		if v.writeOutput(buf) != nil {
 			v.closeWith(4001, "too slow")
 			return false
 		}
@@ -540,24 +544,156 @@ func (s *session) serveViewer(v *viewer, ack handshakeAck, replay bool) {
 	}
 }
 
+const (
+	oscStatusPrefix = "\x1b]7501;"
+	oscStatusQuery  = oscStatusPrefix + "?"
+	oscQueryWindow  = 2 * time.Second
+	oscReplyTimeout = 50 * time.Millisecond
+	oscReplyLimit   = 128
+)
+
+func (v *viewer) writeOutput(data []byte) error {
+	for _, b := range data {
+		switch {
+		case v.queryMatch < len(oscStatusQuery) && b == oscStatusQuery[v.queryMatch]:
+			v.queryMatch++
+		case v.queryMatch == len(oscStatusQuery) && b == 0x1b:
+			v.queryMatch++
+		case v.queryMatch == len(oscStatusQuery) && b == 0x07 ||
+			v.queryMatch == len(oscStatusQuery)+1 && b == '\\':
+			until := time.Now().Add(oscQueryWindow)
+			v.queryUntil.Store(&until)
+			v.queryMatch = 0
+		case b == 0x1b:
+			v.queryMatch = 1
+		default:
+			v.queryMatch = 0
+		}
+	}
+	return v.conn.writeFrame(ftOutput, data)
+}
+
+type oscReplyFilter struct {
+	candidate []byte
+	deadline  time.Time
+}
+
+func (f *oscReplyFilter) release() []byte {
+	pending := f.candidate
+	f.candidate, f.deadline = nil, time.Time{}
+	return pending
+}
+
+func (f *oscReplyFilter) filter(payload []byte, now time.Time, until *time.Time) []byte {
+	if len(f.candidate) == 0 && (until == nil || !now.Before(*until) || !bytes.Contains(payload, []byte{0x1b})) {
+		return payload
+	}
+	output := make([]byte, 0, len(payload)+len(f.candidate))
+	for _, b := range payload {
+		n := len(f.candidate)
+		if n > 0 {
+			switch {
+			case n >= oscReplyLimit:
+			case n < len(oscStatusQuery):
+				if b == oscStatusQuery[n] {
+					f.candidate = append(f.candidate, b)
+					continue
+				}
+			case f.candidate[n-1] == 0x1b:
+				if b == '\\' {
+					f.release()
+					continue
+				}
+			case b == 0x07:
+				f.release()
+				continue
+			case b == 0x1b || n == len(oscStatusQuery) && b == ':' ||
+				n > len(oscStatusQuery) && b >= 0x20 && b < 0x7f:
+				f.candidate = append(f.candidate, b)
+				continue
+			}
+			output = append(output, f.release()...)
+		}
+		if b == 0x1b && until != nil && now.Before(*until) {
+			f.candidate = append(f.candidate, b)
+			f.deadline = now.Add(oscReplyTimeout)
+		} else {
+			output = append(output, b)
+		}
+	}
+	return output
+}
+
 func (s *session) readViewer(v *viewer) {
+	type inputFrame struct {
+		kind frameType
+		data []byte
+	}
+	frames := make(chan inputFrame)
+	decoded := make(chan struct{})
+	go func() {
+		defer close(decoded)
+		defer close(frames)
+		for {
+			kind, data, err := v.conn.readFrame()
+			if err != nil {
+				if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+					log.Printf("会话 %s 读取 viewer 帧失败: %v", s.id, err)
+				}
+				return
+			}
+			select {
+			case frames <- inputFrame{kind, data}:
+			case <-v.done:
+				return
+			}
+		}
+	}()
 	defer func() {
 		v.closeWith(0, "")
 		_ = v.conn.close()
+		<-decoded
 		s.inputMu.Lock()
 		if s.owner == v {
 			s.owner = nil
 		}
 		s.inputMu.Unlock()
 	}()
+	filter := oscReplyFilter{}
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
 	for !v.closed.Load() {
-		t, payload, err := v.conn.readFrame()
-		if err != nil {
+		var tick <-chan time.Time
+		if !filter.deadline.IsZero() {
+			timer.Reset(time.Until(filter.deadline))
+			tick = timer.C
+		}
+		var frame inputFrame
+		var open bool
+		select {
+		case <-v.done:
+			return
+		case <-tick:
+			if !s.writeViewerInput(v, filter.release()) {
+				return
+			}
+			continue
+		case frame, open = <-frames:
+		}
+		timer.Stop()
+		now := time.Now()
+		// If both channels were ready, release the earlier input first.
+		if !filter.deadline.IsZero() && (!open || !now.Before(filter.deadline)) &&
+			!s.writeViewerInput(v, filter.release()) {
 			return
 		}
-		switch t {
+		if !open {
+			return
+		}
+		switch frame.kind {
 		case ftResize:
-			_, dims, ok := decodeResize(payload)
+			_, dims, ok := decodeResize(frame.data)
 			if !ok {
 				continue
 			}
@@ -571,29 +707,42 @@ func (s *session) readViewer(v *viewer) {
 			}
 			s.inputMu.Unlock()
 		case ftInput:
-			if len(payload) == 0 {
-				continue
-			}
-			s.inputMu.Lock()
-			if v.closed.Load() || s.ending.Load() {
-				s.inputMu.Unlock()
-				return
-			}
-			if !v.locked && !isTerminalReportOnly(payload) {
-				if s.cli {
-					s.owner = v
-				}
-				if v.dims.valid() {
-					s.resize(v.dims.Cols, v.dims.Rows)
-				}
-			}
-			_, err := s.ptmx.Write(payload)
-			s.inputMu.Unlock()
-			if err != nil {
+			if !s.writeViewerInput(v, filter.filter(frame.data, now, v.queryUntil.Load())) {
 				return
 			}
 		}
 	}
+}
+
+func (s *session) writeViewerInput(v *viewer, payload []byte) bool {
+	if len(payload) == 0 {
+		return true
+	}
+	s.inputMu.Lock()
+	defer s.inputMu.Unlock()
+	if v.closed.Load() || s.ending.Load() {
+		return false
+	}
+	if !isTerminalReportOnly(payload) {
+		if !v.locked {
+			if s.cli {
+				s.owner = v
+			}
+			if v.dims.valid() {
+				s.resize(v.dims.Cols, v.dims.Rows)
+			}
+		}
+		if s.status != nil {
+			s.status.noteActivity()
+		}
+	}
+	if _, err := s.ptmx.Write(payload); err != nil {
+		if !s.ending.Load() {
+			log.Printf("会话 %s 写入 PTY 失败: %v", s.id, err)
+		}
+		return false
+	}
+	return true
 }
 
 // isTerminalReportOnly reports whether b consists exclusively of automatic

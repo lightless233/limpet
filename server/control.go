@@ -22,6 +22,7 @@ type controlRequest struct {
 	UUID         string `json:"uuid,omitempty"`
 	Name         string `json:"name,omitempty"`
 	ExplicitName bool   `json:"explicitName,omitempty"`
+	statusSnapshot
 }
 
 type controlReply struct {

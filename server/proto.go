@@ -63,6 +63,21 @@ type handshakeReq struct {
 
 const scrollbackOp = "set_scrollback"
 
+type harnessStatus struct {
+	State     string `json:"state"`
+	Kind      string `json:"kind,omitempty"`
+	Progress  *int   `json:"progress,omitempty"`
+	Message   string `json:"message,omitempty"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+type statusSnapshot struct {
+	Harness      string         `json:"harness,omitempty"`
+	Status       *harnessStatus `json:"status,omitempty"`
+	StatusSeq    uint64         `json:"statusSeq,omitempty"`
+	AttentionSeq uint64         `json:"attentionSeq,omitempty"`
+}
+
 // handshakeAck 自报操作与 UUID，Busy 表示存在接入中的 viewer。
 type handshakeAck struct {
 	Op        string `json:"op"`
@@ -77,6 +92,7 @@ type handshakeAck struct {
 	Cmd       string `json:"cmd,omitempty"`
 	CreatedAt int64  `json:"createdAt,omitempty"`
 	Ready     *bool  `json:"ready,omitempty"`
+	statusSnapshot
 }
 
 func (a handshakeAck) readyFor(id string) bool {

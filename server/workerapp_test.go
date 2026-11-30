@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"go.mitchellh.com/libghostty"
 )
 
 func cliTestWorker(t *testing.T, argv ...string) (paths sessionPaths, id, socket string) {
@@ -692,4 +694,160 @@ func TestTerminalReportDoesNotPingPongSize(t *testing.T) {
 	// Real user input from peer still promotes peer's size.
 	send(peer, ftInput, []byte("x\n"))
 	waitOutput("62 184")
+}
+
+func TestViewerStatusReplies(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	if err := reader.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	grid, err := libghostty.NewTerminal(libghostty.WithSize(gridCols, gridRows), libghostty.WithContinuationMaxBytes(1<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer grid.Close()
+	shadow, err := libghostty.NewTerminal(libghostty.WithSize(gridCols, gridRows))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shadow.Close()
+	s := serveViewerTestSession()
+	s.grid, s.shadow, s.ptmx, s.cli = grid, shadow, writer, true
+	owner := newViewer(nil, 0)
+	s.owner = owner
+	worker, client := net.Pipe()
+	if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	v := newViewer(newFrameConn(worker), 1<<62)
+	if !s.addViewer(v) {
+		t.Fatal("接入失败")
+	}
+	const prefix = "\x1b]750"
+	s.handleOutput([]byte(prefix))
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		s.serveViewer(v, handshakeAck{OK: true}, true)
+	}()
+	defer func() {
+		_ = client.Close()
+		<-finished
+	}()
+	read := func(expected frameType) []byte {
+		t.Helper()
+		kind, data, err := readFrame(client)
+		if err != nil || kind != expected {
+			t.Fatalf("读帧 %v %q: %v，预期 %v", kind, data, err, expected)
+		}
+		return data
+	}
+	send := func(data string) {
+		t.Helper()
+		if err := writeFrame(client, ftInput, []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectInput := func(want string) {
+		t.Helper()
+		got := make([]byte, len(want))
+		if _, err := io.ReadFull(reader, got); err != nil || string(got) != want {
+			t.Fatalf("PTY 输入 = %q, %v，预期 %q", got, err, want)
+		}
+	}
+	read(ftHandshakeAck)
+	read(ftReady)
+	for {
+		if data := read(ftOutput); string(data) == prefix {
+			break
+		}
+	}
+	s.handleOutput([]byte("1;?\x1b"))
+	read(ftOutput)
+	if v.queryUntil.Load() != nil {
+		t.Fatal("未结束的 ST 打开了窗口")
+	}
+	s.handleOutput([]byte("\\"))
+	read(ftOutput)
+	if v.queryUntil.Load() == nil || owner.queryUntil.Load() != nil {
+		t.Fatal("查询窗口没有按 viewer 隔离，或重建 continuation 丢失")
+	}
+	const da = "\x1b[?1;2c"
+	send(oscStatusQuery + "\a" + da)
+	expectInput(da)
+	send(oscStatusQuery + ":states=working\x1b")
+	send("\\" + da)
+	expectInput(da)
+	s.inputMu.Lock()
+	if s.owner != owner {
+		t.Error("仅含查询应答与 DA 的输入晋升了 owner")
+	}
+	s.inputMu.Unlock()
+	send(oscStatusQuery + ":states=idle\aX")
+	expectInput("X")
+	s.inputMu.Lock()
+	if s.owner != v {
+		t.Error("应答中夹带的按键未晋升 owner")
+	}
+	s.inputMu.Unlock()
+
+	// The next frame is only partially decoded at the deadline. Esc must
+	// reach PTY before the rest of that frame arrives, without corrupting it.
+	send("\x1b")
+	if _, err := client.Write([]byte{byte(ftInput), 0}); err != nil {
+		t.Fatal(err)
+	}
+	expectInput("\x1b")
+	if _, err := client.Write([]byte{0, 0, 1, 'y'}); err != nil {
+		t.Fatal(err)
+	}
+	expectInput("y")
+	// Hold the first PTY write after the filter has accepted a trailing
+	// Esc. The next frame and the elapsed timeout can both be handled as
+	// soon as the same input pump becomes available, in wire order.
+	func() {
+		s.inputMu.Lock()
+		defer s.inputMu.Unlock()
+		send("Q\x1b")
+		send("z")
+		time.Sleep(oscReplyTimeout + 10*time.Millisecond)
+	}()
+	expectInput("Q\x1bz")
+	send("\x1b]7501;state=working\a")
+	expectInput("\x1b]7501;state=working\a")
+	s.handleOutput([]byte("\x1b]7501;state=done\a"))
+	if got := read(ftOutput); string(got) != "\x1b]7501;state=done\a" {
+		t.Fatalf("程序状态输出未原样下发: %q", got)
+	}
+}
+
+func TestStatusReplyBoundaries(t *testing.T) {
+	now := time.Now()
+	open, expired := now.Add(oscQueryWindow), now.Add(-time.Millisecond)
+	overflow := oscStatusQuery + ":" + strings.Repeat("x", oscReplyLimit) + "\a"
+	for _, trial := range []struct {
+		name, data, want string
+		until            *time.Time
+	}{
+		{"unexpected", oscStatusQuery + "\a", oscStatusQuery + "\a", nil},
+		{"expired", oscStatusQuery + "\a", oscStatusQuery + "\a", &expired},
+		{"mismatch", "\x1b]7500;?\a", "\x1b]7500;?\a", &open},
+		{"state", "\x1b]7501;state=idle\a", "\x1b]7501;state=idle\a", &open},
+		{"oversize", overflow, overflow, &open},
+		{"bareST", oscStatusQuery + "\x1b\\", "", &open},
+		{"bareBEL", oscStatusQuery + "\a", "", &open},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			var filter oscReplyFilter
+			got := filter.filter([]byte(trial.data), now, trial.until)
+			if string(got) != trial.want || len(filter.candidate) != 0 {
+				t.Fatalf("应答剥离 = %q，残片 %q，预期 %q", got, filter.candidate, trial.want)
+			}
+		})
+	}
 }
