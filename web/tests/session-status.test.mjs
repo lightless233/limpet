@@ -25,6 +25,7 @@ function browser(t) {
   const sockets = []
   const lists = []
   const auth = []
+  const requests = []
   const storage = new Map()
   class Socket {
     static OPEN = 1
@@ -45,11 +46,14 @@ function browser(t) {
     sessionStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
     fetch: (path, init) => {
       assert.equal(init.redirect, 'manual')
+      requests.push(path)
       if (path === '/api/order') return Promise.resolve(Response.json({ workspaces: [], sessions: {} }))
-      assert.equal(path, '/api/term')
       const response = Promise.withResolvers()
-      if (init.signal) auth.push({ ...response, signal: init.signal })
-      else lists.push({ reply: (items) => response.resolve(Response.json(items)) })
+      if (path === '/api/settings') auth.push({ ...response, signal: init.signal })
+      else {
+        assert.equal(path, '/api/term')
+        lists.push({ reply: (items) => response.resolve(Response.json(items)) })
+      }
       return response.promise
     },
   }
@@ -67,7 +71,7 @@ function browser(t) {
   })
 
   return {
-    sockets, lists, auth, storage,
+    sockets, lists, auth, requests, storage,
     connect(store) {
       stop?.()
       stop = store.startAutoRefresh(() => active)
@@ -236,6 +240,38 @@ test('unknown IDs schedule one follow-up list and merge their highest WS status'
   assert.equal(store.sessions.value[0].status.state, 'done')
 })
 
+test('adjacent visibility and focus coalesce while an unknown WS ID still queues a refill', async (t) => {
+  const env = browser(t)
+  const store = useSessions()
+  const ws = env.connect(store)
+  ws.message({ type: 'snapshot', items: [] })
+  const returnToPage = () => {
+    document.visibilityState = 'hidden'
+    document.dispatchEvent(new Event('visibilitychange'))
+    env.focus(false)
+    document.visibilityState = 'visible'
+    document.dispatchEvent(new Event('visibilitychange'))
+    env.focus(true)
+  }
+
+  returnToPage()
+  assert.equal(env.lists.length, 1)
+  env.lists[0].reply([])
+  await setImmediate()
+  assert.deepEqual(env.requests, ['/api/order', '/api/term'])
+
+  returnToPage()
+  ws.message({ type: 'status', ...status('new', 1, 'idle') })
+  assert.equal(env.lists.length, 2)
+  env.lists[1].reply([])
+  await setImmediate()
+  assert.equal(env.lists.length, 3)
+  env.lists[2].reply([row('new')])
+  await setImmediate()
+  assert.equal(store.sessions.value[0].status.state, 'idle')
+  assert.equal(env.lists.length, 3)
+})
+
 for (const manualFirst of [true, false]) {
   test(`silent/manual completion order, manual first=${manualFirst}`, async (t) => {
     const env = browser(t)
@@ -273,6 +309,7 @@ test('auth redirect cancels the event retry and closes any in-progress socket', 
   const ws = env.connect(store)
   ws.disconnect()
   assert.equal(env.auth.length, 1)
+  assert.deepEqual(env.requests, ['/api/settings'])
   env.online()
   assert.equal(env.sockets.length, 2)
   env.auth[0].resolve({ type: 'opaqueredirect' })

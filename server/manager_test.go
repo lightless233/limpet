@@ -39,22 +39,12 @@ func TestMain(tests *testing.M) {
 
 func testSocketHome(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
-	if len(filepath.Join(dir, "workers", newID()+".sock")) < 108 {
-		return dir
-	}
-	// Long Go test names can exceed sun_path. The fd supplies a short
-	// pathname to the same t.TempDir for the test and its subprocesses.
-	file, err := os.Open(dir)
+	dir, err := os.MkdirTemp("", "limpet-test-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := file.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	return fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), file.Fd())
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }
 
 func testManager(t *testing.T) *manager {

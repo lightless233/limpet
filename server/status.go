@@ -373,7 +373,7 @@ func (s *workerStatus) run(foreground *foregroundProcess, interval, debounce tim
 		}
 		current := foreground.inspect()
 		s.mu.Lock()
-		fresh := epoch == s.epoch && rev == s.queuedRev
+		fresh := rev == s.queuedRev
 		s.mu.Unlock()
 		if !fresh {
 			return false
@@ -416,6 +416,7 @@ func (s *workerStatus) run(foreground *foregroundProcess, interval, debounce tim
 		if snapshot.Status != nil && previous.Status != nil &&
 			snapshot.Status.State == "working" && previous.Status.State == "working" &&
 			snapshot.Status.Progress != nil && previous.Status.Progress != nil &&
+			*snapshot.Status.Progress != 0 && *snapshot.Status.Progress != 100 &&
 			snapshot.Harness == previous.Harness && snapshot.Status.Message == previous.Status.Message {
 			delta := *snapshot.Status.Progress - *previous.Status.Progress
 			if delta > -5 && delta < 5 && now.Sub(time.UnixMilli(previous.Status.UpdatedAt)) < 500*time.Millisecond {
@@ -492,7 +493,8 @@ func (s *workerStatus) run(foreground *foregroundProcess, interval, debounce tim
 						suppressedGroup = foreground.current.group
 					}
 				default:
-					if suppressedGroup != 0 && checkForeground(false, true) && foreground.current.name != "" {
+					if (suppressedGroup != 0 || foreground.current.name == "") &&
+						checkForeground(false, true) && foreground.current.name != "" {
 						suppressedGroup = 0
 					}
 					records.apply(e.report)
@@ -546,12 +548,14 @@ func (f *foregroundProcess) inspect() foregroundIdentity {
 		return foregroundIdentity{}
 	}
 	previous := f.current
-	if previous.group == int(group) && !previous.wrapper && !(f.direct && previous.pid == 0) {
-		if previous.pid == 0 {
+	if previous.group == int(group) && !previous.wrapper {
+		if previous.shell {
 			return previous
 		}
-		if _, err := os.Stat("/proc/" + strconv.Itoa(previous.pid)); err == nil {
-			return previous
+		if previous.name != "" {
+			if _, err := os.Stat("/proc/" + strconv.Itoa(previous.pid)); err == nil {
+				return previous
+			}
 		}
 	}
 	next := foregroundIdentity{group: int(group)}

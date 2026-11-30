@@ -766,8 +766,10 @@ function fmtTime(iso: string) {
               @click="emit('open', s.id, s.name)"
             >
               <span class="flex min-w-0 items-center gap-2">
-                <span class="size-1.5 shrink-0 rounded-full" :class="s.attached ? 'bg-[var(--limpet-accent)]' : 'bg-[var(--limpet-muted)]'"
-                  :title="s.attached ? '使用中' : '空闲'"></span>
+                <span class="size-1.5 shrink-0 rounded-full"
+                  :class="rowStatus(s) ? 'bg-[var(--limpet-status-color)]' :
+                    s.attached ? 'bg-[var(--limpet-accent)]' : 'bg-[var(--limpet-muted)]'"
+                  :title="rowStatus(s) ? undefined : s.attached ? '使用中' : '空闲'"></span>
                 <span class="min-w-0 flex-1 truncate text-sm font-medium">{{ s.name }}</span>
                 <SessionStatus v-if="s.status && rowStatus(s)" :status="s.status" :new-completion="completions.get(s.id)" />
               </span>

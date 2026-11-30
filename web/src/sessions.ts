@@ -307,10 +307,7 @@ export function useSessions() {
   async function refresh(opts?: { silent?: boolean }) {
     if (authExpired.value) return
     const silent = opts?.silent === true
-    if (silent && inFlight.has(refreshVersion)) {
-      pendingRefetch = true
-      return
-    }
+    if (silent && inFlight.has(refreshVersion)) return
     const version = ++refreshVersion
     pendingRefetch = false
     inFlight.add(version)
@@ -351,6 +348,11 @@ export function useSessions() {
     }
   }
 
+  function refetchMissingMetadata() {
+    if (inFlight.has(refreshVersion)) pendingRefetch = true
+    else void refresh({ silent: true })
+  }
+
   function startAutoRefresh(activeSession: () => string | undefined) {
     let stopped = false
     let timer = 0
@@ -383,7 +385,7 @@ export function useSessions() {
       if (authProbe || stopped || authExpired.value) return
       const probe = authProbe = new AbortController()
       try {
-        await request('/api/term', { signal: AbortSignal.any([probe.signal, AbortSignal.timeout(5000)]) })
+        await request('/api/settings', { signal: AbortSignal.any([probe.signal, AbortSignal.timeout(5000)]) })
       } catch {
         // Without a redirect the next connection attempt can recover.
       } finally {
@@ -419,15 +421,14 @@ export function useSessions() {
             if (current.readyState === WebSocket.OPEN) current.send('{"type":"pong"}')
             break
           case 'session_ended':
-            if (typeof event.id === 'string') endSession(event.id)
+            endSession(event.id)
             break
           case 'status':
-            if (typeof event.id !== 'string' || endedVersion.has(event.id)) return
+            if (endedVersion.has(event.id)) return
             applyStatus(event)
-            if (!rows.value.some((row) => row.id === event.id)) void refresh({ silent: true })
+            if (!rows.value.some((row) => row.id === event.id)) refetchMissingMetadata()
             break
           case 'snapshot': {
-            if (!Array.isArray(event.items)) return
             retryDelay = 1000
             cancelAuthProbe()
             const present = new Set(event.items.map((item) => item.id))
@@ -440,7 +441,7 @@ export function useSessions() {
             }
             const metadata = new Set(rows.value.map((row) => row.id))
             attention.pruneSeen(new Set([...metadata, ...statuses.keys()]))
-            if (event.items.some((item) => !metadata.has(item.id))) void refresh({ silent: true })
+            if (event.items.some((item) => !metadata.has(item.id))) refetchMissingMetadata()
             break
           }
         }

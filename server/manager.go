@@ -486,10 +486,16 @@ func (m *manager) create(name string, config *webLaunchConfig, autoName bool) (*
 	m.applyStatus(h, readyAck.statusSnapshot)
 	m.mu.Unlock()
 	m.reconcileWorker(h)
-	if m.get(id) == h {
+	m.mu.Lock()
+	live := m.sessions[id] == h
+	m.mu.Unlock()
+	if live {
 		m.syncWorkerScrollback(h, m.currentScrollback())
+		m.mu.Lock()
+		live = m.sessions[id] == h
+		m.mu.Unlock()
 	}
-	if m.get(id) != h {
+	if !live {
 		return nil, fmt.Errorf("worker %s 在登记对账期间结束", id)
 	}
 	return h, nil

@@ -112,9 +112,10 @@ async function stopServer() {
 //      （页面的重连就是新连接）----
 //   cut      切断现有连接（网络闪断）
 //   stall    现有 WebSocket 连接上 server → 浏览器方向的字节全部丢弃（无声失联）
-//   authdown 对新到的 GET /api/term 直接回 302（Access 登录态失效）
+//   authdown 对终端核对及全局鉴权探测直接回 302（Access 登录态失效）
 let mode = 'normal'
 let wsOpens = 0 // 经中继建立的终端 WebSocket 连接数
+const authRedirects = new Set()
 const conns = new Set()
 const relay = createServer((client) => {
   const upstream = connect(PORT, '127.0.0.1')
@@ -128,7 +129,9 @@ const relay = createServer((client) => {
       if (!head.includes('\r\n\r\n')) return
       peeked = true
       const first = head.toString('latin1')
-      if (mode === 'authdown' && /^GET \/api\/term(\?|\s)/.test(first)) {
+      const authPath = mode === 'authdown' && /^GET (\/api\/(?:term|settings))(?:\?|\s)/.exec(first)?.[1]
+      if (authPath) {
+        authRedirects.add(authPath)
         const body = 'redirect'
         client.end(
           `HTTP/1.1 302 Found\r\nLocation: https://login.example.invalid/authorize\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`,
@@ -136,8 +139,12 @@ const relay = createServer((client) => {
         return
       }
       c.ws = /^GET \/api\/ws\//.test(first)
-      c.terminal = /^GET \/api\/ws\/term\//.test(first)
-      if (c.terminal) wsOpens++
+      if (/^GET \/api\/ws\/term\//.test(first)) {
+        c.stream = 'terminal'
+        wsOpens++
+      } else if (/^GET \/api\/ws\/events\s/.test(first)) {
+        c.stream = 'events'
+      }
       if (mode === 'authdown' && !c.ws) {
         // 中继只检查每条 TCP 连接的第一个请求，模拟 Access 时避免复用 HTTP 连接。
         const headers = first.replace(/\r\nConnection:[^\r\n]*/i, '')
@@ -161,9 +168,11 @@ const relay = createServer((client) => {
   client.on('error', drop)
   upstream.on('error', drop)
 })
-const relayCut = ({ terminalOnly = false } = {}) => {
+const relayCut = (stream) => {
   for (const c of conns) {
-    if (terminalOnly && !c.terminal) continue
+    // The relay inspects the first request per connection. Reset HTTP
+    // keep-alives so the next auth probe is visible to authdown.
+    if (stream && c.ws && c.stream !== stream) continue
     c.client.destroy()
     c.upstream.destroy()
   }
@@ -295,7 +304,7 @@ try {
   try {
     // Keep the global events connection healthy so its auth probe does
     // not race the terminal's delayed session check on the same URL.
-    relayCut({ terminalOnly: true })
+    relayCut('terminal')
     const seenRequest = await checkRequested
     const oldRequest = await checking.promise
     has('拦截的是同一条在途核对请求', seenRequest === oldRequest)
@@ -315,11 +324,15 @@ try {
   // ---- S4 ----
   console.log('S4 登录失效')
   mode = 'authdown'
-  relayCut()
+  const sidebarReload = page.getByRole('complementary', { name: '会话列表' }).getByRole('button', { name: '刷新页面' })
+  relayCut('events')
+  await sidebarReload.waitFor()
+  has('全局事件流的 /api/settings 鉴权探测收到 302', authRedirects.has('/api/settings'))
+  relayCut('terminal')
   await waitBadge('登录已失效')
-  has('核对请求被重定向 → 「登录已失效」', true)
+  has('核对请求被重定向 → 「登录已失效」', authRedirects.has('/api/term'))
   has('终端区出现「刷新页面」按钮', await page.locator('main').getByRole('button', { name: '刷新页面' }).isVisible())
-  has('侧栏同时显示「刷新页面」按钮', await page.getByRole('complementary', { name: '会话列表' }).getByRole('button', { name: '刷新页面' }).isVisible())
+  has('侧栏同时显示「刷新页面」按钮', await sidebarReload.isVisible())
   await page.locator('main').getByRole('button', { name: '刷新页面' }).click()
   await page.getByRole('heading', { name: 'Limpet' }).waitFor({ state: 'visible' })
   await page.getByText('登录已失效', { exact: true }).waitFor()
@@ -459,7 +472,7 @@ try {
   }, { times: 1 })
   const checkingComposerSession = page.waitForRequest(listURL, { timeout: 8000 })
   try {
-    relayCut({ terminalOnly: true })
+    relayCut('terminal')
     await checkingComposerSession
     await waitBadge('重连中')
     await draft.press('Enter')

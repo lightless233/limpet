@@ -233,8 +233,68 @@ func TestStatusOSC(t *testing.T) {
 	if e.StatusSeq != d.StatusSeq+1 || e.AttentionSeq != 0 {
 		t.Fatal("working 进度节流错误")
 	}
+	for _, progress := range []int{98, 100, 3, 0} {
+		write("\x1b]7501;state=working:progress=" + strconv.Itoa(progress) + "\a")
+		next := waitStatus(t, s.status, func(p statusSnapshot) bool { return p.StatusSeq > e.StatusSeq })
+		if next.Status.Progress == nil || *next.Status.Progress != progress ||
+			next.Status.UpdatedAt-e.Status.UpdatedAt >= 500 {
+			t.Fatalf("进度 %d 没有在节流窗口内发布: %+v", progress, next.Status)
+		}
+		e = next
+	}
 	write("\x1bc")
 	waitStatus(t, s.status, func(p statusSnapshot) bool { return p.StatusSeq > e.StatusSeq && p.Status == nil })
+}
+
+func TestHarnessFirstReport(t *testing.T) {
+	dir := t.TempDir()
+	script := "#!/bin/sh\nprintf '\\033]7501;state=done:app=codex\\007'\nsleep 15\n"
+	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PS1", "test> ")
+	s := startStatusSession(t, dir, "/bin/bash", "--noprofile", "--norc", "-i")
+	if _, err := s.ptmx.WriteString("./codex\n"); err != nil {
+		t.Fatal(err)
+	}
+	first := waitStatus(t, s.status, func(p statusSnapshot) bool { return p.Status != nil && p.Status.State == "done" })
+	if first.StatusSeq != 1 || first.Harness != "codex" {
+		t.Fatalf("首条 OSC 快照未同时确认 Harness: %+v", first)
+	}
+}
+
+func TestHarnessSlowWrapper(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink("/bin/sleep", filepath.Join(dir, "codex")); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n: > wrapper-ready\nread -r line\nexec ./codex 15\n"
+	if err := os.WriteFile(filepath.Join(dir, "custom-launcher"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PS1", "test> ")
+	s := startStatusSession(t, dir, "/bin/bash", "--noprofile", "--norc", "-i")
+	if _, err := s.ptmx.WriteString("./custom-launcher\n"); err != nil {
+		t.Fatal(err)
+	}
+	ready := filepath.Join(dir, "wrapper-ready")
+	if !waitFile(ready, time.Second) {
+		t.Fatal("包装脚本未就绪")
+	}
+	// Let the worker cache the external group while its leader is still the script.
+	time.Sleep(foregroundInterval + 50*time.Millisecond)
+	fg := foregroundProcess{ptmx: s.ptmx, base: s.cmd.Process.Pid, shell: true}
+	wrapped := fg.inspect()
+	if wrapped.group == 0 || wrapped.group == fg.base || wrapped.name != "" {
+		t.Fatalf("包装脚本未持有独立前台进程组: %+v", wrapped)
+	}
+	if _, err := s.ptmx.WriteString("\n"); err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, s.status, func(p statusSnapshot) bool { return p.Harness == "codex" })
+	if current := fg.inspect(); current.group != wrapped.group || current.name != "codex" {
+		t.Fatalf("预期在同 PGID 切入 Codex: before=%+v after=%+v", wrapped, current)
+	}
 }
 
 func TestHarnessForeground(t *testing.T) {
