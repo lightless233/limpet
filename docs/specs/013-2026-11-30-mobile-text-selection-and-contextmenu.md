@@ -1,45 +1,48 @@
 # Spec 013：移动端输入托管（实时同步输入框 + 禁弹键盘）、双指缩放字号与只读文本选择层
 
 - 日期：2026-11-30
-- 状态：待复审（纳入方案 A 实时同步输入框与 8–22px 双指缩放）
+- 状态：待复审（已完成第二轮审计 7 项阻断与 4 项建议收口）
 - 来源与前置实证：2026-11-30 手机端长按选中复制故障排查、Orca 移动端交互参考及源码核查，各前置事实与验证边界如下：
   - **已实证（`@xterm/xterm@6.0.0` `contextmenu`、焦点与 `disableStdin` 副作用）**：
-    - `xterm.js` 在非 Firefox 浏览器下于终端元素监听 `contextmenu` 并调用 `rightClickHandler`（Firefox 挂在右键 `mousedown` 上），将隐藏的可编辑 `.xterm-helper-textarea` 移动至点击/长按坐标并立即执行 `textarea.focus()`，同时把 `selectionText` 写入 `textarea` 并 `select()`。`rightClickSelectsWord` 取自基于 `navigator.platform` 判定的 `isMac`（不能直接等同于所有桌面设备），手机端默认为 `false`，且 `xterm.js` 在 `mousedown` 监听器中也会独立调用 `focus()`，导致手机点按、滑动或长按终端时频频误弹虚拟键盘与空「粘贴」菜单。
-    - `CoreService.ts` 中 `disableStdin: true` 会同时阻断 `triggerDataEvent`（DA/DSR/OSC 自动查询回包）与 `triggerBinaryEvent`（TUI 鼠标报告）。因此移动端终端画布禁弹软键盘**严禁**设置 `disableStdin: true`，而须动态管理 `.xterm-helper-textarea` 的只读/输入模式属性（`readOnly`、`inputMode`、`tabIndex`）并跳过终端自动聚焦。
+    - `xterm.js` 在非 Firefox 浏览器下于终端元素监听 `contextmenu` 并调用 `rightClickHandler`（Firefox 挂在右键 `mousedown` 上），将隐藏的可编辑 `.xterm-helper-textarea` 移动至点击/长按坐标并立即执行 `textarea.focus()`，同时把 `selectionText` 写入 `textarea` 并 `select()`。`rightClickSelectsWord` 取自基于 `navigator.platform` 判定的 `isMac`（不能直接等同于所有桌面设备），手机端默认为 `false`。
+    - `xterm.js` 在 `mousedown` 监听器中会无条件先调用 `this.focus()` 再判断鼠标协议上报；`readOnly` 禁止原生编辑、`inputMode="none"` 提示浏览器压制软键盘、`tabIndex=-1` 移出 Tab 顺序，三者均仍允许脚本或 `mousedown` 程序聚焦（并可能更新 `.focus` 与触发焦点报告 `CSI I/O`），且 `_syncTextArea()` 会按光标位置定位 textarea（与 `rightClickHandler` 按触点坐标重定位是两条独立路径）。
+    - `CoreService.ts` 中 `disableStdin: true` 会同时阻断 `triggerDataEvent`（DA/DSR/OSC 自动查询回包及 SGR 鼠标上报）与 `triggerBinaryEvent`（`DEFAULT` X10 鼠标上报）。因此移动端终端画布压制软键盘**严禁**设置 `disableStdin: true`，也不得拦截普通 `mousedown` 阻断鼠标上报，而须动态管理 `.xterm-helper-textarea` 属性并分离「不主动聚焦」「不触发右键重定位」「浏览器压制软键盘」契约。
   - **已实证（`@xterm/addon-webgl@0.19.0` 与触控选区边界）**：[TerminalView.vue](file:///home/lightless/program/limpet/web/src/components/TerminalView.vue) 在支持硬件 WebGL2 的设备上启用 `WebglAddon`，`RenderService` 会替换并销毁 `DomRenderer`、清除旧 `.xterm-rows`，终端正文由 `<canvas>` 位图绘制（输入助手及其他辅助 DOM 仍保留）；同时 `xterm.js` 的 `SelectionService` 仅监听 `mousedown` / `mousemove` / `mouseup` 而无触控选区实现，且 [TerminalView.vue](file:///home/lightless/program/limpet/web/src/components/TerminalView.vue) 会在单指垂直手势应由 `xterm` 历史滚动处理时取消 `touchmove`。因此即使 CSS 设置 `user-select: text`，也无法在画布上通过原生触摸长按选词并跨屏拖拽选择。
   - **已实证（缓冲区 API 能力与复制语义）**：`xterm.js` `terminal.buffer.active`（覆盖 `normal` 主屏与 `alternate` 备用屏）提供 `baseY`、`viewportY`、`length` 及 `getLine(y)`（含 `isWrapped` 软换行标记与 `translateToString(trimRight)`）。按行裁剪尾部空单元格、合并 `isWrapped` 续行并将 `\u00a0` 转为普通空格的生成结果与 `xterm.js` 原生剪贴板复制语义一致（反映当前缓冲区内容，不还原原始 PTY 字节流，也不保留 TUI 擦除后的空白网格列距）。
   - **已实证（既有 S9 移动端自动化回归契约）**：[limet-reconnect-browser-test.mjs](file:///home/lightless/program/limpet/tests/limet-reconnect-browser-test.mjs) S9 在移动视口（`375×812`、`hasTouch: true`、`isMobile: true`）中点按粘性 `Ctrl` 后直接经页面键盘输入整行命令，并依赖 `button[name="输入条"]` 与 `textbox[name="终端输入"]` 验收多行草稿模式。
-  - **真机手工验收边界（归入 §6.4）**：手机真机上多种中文输入法（Gboard、微信输入法、搜狗、iOS 原生九宫格与语音输入）的实时同步输入/退格/纠错表现、点/长按终端画布不弹键盘与不触及系统 callout、双指缩放字号流畅度，以及只读选择层原生长按选词与水滴手柄跨屏边缘自动滚屏手感，须由真机实测最终确认（自动化浏览器测试仅覆盖通路与契约，不替代真机触控手感）。
+  - **真机手工验收边界（归入 §6.4）**：手机真机上多种中文输入法（Gboard、微信输入法、搜狗、iOS 原生九宫格与语音输入）的实时同步输入/退格/纠错表现、点/长按终端画布实际不弹系统软键盘、带触控板 iPad 或 Safari 下系统 callout 与 `gesture*` 配合、安卓滚动手势接管，以及只读选择层原生长按选词与水滴手柄跨屏边缘自动滚屏手感，须由真机实测最终确认（自动化浏览器测试仅覆盖通路与契约，不替代真机触控手感）。
 - 关联：
   - **零后端改动**：完全保持 `server/`、`go.mod`、`go.sum` 及 WebSocket / control 协议不变；
   - 延续 [Spec 005](005-2026-11-23-heartbeat-auto-reconnect-and-systemd.md) 自动重连与不抢焦契约、[Spec 007](007-2026-11-26-web-ui-pwa-and-lock-width.md) 移动端底部快捷键栏与输入条契约、[Spec 008](008-2026-11-28-xtermjs-webgl-frontend.md) 桌面剪贴板与 WebGL 渲染契约，以及 [Spec 009](009-2026-11-28-configurable-scrollback.md) 大规模 scrollback 性能基线。
 
 ## 目标
 
-1. **移动端输入托管（终端画布不弹键盘 + 底部常驻实时同步输入框 + 多行草稿切换）**：将软键盘输入权收敛至底部原生输入框——终端画布在粗指针设备下彻底不弹出虚拟键盘且拦截触控 `contextmenu`，同时保留自动查询回包与 TUI 鼠标上报；底部常驻单行实时同步输入框支持打字、中文 IME 选词、退格（含空框退格）与粘贴实时同步到 PTY，并可按需切换至既有多行草稿输入条。
-2. **终端区双指缩放改字号（`8–22px`）**：支持双指捏合/张开直接调整终端字号，拖动期间流畅预览不发 `resize` 风暴，松手后统一同步到后端（自适应模式）并持久化。
+1. **移动端输入托管（终端画布压制软键盘 + 底部常驻实时同步输入框 + 多行草稿切换）**：将软键盘输入权收敛至底部原生输入框——终端画布在粗指针设备下压制软键盘弹出并拦截触控 `contextmenu`，同时保留自动查询回包与 TUI 鼠标上报；底部常驻单行实时同步输入框支持打字、中文 IME 选词、退格（含空框退格）与粘贴实时同步到 PTY，并可按需切换至既有多行草稿输入条。
+2. **终端区双指缩放改字号（`8–22px`）**：支持双指捏合/张开直接调整终端字号，拖动期间流畅预览且屏蔽一切远端 `resize`，松手后单次收敛同步到后端（自适应模式）并持久化。
 3. **按钮触发跨屏只读文本选择层**：在底部快捷键栏提供「选择文本」只读纯文本视图，复用手机系统原生长按选词、水滴手柄、放大镜与跨多屏自动滚屏复制。
 
-## 一、移动端终端画布禁弹键盘与触控 `contextmenu` 隔离
+## 一、移动端终端画布压制软键盘与触控 `contextmenu` 隔离
 
-### 1.1 粗指针终端画布禁弹软键盘
+### 1.1 粗指针终端画布压制软键盘（三层契约与鼠标上报保留）
 
-- **动态按 `(pointer: coarse)` 启用，不误伤桌面窄窗与外接鼠标设备**：
-  - 当设备主指针为粗指针（`matchMedia('(pointer: coarse)').matches`）时，禁止终端画布自身唤起虚拟键盘：
-    - 将 `.xterm-helper-textarea` 设为 `readOnly = true`、`inputMode = 'none'`、`tabIndex = -1`；
-    - 接入/重连 `ready` 后**绝不**调用 `terminal.focus()`；
-    - **严禁**设置 `xterm` `disableStdin: true`，确保 DA/DSR/OSC 自动查询回包（`onData`）与 TUI 鼠标上报（`onBinary`）继续正常发出。
-  - 监听 `(pointer: coarse)` 变化：若设备切换为精确指针（`(pointer: fine)`，含桌面浏览器窄窗调试或平板接入键鼠切换主指针），恢复 `.xterm-helper-textarea` 为可编辑（`readOnly = false`、移除 `inputMode`、`tabIndex = 0`），保留桌面点击终端直敲实体键盘的原有体验。
+- **契约分层**：明确区分「应用不主动聚焦终端」「触控菜单不触发右键重定位」「浏览器依据 DOM 属性压制软键盘」三层职责：
+  - 当设备主指针为粗指针（`matchMedia('(pointer: coarse)').matches`）时：
+    1. 将 `.xterm-helper-textarea` 设为 `readOnly = true`、`inputMode = 'none'`、`tabIndex = -1`，引导浏览器与输入法压制软键盘；
+    2. 首次接入 `ready`、重连 `ready`、退出选择层与收起草稿模式时，应用**绝不**主动调用 `terminal.focus()`；
+    3. **严禁**设置 `xterm` `disableStdin: true`，且**严禁**拦截终端上的普通 `mousedown`——保证 `xterm.js` 的自动查询回包（`onData`）与 TUI 鼠标上报（`DEFAULT` 走 `onBinary`、SGR 走 `onData`）全程正常；
+    4. 外接实体键盘时按主指针是否实际切换为 `(pointer: fine)` 决定终端直敲行为：若仍处于 `(pointer: coarse)`，可经底部实时输入栏或草稿输入条输入（含外接键盘快捷键/导航键）。
+  - 监听 `(pointer: coarse)` 变化：若设备切换为精确指针（`(pointer: fine)`，含桌面浏览器窄窗调试或平板接入键鼠切换主指针），立即恢复 `.xterm-helper-textarea` 为可编辑（`readOnly = false`、移除 `inputMode`、`tabIndex = 0`），保留桌面点击终端直敲实体键盘的原有体验。
 
 ### 1.2 触控 `contextmenu` 精准拦截
 
 - 在终端挂载宿主容器（`.terminal-host`）上，于事件到达 `xterm.js` 内部右键处理器之前拦截触控来源的 `contextmenu`：
-  - 判定本次 `contextmenu` 属于触控来源时，阻止默认行为并终止传播，确保绝不触发 `xterm.js` 的 `rightClickHandler`；
-  - 判定属于鼠标右键或键盘调出的上下文菜单时，**完全放行**。
-- **按本次手势窗口精确判定来源（防兼容事件覆盖与陈旧状态污染）**：
-  1. 若 `contextmenu` 事件自身携带非空 `pointerType`：`'touch'` 或 `'pen'` 判定拦截，`'mouse'` 直接放行；
-  2. 若 `contextmenu` 事件缺失 `pointerType` 或为空字符串，则依据本次手势窗口内终端宿主收到的最近一次指针按下来源（`pointerdown`）判定：**绝不**让触摸手势末尾浏览器补发的兼容 `mousedown` 覆盖该次触摸记录；同时任何键盘按键操作（`keydown`）均清除先前的触控手势标记，确保陈旧触摸记录不误伤随后键盘触发的上下文菜单；
-  3. 若既无事件 `pointerType` 又无未失效的先验手势记录，仅在纯触控环境（`(pointer: coarse)` 且非 `(any-pointer: fine)`）下拦截。
+  - 判定本次 `contextmenu` 属于触控来源时，阻止默认行为并终止传播，确保绝不触发 `xterm.js` 的 `rightClickHandler`（不重定位 `.xterm-helper-textarea` 至触点）；
+  - 判定属于鼠标右键或非指针/键盘调出的上下文菜单时，**完全放行**。
+- **独立非指针放行与手势窗口判定规则**：
+  1. **非指针/键盘直接放行**：若 `contextmenu` 事件的 `pointerId === -1 && pointerType === ''`（符合 Pointer Events 规范的非指针/键盘菜单触发），或最近手势记录已被键盘操作（`keydown`）置为 `'keyboard'`，则**直接放行**，绝不落入纯粗指针兜底；
+  2. **显式指针类型优先**：若事件携带非空 `pointerType`，`'touch'` 或 `'pen'` 判定拦截，`'mouse'` 直接放行；
+  3. **先验手势记录与失效时点**：当事件缺失 `pointerType` 且非明确非指针/键盘触发时，采信当前有效手势来源——`pointerdown` 记录最新指针类型（`'touch'` / `'pen'` / `'mouse'`），**绝不**让触摸手势末尾浏览器补发的兼容 `mousedown` 覆盖触控记录；手势记录在遇到下一次 `pointerdown` 或 `keydown`（置 `'keyboard'`）或超出交互窗口（如超过 `1500ms` 且无后续按下）时失效；
+  4. **纯粗指针未知来源兜底**：仅当既非键盘/非指针触发、事件又无 `pointerType`、且无未失效先验手势记录时，若处于纯粗指针环境（`(pointer: coarse) && !(any-pointer: fine)`）则拦截，否则放行。
 - 在 `@media (pointer: coarse)` 下，仅对终端画布宿主施加 `-webkit-touch-callout: none`；**严禁**对实时同步输入框、多行草稿输入条、只读文本选择层或回滚设置输入框施加 `-webkit-touch-callout: none` 或 `user-select: none`。
 
 ## 二、移动端底部常驻实时同步输入框与多行草稿模式（方案 A）
@@ -52,59 +55,63 @@
   - 当 `!composerOpen && !selectionOpen` 时，在快捷键栏下方常驻单行实时同步输入栏：
     - 使用独立可访问名 `aria-label="实时输入"`（绝不与多行草稿框 `终端输入` 冲突）；
     - 关闭自动纠错、首字母大写与拼写检查（`autocorrect="off"`、`autocapitalize="off"`、`spellcheck="false"`、`enterkeyhint="send"`），右侧可配紧凑发送回车按钮（`aria-label="发送回车"`，发送 `\r` 并清空镜像）；
-    - 当 `status !== 'connected'` 时（或仅作为只读禁发状态）禁止向后端发送并及时重置本地同步镜像，绝不在非连接态缓冲误发。
+    - 保持原生表单控件字号 `1rem`（不跟随终端字号缩小至 `<16px`，避免 iOS 聚焦输入框时触发页面自动放大）；
+    - 当 `status !== 'connected'` 时（或仅作为禁用/不可发状态）禁止向后端发送并及时作废重置本地同步镜像，绝不在非连接态缓冲误发。
 - **切换多行草稿模式**：
-  - 点击「输入条」打开既有多行草稿输入条时，隐藏单行实时输入栏（若当时实时输入栏内尚有未同步的组合态外文本则按规则同步/清空，避免串台），完整保留 Spec 007 / 008 及 S9 全部多行草稿契约（「发送」带 `\r`、「仅发字」不带 `\r`、发送失败与重连中保草稿、IME 组合安全拦截 `Enter`、`Shift+Enter` 换行）；
+  - 点击「输入条」打开既有多行草稿输入条时隐藏单行实时输入栏，并按规则结束/清空实时输入框本地镜像（若实时框当时处于组合态则取消或先于切换完结，避免串台），完整保留 Spec 007 / 008 及 S9 全部多行草稿契约（「发送」带 `\r`、「仅发字」不带 `\r`、发送失败与重连中保草稿、IME 组合安全拦截 `Enter`、`Shift+Enter` 换行）；
   - 打开只读选择层时，同时隐藏实时输入栏与多行草稿输入条（保留草稿 `draft`）。
 
-### 2.2 实时同步输入协议（单向增量镜像）
+### 2.2 实时同步输入协议（已知尾段镜像、唯一写入时点与单次提交）
 
-- **连接态闸门**：仅在 `status === 'connected'` 时向 PTY 发送字节；未连接或断线重连期间拒绝发送并清空本地同步镜像（需要断线编辑/保草稿由多行草稿模式承接）。
-- **IME 组合安全与幂等同步**：
-  - `compositionstart` 至 `compositionend` 组合过程中仅在本地输入框显示拼音/候选文字，**绝不**向 PTY 发送半成品字母；
-  - 组合提交与常规输入统一走基于**完整 Unicode 码点数组（`Array.from`）**的最长公共前缀（LCP）diff 算法，确保 `input` 与 `compositionend` 以同一幂等基线计算，绝不双发：
-    - 设已同步至 PTY 的逻辑码点序列为 `synced`，当前逻辑码点序列为 `next`，公共前缀长度为 `lcp`：
-    - 先向 PTY 发送 `synced.length - lcp` 个退格字节 `\x7f`（按 `UTF-16` 代理对安全的码点计数，保证中文/Emoji 单次退格准确发 `1` 个 `\x7f`）；
-    - 再向 PTY 发送 `next.slice(lcp).join('')` 的 UTF-8 字节（支持连续输入、中文选词、语音输入、整词替换与输入法自动纠错）；
-    - 发送成功后立即将 `synced` 更新为 `next`。
-- **空框持续退格（零宽哨兵 `\u200B` + `beforeinput` 兜底）**：
-  - 当实时输入框处于**聚焦状态且逻辑内容为空**时，在输入框内维持前导零宽空格哨兵字符 `\u200B`（并将光标置于哨兵之后），使移动输入法始终可感知有可删字符；
-  - 一旦输入事件导致哨兵被删除（或触发 `beforeinput` `deleteContentBackward` 时逻辑内容已为空），立即向 PTY 发送 `\x7f`，并恢复哨兵字符；
-  - 当实时输入框**失焦且逻辑内容为空**时清空原生值，确保占位提示正常显示；所有 LCP diff 计算与发送前一律先剥离哨兵字符。
-- **粘贴分流**：
-  - 单行粘贴：正常落入输入框并通过 LCP diff 实时同步至 PTY（用户随后仍可直接按退格修改或回车提交）；
-  - 含 `\r` 或 `\n` 的多行粘贴：拦截浏览器单行输入框默认的换行压平行为，经终端标准粘贴路径（遵守 `terminal.modes.bracketedPasteMode`、将换行符规范化为 `\r`）直接发送至 PTY 并重置本地同步镜像。
-- **回车、粘性 `Ctrl` 与镜像复位**：
-  - 按非 IME `Enter`：先将任何未同步增量刷到 PTY，再发送 `\r`（已实证 `agy` / `codex` 会话下非组合态纯 `Shift+Enter` 保持发送 `\x1b[13;2u]`）并清空本地镜像；
-  - 粘性 `Ctrl` 组合：当点亮 `ctrlSticky` 后在实时输入框内新增单个可组合 ASCII 控制目标字符（`code` 经大小写归一落在 `64..95`）时，不发送原字符，而是按与 `onData` 一致的规则发送 `Uint8Array.of(code & 0x1f)`、自动熄灭 `ctrlSticky` 并清空本地镜像；
-  - 镜像复位与已知边界：点击底部快捷键（`Esc`、`Ctrl+C`、`Tab`、方向键、`Enter`）、使用外接键盘在输入框内按下控制/导航键（如方向键、`Escape`、`Tab`、`Home`、`End`），或连接断开/重连/切换会话时，清空本地同步镜像。**已知边界**：通用 PTY 不向客户端反向回传远端命令行草稿，远端经 `Tab` 补全或 `↑` 调出历史命令后本地输入框保持清空待命（可使用多条退格继续删远端字符），与 Orca 等终端客户端一致。
+- **连接态与单次提交语义**：
+  - 仅在 `status === 'connected'` 时允许向 PTY 发送；本地已同步基线 `synced` 定义为「当前连接已成功排队发送的已知输入尾段」；
+  - 同一轮 LCP diff 产出的退格与新增字符必须合并为**单次发送调用**（`'\x7f'.repeat(backspaces) + appendText`）；仅当发送返回成功（`true`）时推进 `synced` 基线；一旦发送返回 `false`、断线、连接换代或切换会话，立即作废清空本地同步镜像，**绝不**保留待重放队列。
+- **已知尾段镜像边界与外部导航键语义**：
+  - 实时同步输入框**仅镜像本次本地输入框已知的尾部输入段**（即最近一次清空镜像之后在本框内键入并成功发出的字符序列）。按 Unicode 码点（`Array.from`）计算 LCP diff 可正确覆盖 BMP 文本、中文及单码点代理对 Emoji；对于复合 ZWJ Emoji、带组合附标字符与远端 Shell/TUI 删除单位的差异，以及远端在镜像期间主动移动光标或切换编辑模式，属于通用 PTY 协议的已知边界（不在实时框中反向追踪远端光标）。
+  - **外接键盘导航/控制键**：当实时输入框获得焦点并收到 `Escape`、`Tab`、`ArrowUp`、`ArrowDown`、`ArrowLeft`、`ArrowRight`、`Home`、`End`（非 IME 组合态）时，阻止浏览器在文本框内移动光标或切焦的默认行为，直接向 PTY 发送对应标准终端按键序列（`\x1b`、`\t`、`\x1b[A/B/C/D`、`\x1b[H`、`\x1b[F`）并立即清空本地镜像（完整 TUI 编辑或全量实体键盘直敲在 `(pointer: fine)` 下继续走终端直输通路）。
+- **IME 组合唯一出口**：
+  - `compositionstart` 起进入组合态，组合期间**完全屏蔽** `input` 向 PTY 发送；
+  - `compositionend` 触发后通过唯一提交出口读取完成组合后的最终逻辑值（兼容浏览器在 `compositionend` 当帧或紧随的 `input` 中落盘最终值，依托 `synced` 基线保持幂等），对已知尾段做单次 LCP diff 提交，绝不双发；
+  - 若在组合态中发生用户点击「发送回车」、切换草稿模式/选择层或断线，统一取消当前组合或以清空镜像收尾，禁止向 PTY 发送未成型的组合半成品。
+- **空框退格唯一写入时点与精准哨兵剥离**：
+  - 当实时输入框处于聚焦状态且逻辑内容为空时，在框内维持组件插入的前导零宽空格哨兵（仅记录组件自身是否激活了位于 `index === 0` 的前导 `\u200B`，提取逻辑文本时**只剥离这 1 个组件前导哨兵**，绝不误删用户文本或粘贴内容自带的 `U+200B`）；失焦且逻辑为空时清空原生值，保证占位提示正常显示；
+  - **唯一退格写入时点**：当逻辑内容为空且收到 `beforeinput`（`inputType === 'deleteContentBackward'`）时，若事件 `cancelable === true`，立即 `preventDefault()`（阻止浏览器继续删除前导哨兵触发第二次 `input`）并单次发送 `\x7f`；**仅当** `beforeinput` 未取消（或部分浏览器/输入法未触发可取消 `beforeinput`）导致前导哨兵在 `input` 中被删除时，才由 `input` 兜底发送 `1` 次 `\x7f` 并恢复前导哨兵——保证单次退格按键绝对只发 `1` 个 `\x7f`。
+- **粘贴分流（`paste` 事件直读）与粘性 `Ctrl`**：
+  - 在实时输入框的 `paste` 事件阶段直接读取 `clipboardData.getData('text/plain')`：
+    - 若包含 `\r` 或 `\n`（多行粘贴）：立即 `preventDefault()` 取消单行输入框的默认压平编辑，将换行规范化为 `\r`，按当前 `terminal.modes.bracketedPasteMode` 编码（开启时包裹 `\x1b[200~...\x1b[201~`）后经统一发送函数单次发出，并清空本地镜像、清除 `ctrlSticky` 与任何残留选区（不依赖无返回值的 `term.paste()`）；
+    - 若为单行粘贴：当 `ctrlSticky` 未点亮时放行进入输入框按唯一 LCP diff 同步；当 `ctrlSticky` 点亮时阻止把多字符粘贴误消费为 Ctrl 组合（先熄灭 `ctrlSticky` 再经统一发送入口发出并清镜像，或按单字符触发 Ctrl 后再明确边界）。
+- **回车与 `Shift+Enter` 独立分支**：
+  - 非组合态在实时输入框按下 `Enter` 时：独立执行实时框分支（不直接复用 `harnessInput.handle()` 的放行返回语义）——若为已实证 `agy` / `codex` 会话且纯 `Shift+Enter`（`shiftKey && !ctrlKey && !altKey && !metaKey`），`preventDefault()` 后发送 `\x1b[13;2u]`（不影响镜像或按换行约定清空）；普通 `Enter` 先刷新未同步增量再发送 `\r` 并清空镜像；草稿框继续保留原生 `Shift+Enter` 换行；
+  - 当点亮 `ctrlSticky` 后在实时输入框输入单个可组合 ASCII 字符（经大小写归一落在 `64..95`）时，发送 `Uint8Array.of(code & 0x1f)`、自动熄灭 `ctrlSticky` 并清空镜像；点击底部快捷键（`Esc`、`Ctrl+C`、`Tab`、方向键、`Enter`）时清空镜像。
 
 ### 2.3 移动端焦点策略
 
 - 在 `(pointer: coarse)` 下：
-  - 首次连接、重连 `ready`、点击/滑动/长按终端画布、退出选择层、以及收起多行草稿模式时，**均不主动聚焦终端画布**，彻底杜绝虚拟键盘误弹；
-  - 在软键盘未展开时点按底部普通快捷键（`Esc`、`Ctrl+C`、`Tab`、方向键、`Enter`），仅发送对应字节而**不**主动弹起软键盘；若用户当时已聚焦在实时同步输入框内打字，点按普通快捷键时应保留当前输入焦点（不因点击按钮导致虚拟键盘收起闪退）；
-  - 点击底部粘性 `Ctrl` 按钮点亮 `Ctrl` 时（若 `!composerOpen && !selectionOpen`），将焦点移至实时同步输入框以便直接键盘输入组合字母；再次点击熄灭 `Ctrl` 时保持当前焦点不丢失（保证 S9 在连点两次 `Ctrl` 后继续键盘输入可直接命中实时同步输入框并送达 Shell）；
+  - 首次连接、重连 `ready`、点击/滑动/长按终端画布、退出选择层、以及收起多行草稿模式时，**均不主动调用 `terminal.focus()`**；
+  - 在软键盘未展开时点按底部普通快捷键（`Esc`、`Ctrl+C`、`Tab`、方向键、`Enter`），仅发送对应字节而**不**主动弹起软键盘；若用户当时已聚焦在实时同步输入框内打字，主指针点按普通快捷键应保持当前输入框焦点不丢失（保留普通按钮的键盘激活与 Tab 聚焦能力）；
+  - 点击底部粘性 `Ctrl` 按钮点亮 `Ctrl` 时（若 `!composerOpen && !selectionOpen`），将焦点移至实时同步输入框以便直接键盘输入组合字母；再次点击熄灭 `Ctrl` 时保持当前焦点不丢失（确保 S9 在连点两次 `Ctrl` 后继续键盘输入可直接命中实时同步输入框并送达 Shell）；
   - 点击实时同步输入框弹起虚拟键盘；点击「输入条」按钮打开并聚焦草稿输入框（`composerInput`）。
 
 ## 三、双指缩放更改终端字号与 `8–22px` 统一范围
 
 ### 3.1 字号范围统一为 `8–22px`
 
-- 全前端终端字号允许范围统一调整为 **`8px–22px`**（整数步长 `1px`；未设置时的默认字号仍为 `<768px` `11px`、`≥768px` `13px`）：
+- 全前端终端字号允许范围统一调整为 **`8px–22px`**（整数步长 `1px`；未设置时的默认字号仍为 `<768px` `11px`、`≥768px` `13px`），通过统一字号读写与校验入口管理：
   - `localStorage['limpet.font-size']` 读取校验范围放宽至 `8–22`；
   - 顶栏「终端工具」弹出面板中的减小/增大字号按钮禁用边界同步调整为 `fontSize <= 8` 与 `fontSize >= 22`；
-  - 只读选择层正文字号同步跟随当前终端 `fontSize`（`8–22px`）。
+  - 只读选择层正文字号同步跟随当前终端 `fontSize`（`8–22px`），与底部 `1rem` 输入框解耦。
 
-### 3.2 双指缩放手势契约
+### 3.2 双指缩放手势契约（统一门控 `fit` 与完整手势状态机）
 
-- **手势捕获与浏览器默认缩放屏蔽**：
-  - 在终端画布容器（`.terminal-host` / `.terminal-frame`）上处理双指触摸（初始两指距离 `>= 20px`）：进入双指缩放态后立即中止单指触摸纵滚状态，并在缩放过程中阻止默认行为（兼顾 Android `touchmove` non-passive `preventDefault()` 与 iOS Safari `gesturestart` / `gesturechange` `preventDefault()`），防止浏览器触发整页缩放；
-  - 双指缩放一旦触发，直至本轮所有触摸点完全离开屏幕前，**禁止**退化回单指触摸历史纵滚，防止松开一根手指瞬间的残余滑移误滚动页面/历史。
-- **字号计算、死区防抖与防 `resize` 风暴**：
-  - 以缩放手势起始两指欧氏距离 `startDist` 与起始字号 `startFontSize` 为基准，计算目标整数字号 `clamp(8, 22, Math.round(startFontSize * (currentDist / startDist)))`；仅当两指距离相对起始/上次换算基准变化达到 **`8px` 死区阈值** 且目标整数字号实际变化时，才更新前端 `fontSize`；
-  - **拖动过程中绝不向后端发送 `resize`**：仅实时更新 `term.options.fontSize`（并在终端视图角展示极简只读字号悬浮指示如 `14px`，松手后短时淡出；锁定原宽模式下同步刷新内层画布尺寸）；
-  - **松手收敛**：双指结束时若字号相对手势开始前发生变化，统一持久化至 `localStorage['limpet.font-size']`，并在自适应模式下仅触发**单次** `FitAddon.fit()` 向后端上报新 `cols×rows`（锁定原宽模式下严禁向后端发送任何 `resize`）。
+- **手势宿主与浏览器默认缩放隔离**：
+  - 统一以终端视口容器（`.terminal-frame`）作为触摸手势宿主，声明 `touch-action: pan-x pan-y`——允许浏览器承接既有单指原生滚动（含锁宽模式双轴滚动），并在浏览器判定手势前禁止其接管双指 pinch-zoom；同时配合阻止双指缩放过程中的 `touchmove`（与 Safari `gesturestart` / `gesturechange`）默认行为。
+- **双指入场、追踪、取消与重连复位**：
+  - **入场条件**：仅当起手两指均位于终端手势宿主内且初始两指距离 `startDist >= 20px` 时进入缩放态（记录该对触摸点 `identifier` 与起始字号 `startFontSize`），同时立即中止单指触摸历史纵滚状态；若先单指滚动再放下第二指触发缩放，进入缩放态后立即锁定并不再继续历史纵滚；
+  - **收口与异常路径**：当被追踪两指中任一指抬起、第三指加入、或触发 `touchcancel` 时，立即结束缩放预览状态（保留当前已预览的整数字号，**绝不**回跳闪烁）；在 `touches.length === 0`（全部手指离开屏幕）之前**禁止**重新进入单指触摸历史纵滚；连接销毁或监听卸载时同步复位缩放态并清理角标计时器。
+- **字号换算、死区定义与统一 `fit` 门控**：
+  - 死区明确相对**起手初始距离 `startDist`** 计算：当 `|currentDist - startDist| >= 8px` 后解锁缩放，目标整数字号按 `clamp(8, 22, Math.round(startFontSize * (currentDist / startDist)))` 计算并仅在字号实际变化时更新；
+  - **全链路屏蔽缩放期间 `fit` / `resize`**：引入缩放门控状态——缩放进行期间，**所有**来自 `ResizeObserver`、`visualViewport`、手势前已排队的 rAF 以及 FIFO 写入队列中待执行的 `'fit'` 均被挂起合并（记录待收敛标记），仅实时更新前端 `term.options.fontSize`（与角落瞬时字号指示）而不执行 `FitAddon.fit()` 或触发 `terminal.onResize`；
+  - **松手收敛**：缩放结束且门控解除后，若当前字号较手势前发生变化则统一持久化至 `localStorage['limpet.font-size']`，并在自适应模式下（存在字号变化或挂起 `fit` 时）执行**单次**收敛（行列实际变化时发送恰好 `1` 帧 `resize`，行列未变时 `0` 帧；锁定原宽模式全程仅保留建连协商帧 `0×0`）。
 
 ## 四、移动端只读文本选择层
 
@@ -145,7 +152,7 @@
 
 - 后端 Go 代码（`server/`、`go.mod`、`go.sum`）及 worker / WebSocket 二进制或控制帧协议修改；
 - 在 `<canvas>` 上自研触摸长按选词、自定义拖拽手柄或边缘滚动状态机，或在移动端禁用 `WebglAddon`；
-- 在本地实时同步输入框反向同步远端 PTY 命令行内容（如远端 `Tab` 补全或 `↑` 历史回显）；
+- 在本地实时同步输入框反向同步远端 PTY 命令行、远端光标位置或统一复合 ZWJ/附标字素删除单位差异；
 - 重构 `SessionList.vue`、`App.vue` 会话路由或 PWA Service Worker；
 - 未获用户明确指示前执行 `deploy/install.sh` 上线或 `git push`。
 
@@ -158,30 +165,34 @@
 
 ### 6.2 纯逻辑单元测试（`web/tests/`）
 
-3. **选择层与触控判定单测**（保留既定覆盖）：
+3. **选择层与触控判定单测**：
    - `isWrapped` 合并、宽字符折行、`translateToString(true)`、`\u00a0` 转 `' '`、第 `0` 行为续行、尾空行裁剪与锚点落在已裁空行区、全空态；
    - 半开区间冻结硬边界（`10,000` / `2,000` / `200`）与超 `2,000` 行单逻辑行在硬边界截断及展开至少推进 `1` 条协同；
    - 首屏分窗、前后展开与边界标志；
-   - 触控 vs 鼠标 `contextmenu` 判定（含 `pointerdown(touch)` → 兼容 `mousedown` → 无 `pointerType` `contextmenu`、陈旧触摸后 `keydown` 复位、同页随后鼠标右键）。
-4. **移动端实时输入与双指缩放单测**：
-   - 基于 Unicode 码点的 LCP diff：连续 ASCII、中文选词、Emoji 删字（发 `1` 个 `\x7f` 而非按 UTF-16 长度发 `2` 个）、输入法替换纠错、IME 组合期间不发字节与提交后幂等同步不双发；
-   - 零宽哨兵 `\u200B` 剥离、空框退格发送 `\x7f` 与恢复哨兵、失焦清空、非 `connected` 态拒绝发送并清空镜像；
-   - 多行粘贴识别 `\r`/`\n` 分流至标准粘贴路径、粘性 `Ctrl` 组合控制码转换与熄灭、按 `Enter` 刷尾差后发 `\r`；
-   - 双指缩放比例换算、起始最小距离门槛（`<20px` 忽略）、`8px` 死区防抖与 `8–22px` 夹逼。
+   - 触控 vs 鼠标 vs 键盘/非指针 `contextmenu` 判定全路径：显式 `pointerType`、缺省时「`pointerdown(touch)` → 兼容 `mousedown` → `contextmenu`」拦截、「`keydown` 置 `'keyboard'` 后菜单」放行、「`pointerId === -1 && pointerType === ''` 纯粗指针菜单」放行、超出手势失效窗口或无先验记录在纯粗指针下拦截、同页随后鼠标右键放行。
+4. **移动端实时输入与双指缩放纯逻辑单测**：
+   - 基于 Unicode 码点的 LCP diff 与单次合并提交（`'\x7f'.repeat(n) + append`）：连续 ASCII、中文选词、中段编辑重写已知尾段（如 `abc` → `aXbc` 输出 `\x7f\x7fXbc`）、Emoji 删字（`1` 个 `\x7f`）、输入法替换纠错、发送失败/换代作废基线不推进；
+   - 仅剥离组件自身前导 `\u200B` 哨兵（保留用户文本自带 `\u200B`）、非连接态拒绝发送、外部导航键序列映射与清镜像、多行粘贴 `bracketedPasteMode` 编码、粘性 `Ctrl` 控制码转换；
+   - 双指缩放比例换算、起手 `<20px` 忽略、相对起手距离 `8px` 死区防抖与 `8–22px` 夹逼（含统一字号校验工具）。
 
 ### 6.3 自动化浏览器验收与既有回归（`LIMPET_HOME=~/.limpet-dev`）
 
 5. **专项 Playwright 端到端验证（移动触控、混合指针与桌面场景）**：
-   - **粗指针画布禁弹键盘、查询/鼠标保留与触控 `contextmenu` 拦截**：在移动视口（`hasTouch: true`）验证 `.xterm-helper-textarea` 为 `readOnly = true`、`inputMode = 'none'`、`tabIndex = -1`，接入与重连 `ready`、触控 tap、滑动及长按 `contextmenu`（覆盖显式 `pointerType: 'touch'` 及 `pointerdown(touch)` + 兼容 `mousedown` + 无 `pointerType` `contextmenu`）均**不**使 `.xterm-helper-textarea` 获焦或重定位；同时验证终端自动查询回包与 TUI 鼠标报告仍正常工作（未受 `disableStdin` 影响）；在 `(pointer: fine)` 窄窗与鼠标右键下恢复可直敲且放行右键菜单；
-   - **底部常驻实时同步输入条与多行草稿切换（方案 A）**：在 `375px` 窄屏零横向溢出下验证单行「实时输入」框逐字同步到达 Shell、中文 IME 组合途中不发字节、提交后准确同步、退格（含空框哨兵退格）删掉远端字符、多行粘贴走 bracketed paste、点击回车发送 `\r` 清空、点亮粘性 `Ctrl` + 输入发控制字节、按 `Shift+Enter` 在真实/mock harness 行为一致；点击「输入条」切至多行草稿框（「终端输入」）验证完整保稿/发送流程并可切回实时输入；
-   - **双指缩放 `8–22px` 字号与防 `resize` 风暴**：在移动视口模拟双指手势放大/缩小终端字号（边界覆盖 `8px` 与 `22px`），验证拖动期间终端字号实时变化但**不**向后端发送 WebSocket `resize` 帧，松手后持久化到 `localStorage['limpet.font-size']` 并在自适应模式仅发送单次 `resize`（锁定原宽模式零 `resize`）；验证松开一根手指不误触单指历史纵滚；验证「终端工具」面板字号加减按钮上下限为 `8` 与 `22`；
-   - **底部「选择文本」只读层完整验收**：覆盖跨屏长文原生 `Selection` 选中、默认 `10,000` scrollback 下 `2,500` 行历史回看对齐与「加载更早」位置补偿（含末次替换顶部条）、贴底滚底、互斥保草稿、左滑快捷键禁用、`popover` `Escape` 优先、两条重叠重连时序（保持打开到 `ready` / 途中退出后 `ready` 到达）不抢焦与保留快照、重连期按钮可用且无 `inert`、后台刷屏不破坏快照、退出不聚焦输入框或终端、`ended` 末行落屏与 `authExpired` 仍可打开复制，以及暗/浅双主题与自适应/锁定原宽双模式。
+   - **环境前置检查**：先读取 `/api/settings` 确认当前开发配置 scrollback 足够容纳 `2,500` 行（若不足直接阻断上报，不修改 `settings.json`）；
+   - **粗指针画布压制软键盘、鼠标/查询保留与触控拦截**：在移动视口（`hasTouch: true`）验证 `.xterm-helper-textarea` 具备 `readOnly = true`、`inputMode = 'none'`、`tabIndex = -1`，接入与重连 `ready`、退出选择层、收起草稿均**不**触发应用主动聚焦（`terminal.focus()`），触控 `contextmenu`（覆盖显式 `pointerType: 'touch'` 及 `pointerdown(touch)` + 兼容 `mousedown` + 无 `pointerType` `contextmenu`）取消且不重定位 `.xterm-helper-textarea`；验证纯粗指针下非指针/键盘菜单（`pointerId: -1, pointerType: ''` 或先 `keydown`）放行；验证同时启用了查询应答与 TUI 鼠标模式（分别验证 `DEFAULT` 鼠标走 `onBinary` 与 SGR 鼠标走 `onData`）时输出字节正常到达 PTY；在 `(pointer: fine)` 窄窗与鼠标右键下恢复直敲与右键菜单；
+   - **实时同步输入框完整浏览器时序验收（方案 A）**：在 `375px` 窄屏零横向溢出下验证「实时输入」框：
+     - `compositionstart` 至 `compositionend` 组合期间零发送、提交后唯一一次提交不双发、按 `Enter` 完结规则；
+     - 可取消 `beforeinput`（空框退格）与兜底 `input` 哨兵删除各自单次按键均只发出 `1` 个 `\x7f`；
+     - 中段编辑重写尾段、导航键（`ArrowLeft`/`Tab`/`Escape`）清镜像、单行与多行 `paste` 事件直接读取剪贴板走统一 `sendInput()`（验证 `bracketedPasteMode` 开关且仅一份）；
+     - 断线发送失败作废基线不重发；连点两次 `Ctrl` 焦点停留在实时输入框且键入 `MARK-9` 恰好到达 Shell 一次；`Shift+Enter` 在已实证 harness 仅发 `\x1b[13;2u]`；切换「输入条」多行草稿模式（「终端输入」）保稿/发送正常；
+   - **双指缩放 `8–22px`、预排队 `fit` 门控与触摸序列**：模拟双指缩放到边界 `8px` 与 `22px`，验证拖动期间即使触发 `ResizeObserver` / 预先入队 FIFO `'fit'` 也**不**产生 WebSocket `resize` 帧；松手后持久化并按最终行列是否变化发送恰好 `1` 帧或 `0` 帧 `resize`（锁宽模式全程仅建连 `0×0` 帧）；覆盖「一指先滚动再加第二指」「第三指加入/`touchcancel` 立即收口不回跳」「缩放后剩一指移动直至全指抬起不误触单指历史纵滚」序列；验证「终端工具」面板字号按钮边界为 `8–22` 且实时输入框保持 `1rem`；
+   - **底部「选择文本」只读层完整验收**：覆盖跨屏长文原生 `Selection` 选中、`2,500` 行历史回看对齐与「加载更早」位置补偿（含末次替换顶部条）、贴底滚底、互斥保草稿、左侧快捷键禁用、`popover` `Escape` 优先、两条重叠重连时序不抢焦与保留快照、重连期按钮可用且无 `inert`、后台刷屏不破坏快照、退出不聚焦、`ended`（确认末行落屏后）与 `authExpired` 可复制、以及暗/浅双主题与自适应/锁定原宽双模式。
 6. **既有浏览器回归全绿**：使用同轮内嵌二进制运行 `tests/limet-reconnect-browser-test.mjs` 全部场景（S1–S10）通过。
 
 ### 6.4 真机手工验收边界（自动化通过后交由用户确认）
 
 7. 自动化环境仅验证通路、DOM 契约与事件隔离，以下依赖手机操作系统、输入法与触摸驱动原生的体验由用户真机实测拍板：
-   - iOS Safari 与 Android Chrome 下点击/滑动/长按终端画布不再弹出虚拟键盘、系统 callout 与空「粘贴」菜单；
+   - iOS Safari 与 Android Chrome 下点击/滑动/长按终端画布实际不弹出虚拟键盘、系统 callout 与空「粘贴」菜单（含带触控板 iPad 的表现）；
    - 多种中文输入法（Gboard、微信输入法、搜狗、iOS 原生九宫格/语音）在底部实时同步输入框内的连打、选词、纠错、空框退格与粘贴手感；
-   - 双指捏合/张开缩放字号的跟手度与不闪烁表现；
+   - 双指捏合/张开缩放字号、Safari `gesture*` 协同与安卓滚动接管实际跟手度；
    - 进入「选择文本」层后原生长按选词、拖动蓝色水滴手柄跨多屏边缘自动滚屏与系统「复制」手感。
