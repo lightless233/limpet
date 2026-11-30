@@ -98,9 +98,9 @@ func (m *manager) handleControl(c net.Conn) {
 	}
 	var req controlRequest
 	var reply controlReply
-	switch {
-	case json.Unmarshal(line, &req) != nil:
-		reply.Error = "控制请求不是合法 JSON"
+	switch err := json.Unmarshal(line, &req); {
+	case err != nil:
+		reply.Error = fmt.Sprintf("控制请求不是合法 JSON: %v", err)
 	case req.Op == "list":
 		reply.Sessions = m.listSessions()
 	case req.Op == "register":
@@ -113,8 +113,26 @@ func (m *manager) handleControl(c net.Conn) {
 			reply.Error = err.Error()
 			break
 		}
+		m.reconcileWorker(h)
 		m.mu.Lock()
-		reply.Name = h.name
+		if m.sessions[h.uuid] == h {
+			reply.Name = h.name
+		} else {
+			reply.Error = errNotFound.Error()
+		}
+		m.mu.Unlock()
+	case req.Op == "status" || req.Op == "ended":
+		if !uuidRe.MatchString(req.UUID) {
+			reply.Error = fmt.Sprintf("会话 ID 不合法: %q", req.UUID)
+			break
+		}
+		m.mu.Lock()
+		h := m.sessions[req.UUID]
+		if req.Op == "status" {
+			m.applyStatus(h, req.statusSnapshot)
+		} else {
+			m.markEnded(req.UUID, h)
+		}
 		m.mu.Unlock()
 	default:
 		reply.Error = "未知本机控制操作"

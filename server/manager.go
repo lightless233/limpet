@@ -48,6 +48,7 @@ type workerHandle struct {
 	socketPath string
 	logPath    string
 	attached   bool
+	statusSnapshot
 }
 
 type regEntry struct {
@@ -69,6 +70,10 @@ type manager struct {
 	exePath    string
 	launch     launchMode // worker 启动方式（spec 005，见 launch.go）
 
+	drainingSockets  map[string]string
+	eventSubscribers map[*eventSubscriber]struct{}
+	reconcileWake    chan struct{}
+
 	settingsPath string
 	settingsMu   sync.Mutex // serializes persistence and broadcast
 	scrollback   int        // guarded by mu
@@ -88,16 +93,17 @@ func newManager(launch launchMode) (*manager, error) {
 		return nil, err
 	}
 	m := &manager{
-		sessions:     map[string]*workerHandle{},
-		creating:     map[string]struct{}{},
-		pendingIDs:   map[string]struct{}{},
-		workersDir:   filepath.Join(base, "workers"),
-		regPath:      filepath.Join(base, "sessions.json"),
-		registry:     map[string]regEntry{},
-		exePath:      exe,
-		launch:       launch,
-		settingsPath: filepath.Join(base, "settings.json"),
-		orderPath:    filepath.Join(base, "order.json"),
+		sessions:      map[string]*workerHandle{},
+		creating:      map[string]struct{}{},
+		pendingIDs:    map[string]struct{}{},
+		workersDir:    filepath.Join(base, "workers"),
+		regPath:       filepath.Join(base, "sessions.json"),
+		registry:      map[string]regEntry{},
+		exePath:       exe,
+		launch:        launch,
+		settingsPath:  filepath.Join(base, "settings.json"),
+		orderPath:     filepath.Join(base, "order.json"),
+		reconcileWake: make(chan struct{}, 1),
 	}
 	// history/ 目录不再在启动路径创建（spec 011）：它由录制写盘路径按需创建，
 	// 目录异常只降级录制，不阻断服务启动。
@@ -208,9 +214,17 @@ func (m *manager) scanWorkers(recovering bool) (map[string]bool, error) {
 		}
 		present[id] = true
 		m.mu.Lock()
+		_, pending := m.pendingIDs[id]
 		known := m.sessions[id] != nil
+		ended := m.registry[id].EndedAt != nil
 		m.mu.Unlock()
-		if known {
+		if known || pending {
+			continue
+		}
+		if ended {
+			if m.reconcileDraining(id, filepath.Join(m.workersDir, e.Name())) {
+				delete(present, id)
+			}
 			continue
 		}
 		_, err := m.discover(id, "", recovering)
@@ -236,7 +250,9 @@ func (m *manager) discover(id, name string, recovering bool) (*workerHandle, err
 		m.mu.Lock()
 		if _, pending := m.pendingIDs[id]; !pending && m.sessions[id] == nil {
 			if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSocket != 0 {
-				_ = os.Remove(path)
+				if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					log.Printf("清理失效 worker socket %s: %v", path, removeErr)
+				}
 			}
 		}
 		m.mu.Unlock()
@@ -246,7 +262,15 @@ func (m *manager) discover(id, name string, recovering bool) (*workerHandle, err
 		return nil, err
 	}
 	if err == nil && !ack.readyFor(id) {
-		return nil, errNotReady
+		if recovering && ack.endingFor(id) {
+			m.mu.Lock()
+			if _, registered := m.registry[id]; registered {
+				m.registryEndLocked(id)
+				m.trackDrainingLocked(id, path)
+			}
+			m.mu.Unlock()
+		}
+		return nil, fmt.Errorf("%w: probe op=%q uuid=%q ok=%t reason=%q", errNotReady, ack.Op, ack.UUID, ack.OK, ack.Reason)
 	}
 
 	m.mu.Lock()
@@ -256,6 +280,9 @@ func (m *manager) discover(id, name string, recovering bool) (*workerHandle, err
 		return nil, errNotFound
 	}
 	if h := m.sessions[id]; h != nil {
+		if err == nil {
+			m.applyStatus(h, ack.statusSnapshot)
+		}
 		return h, nil
 	}
 	if err != nil && (!registered || reg.CreatedAt.IsZero()) {
@@ -307,6 +334,9 @@ func (m *manager) discover(id, name string, recovering bool) (*workerHandle, err
 		attached: ack.Busy,
 	}
 	m.sessions[id] = h
+	if err == nil {
+		m.applyStatus(h, ack.statusSnapshot)
+	}
 	return h, nil
 }
 func (m *manager) nameTakenLocked(name, exceptID string) bool {
@@ -415,24 +445,31 @@ func (m *manager) create(name string, config *webLaunchConfig, autoName bool) (*
 	// 等就绪：socket 可探测且自报 uuid 一致（间隔 50ms，上限 spawnWait）。
 	deadline := time.Now().Add(spawnWait)
 	var createdAt time.Time
+	var readyAck handshakeAck
+	var lastProbeErr error
 	for {
 		if time.Now().After(deadline) {
-			return nil, errors.Join(fmt.Errorf("worker %s 启动失败或在 %v 内未就绪", id, spawnWait), abortWorker())
+			return nil, errors.Join(fmt.Errorf("worker %s 启动失败或在 %v 内未就绪", id, spawnWait), lastProbeErr, abortWorker())
 		}
 		time.Sleep(50 * time.Millisecond)
 		ack, err := probeWorker(sockPath, id)
 		if err == nil && ack.readyFor(id) {
 			createdAt = time.UnixMilli(ack.CreatedAt)
+			readyAck = ack
 			break
 		}
-		if err == nil && ack.Op == "probe" && ack.OK && ack.UUID == id && ack.Ready != nil && !*ack.Ready {
+		if err == nil && ack.endingFor(id) {
 			return nil, errors.Join(fmt.Errorf("worker %s 在就绪前结束", id), abortWorker())
+		}
+		lastProbeErr = err
+		if err == nil {
+			lastProbeErr = fmt.Errorf("probe op=%q uuid=%q ok=%t reason=%q", ack.Op, ack.UUID, ack.OK, ack.Reason)
 		}
 	}
 
 	h := &workerHandle{
 		uuid: id, name: name, createdAt: createdAt,
-		socketPath: sockPath, logPath: logPath,
+		socketPath: sockPath, logPath: logPath, attached: readyAck.Busy,
 	}
 	m.mu.Lock()
 	m.registry[id] = regEntry{Name: name, CreatedAt: h.createdAt, Cwd: config.Cwd, Cmd: config.Cmd}
@@ -446,8 +483,15 @@ func (m *manager) create(name string, config *webLaunchConfig, autoName bool) (*
 	}
 	m.sessions[id] = h
 	delete(m.pendingIDs, id)
+	m.applyStatus(h, readyAck.statusSnapshot)
 	m.mu.Unlock()
-	_, _ = m.syncWorkerScrollback(h, m.currentScrollback())
+	m.reconcileWorker(h)
+	if m.get(id) == h {
+		m.syncWorkerScrollback(h, m.currentScrollback())
+	}
+	if m.get(id) != h {
+		return nil, fmt.Errorf("worker %s 在登记对账期间结束", id)
+	}
 	return h, nil
 }
 
@@ -461,16 +505,47 @@ func (m *manager) spawnWorker(id, logPath string) (killHard func(), err error) {
 
 // closeSession 等 worker 回收进程、完成通知并自行移除 socket。超时后保留会话，允许重试。
 func (m *manager) closeSession(id string) error {
-	h := m.get(id)
-	if h == nil {
+	if !uuidRe.MatchString(id) {
 		return errNotFound
 	}
-
-	if err := stopWorkerAndWait(h.socketPath, id); err != nil {
+	h := m.get(id)
+	var path string
+	if h != nil {
+		path = h.socketPath
+	} else {
+		path = filepath.Join(m.workersDir, id+".sock")
+		m.mu.Lock()
+		_, pending := m.pendingIDs[id]
+		ended := !pending && m.sessions[id] == nil && m.registry[id].EndedAt != nil
+		var err error
+		if ended {
+			var info os.FileInfo
+			info, err = os.Lstat(path)
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				delete(m.drainingSockets, id)
+				ended, err = false, nil
+			case err == nil:
+				ended = info.Mode()&os.ModeSocket != 0
+			}
+		}
+		m.mu.Unlock()
+		if err != nil {
+			return fmt.Errorf("检查待关闭 worker socket %s: %w", path, err)
+		}
+		if !ended {
+			return errNotFound
+		}
+	}
+	if err := stopWorkerAndWait(path, id); err != nil {
 		return err
 	}
-	m.dropStale(id, h)
-	return nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if h != nil {
+		m.markEnded(id, h)
+	}
+	return m.removeDrainingLocked(id, path)
 }
 
 func stopWorkerAndWait(socketPath, id string) error {
@@ -482,7 +557,7 @@ func stopWorkerAndWait(socketPath, id string) error {
 		return fmt.Errorf("请求 worker 关闭失败: %w", err)
 	}
 	if !ack.OK || ack.UUID != id || ack.Op != "kill" {
-		return fmt.Errorf("worker 关闭握手不符（op=%q, uuid=%q, ok=%t）", ack.Op, ack.UUID, ack.OK)
+		return fmt.Errorf("worker 关闭握手不符（op=%q, uuid=%q, ok=%t, reason=%q）", ack.Op, ack.UUID, ack.OK, ack.Reason)
 	}
 
 	budget := killGrace + reapAfterKill + frameBudget + exitWriteBudget + time.Second
@@ -507,18 +582,133 @@ func staleSocket(err error) bool {
 		(errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED))
 }
 
-// dropStale 清理已确认失效的 socket 并登记死亡。
-func (m *manager) dropStale(id string, h *workerHandle) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.sessions[id] != h {
-		return
-	}
-	if err := os.Remove(h.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("清理失效 worker socket %s 失败: %v", h.socketPath, err)
+// markEnded is the logical end cutpoint. The worker still owns its socket.
+// Caller holds m.mu, also used by the event subscribers.
+func (m *manager) markEnded(id string, h *workerHandle) bool {
+	if h == nil || m.sessions[id] != h {
+		return false
 	}
 	delete(m.sessions, id)
 	m.registryEndLocked(id)
+	m.trackDrainingLocked(id, h.socketPath)
+	m.broadcastEvent(sessionEvent{Type: "session_ended", ID: id})
+	return true
+}
+
+func (m *manager) trackDrainingLocked(id, path string) {
+	if m.drainingSockets == nil {
+		m.drainingSockets = make(map[string]string)
+	}
+	m.drainingSockets[id] = path
+	m.wakeReconcile()
+}
+
+func (m *manager) removeDrainingLocked(id, path string) error {
+	if _, pending := m.pendingIDs[id]; pending || m.sessions[id] != nil || m.registry[id].EndedAt == nil {
+		return nil
+	}
+	info, err := os.Lstat(path)
+	if err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return fmt.Errorf("worker socket 路径不是 socket: %s", path)
+		}
+		err = os.Remove(path)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("清理失效 worker socket %s: %w", path, err)
+	}
+	delete(m.drainingSockets, id)
+	return nil
+}
+
+// dropStale is only for a live handle whose socket has failed dialing.
+func (m *manager) dropStale(id string, h *workerHandle) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.markEnded(id, h) {
+		if err := m.removeDrainingLocked(id, h.socketPath); err != nil {
+			log.Print(err)
+		}
+	}
+}
+
+func (m *manager) reconcileDraining(id, path string) bool {
+	_, statErr := os.Lstat(path)
+	stale := errors.Is(statErr, os.ErrNotExist)
+	if !stale {
+		_, err := probeWorker(path, id)
+		stale = staleSocket(err)
+		if err != nil && !stale {
+			log.Printf("探测收尾中的 worker %s 失败: %v", id, err)
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, pending := m.pendingIDs[id]; pending || m.sessions[id] != nil || m.registry[id].EndedAt == nil {
+		return false
+	}
+	if stale {
+		if err := m.removeDrainingLocked(id, path); err == nil {
+			return true
+		} else {
+			log.Print(err)
+		}
+	} else if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		delete(m.drainingSockets, id)
+		return true
+	}
+	m.trackDrainingLocked(id, path)
+	return false
+}
+
+// applyStatus is the shared publishing cutpoint for probes and control messages.
+// The caller holds m.mu.
+func (m *manager) applyStatus(h *workerHandle, snapshot statusSnapshot) {
+	if h == nil || m.sessions[h.uuid] != h || m.registry[h.uuid].EndedAt != nil ||
+		snapshot.StatusSeq <= h.StatusSeq {
+		return
+	}
+	h.statusSnapshot = snapshot
+	status := eventStatus(snapshot)
+	m.broadcastEvent(sessionEvent{Type: "status", ID: h.uuid, eventStatus: &status})
+	if snapshot.AttentionSeq != 0 {
+		m.wakeReconcile()
+	}
+}
+
+func (m *manager) reconcileWorker(h *workerHandle) {
+	ack, err := probeWorker(h.socketPath, h.uuid)
+	switch {
+	case staleSocket(err):
+		m.dropStale(h.uuid, h)
+	case err != nil:
+		log.Printf("对账 worker %s 失败: %v", h.uuid, err)
+	case ack.endingFor(h.uuid):
+		m.mu.Lock()
+		m.markEnded(h.uuid, h)
+		m.mu.Unlock()
+	case ack.readyFor(h.uuid):
+		m.mu.Lock()
+		if m.sessions[h.uuid] == h {
+			h.attached = ack.Busy
+			m.applyStatus(h, ack.statusSnapshot)
+		}
+		m.mu.Unlock()
+	default:
+		log.Printf("对账 worker %s 握手不符: op=%q uuid=%q ok=%t reason=%q", h.uuid, ack.Op, ack.UUID, ack.OK, ack.Reason)
+	}
+}
+
+func (m *manager) reconcileWorkers() {
+	m.mu.Lock()
+	workers := make([]*workerHandle, 0, len(m.sessions))
+	for _, h := range m.sessions {
+		workers = append(workers, h)
+	}
+	m.mu.Unlock()
+	for _, h := range workers {
+		m.reconcileWorker(h)
+	}
 }
 
 type listedSession struct {
@@ -528,6 +718,7 @@ type listedSession struct {
 	Attached bool   `json:"attached"`
 	Cwd      string `json:"cwd,omitempty"`
 	Cmd      string `json:"cmd,omitempty"`
+	statusSnapshot
 }
 
 // list publishes only the HTTP display fields. CLI and registry retain the launch directory.
@@ -544,6 +735,15 @@ func (m *manager) list() []map[string]any {
 		}
 		if item.Cmd != "" {
 			row["cmd"] = filepath.Base(item.Cmd)
+		}
+		if item.StatusSeq > 0 {
+			row["statusSeq"], row["status"] = item.StatusSeq, item.Status
+		}
+		if item.Harness != "" {
+			row["harness"] = item.Harness
+		}
+		if item.AttentionSeq > 0 {
+			row["attentionSeq"] = item.AttentionSeq
 		}
 		out = append(out, row)
 	}
@@ -627,23 +827,17 @@ func (m *manager) listSessions() []listedSession {
 	out := make([]listedSession, 0, len(workers))
 	for _, worker := range workers {
 		h, state := worker.handle, worker.state
-		ack, err := probeWorker(state.socketPath, state.uuid)
-		if staleSocket(err) {
-			m.dropStale(state.uuid, h)
-			continue
-		}
+		m.reconcileWorker(h)
 		m.mu.Lock()
 		if m.sessions[state.uuid] != h {
 			m.mu.Unlock()
 			continue
 		}
-		if err == nil && ack.readyFor(state.uuid) {
-			h.attached = ack.Busy
-		}
 		reg := m.registry[state.uuid]
 		out = append(out, listedSession{
 			ID: state.uuid, Name: h.name, Attached: h.attached,
 			Created: state.createdAt.Format(time.RFC3339), Cwd: reg.Cwd, Cmd: reg.Cmd,
+			statusSnapshot: h.statusSnapshot,
 		})
 		m.mu.Unlock()
 	}

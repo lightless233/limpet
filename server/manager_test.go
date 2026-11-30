@@ -1,16 +1,21 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -32,29 +37,45 @@ func TestMain(tests *testing.M) {
 	os.Exit(tests.Run())
 }
 
-func testManager(t *testing.T) *manager {
+func testSocketHome(t *testing.T) string {
 	t.Helper()
-	// Unix socket 的文件名只允许 108 字节，测试目录名保持简短。
-	dir, err := os.MkdirTemp("", "limpet-test-")
+	dir := t.TempDir()
+	if len(filepath.Join(dir, "workers", newID()+".sock")) < 108 {
+		return dir
+	}
+	// Long Go test names can exceed sun_path. The fd supplies a short
+	// pathname to the same t.TempDir for the test and its subprocesses.
+	file, err := os.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Cleanup(func() {
+		if err := file.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), file.Fd())
+}
+
+func testManager(t *testing.T) *manager {
+	t.Helper()
+	dir := testSocketHome(t)
 	t.Setenv("LIMPET_TEST_WORKER_HOME", dir)
 	t.Setenv("SHELL", "/bin/sh")
 	t.Setenv("ENV", "")
 	m := &manager{
-		sessions:     make(map[string]*workerHandle),
-		creating:     make(map[string]struct{}),
-		pendingIDs:   make(map[string]struct{}),
-		registry:     make(map[string]regEntry),
-		workersDir:   filepath.Join(dir, "workers"),
-		regPath:      filepath.Join(dir, "sessions.json"),
-		settingsPath: filepath.Join(dir, "settings.json"),
-		orderPath:    filepath.Join(dir, "order.json"),
-		scrollback:   defaultScrollback,
-		exePath:      os.Args[0],
-		launch:       launchDirect,
+		sessions:      make(map[string]*workerHandle),
+		creating:      make(map[string]struct{}),
+		pendingIDs:    make(map[string]struct{}),
+		registry:      make(map[string]regEntry),
+		workersDir:    filepath.Join(dir, "workers"),
+		regPath:       filepath.Join(dir, "sessions.json"),
+		settingsPath:  filepath.Join(dir, "settings.json"),
+		orderPath:     filepath.Join(dir, "order.json"),
+		scrollback:    defaultScrollback,
+		exePath:       os.Args[0],
+		launch:        launchDirect,
+		reconcileWake: make(chan struct{}, 1),
 	}
 	if err := os.Mkdir(m.workersDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -230,5 +251,300 @@ func TestDropStalePreservesUnrelatedProcess(t *testing.T) {
 		if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
 			t.Errorf("无关进程无法探测: %v", err)
 		}
+	}
+}
+
+func TestCreateReconciliation(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			m := testManager(t)
+			m.exePath = "/bin/true" // Only the Unix socket protocol is substituted below.
+			result := make(chan *httptest.ResponseRecorder, 1)
+			go func() { result <- requestTerm(m, `{"name":"registration-cutpoint"}`) }()
+			var id string
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				files, err := filepath.Glob(filepath.Join(m.workersDir, "*.launch.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(files) == 1 {
+					id = strings.TrimSuffix(filepath.Base(files[0]), ".launch.json")
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if id == "" {
+				t.Fatal("未观察到 Web worker 启动登记")
+			}
+			var probes atomic.Int32
+			socket := testProbeSocket(t, m, id, func(req handshakeReq) handshakeAck {
+				ack := handshakeAck{Op: req.Op, UUID: id, OK: true, CreatedAt: time.Now().UnixMilli()}
+				if req.Op == "probe" {
+					n := probes.Add(1)
+					if !legacy {
+						ready := n == 1
+						ack.Ready = &ready
+					} else if n >= 2 {
+						ack.StatusSeq = uint64(n)
+						ack.Status = &harnessStatus{State: "idle"}
+					}
+				}
+				return ack
+			})
+			sub, _ := m.subscribeEvents()
+			defer m.unsubscribeEvents(sub)
+			select {
+			case res := <-result:
+				if !legacy {
+					if res.Code != http.StatusInternalServerError || !strings.Contains(res.Body.String(), "登记对账期间结束") {
+						t.Fatalf("就绪后结束的会话返回了不可接入 ID: %d %s", res.Code, res.Body)
+					}
+				} else if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), id) {
+					t.Fatalf("旧 worker 创建失败: %d %s", res.Code, res.Body)
+				}
+			case <-time.After(6 * time.Second):
+				t.Fatal("Web create 未完成")
+			}
+			path := filepath.Join(m.workersDir, id+".sock")
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("登记对账提前移除了 Worker 所有的 socket: %v", err)
+			}
+			select {
+			case event := <-sub.queue:
+				if event.ID != id || !legacy && event.Type != "session_ended" ||
+					legacy && (event.Type != "status" || event.StatusSeq != 2) {
+					t.Fatalf("登记切点事件错误: %+v", event)
+				}
+			default:
+				t.Fatal("登记对账没有通知订阅者")
+			}
+			socket.Close()
+			if legacy {
+				m.listSessions()
+			}
+		})
+	}
+}
+
+func runTestWorkerWatch(t *testing.T, m *manager) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.watchWorkers(ctx, 20*time.Millisecond)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+}
+
+func waitForEndEvent(t *testing.T, sub *eventSubscriber, id string) {
+	t.Helper()
+	select {
+	case event := <-sub.queue:
+		if event.Type != "session_ended" || event.ID != id {
+			t.Fatalf("错误的结束事件: %+v", event)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("没有收到单次逻辑结束")
+	}
+}
+
+func TestDrainClose(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retry=%t", retry), func(t *testing.T) {
+			m := testManager(t)
+			id := newID()
+			var stopping atomic.Bool
+			kills := make(chan struct{}, 2)
+			socket := testProbeSocket(t, m, id, func(req handshakeReq) handshakeAck {
+				if req.Op == "kill" {
+					stopping.Store(true)
+					kills <- struct{}{}
+				}
+				ready := !stopping.Load()
+				return handshakeAck{Op: req.Op, UUID: id, OK: true, Ready: &ready}
+			})
+			if _, err := m.discover(id, "slow-finish", false); err != nil {
+				t.Fatal(err)
+			}
+			sub, _ := m.subscribeEvents()
+			defer m.unsubscribeEvents(sub)
+			runTestWorkerWatch(t, m)
+
+			closeAsync := func() <-chan *httptest.ResponseRecorder {
+				result := make(chan *httptest.ResponseRecorder, 1)
+				go func() {
+					w := httptest.NewRecorder()
+					m.handler().ServeHTTP(w, httptest.NewRequest("POST", "/api/term/"+id+"/close", nil))
+					result <- w
+				}()
+				select {
+				case <-kills:
+				case <-time.After(2 * time.Second):
+					t.Fatal("关闭 API 没有请求 worker")
+				}
+				return result
+			}
+			first := closeAsync()
+			waitForEndEvent(t, sub, id)
+			path := filepath.Join(m.workersDir, id+".sock")
+			if _, err := os.Stat(path); err != nil || m.get(id) != nil {
+				t.Fatalf("逻辑结束必须保留收尾 socket，且普通接入拒绝复活: %v", err)
+			}
+			testControl(t, m, controlRequest{Op: "ended", UUID: id})
+			testControl(t, m, controlRequest{Op: "status", UUID: id, statusSnapshot: statusSnapshot{StatusSeq: 42}})
+			result := first
+			if retry {
+				select {
+				case w := <-first:
+					if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "内完成关闭") {
+						t.Fatalf("收尾未完成应返回 503: %d %s", w.Code, w.Body)
+					}
+				case <-time.After(9 * time.Second):
+					t.Fatal("没有按关闭预算返回 503")
+				}
+				if _, err := os.Stat(path); err != nil {
+					t.Fatalf("关闭超时丢失 socket: %v", err)
+				}
+				result = closeAsync()
+			}
+			select {
+			case w := <-result:
+				t.Fatalf("worker 自撤前返回关闭结果: %d %s", w.Code, w.Body)
+			case <-time.After(80 * time.Millisecond):
+			}
+			if err := socket.Close(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case w := <-result:
+				if w.Code != http.StatusOK {
+					t.Fatalf("worker 自撤后关闭失败: %d %s", w.Code, w.Body)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("worker 自撤后关闭 API 未完成")
+			}
+			m.mu.Lock()
+			_, draining := m.drainingSockets[id]
+			m.mu.Unlock()
+			if len(sub.queue) != 0 || draining {
+				t.Fatal("重复广播结束或遗留 draining 记录")
+			}
+		})
+	}
+}
+
+func TestDrainCrash(t *testing.T) {
+	if path := os.Getenv("LIMPET_TEST_DRAIN_SOCKET"); path != "" {
+		socket, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := strings.TrimSuffix(filepath.Base(path), ".sock")
+		serveProbeFixture(socket, func(req handshakeReq) handshakeAck {
+			ready := false
+			return handshakeAck{Op: req.Op, UUID: id, OK: true, Ready: &ready}
+		})
+		return
+	}
+	for _, scan := range []bool{false, true} {
+		t.Run(fmt.Sprintf("scan=%t", scan), func(t *testing.T) {
+			m := testManager(t)
+			id := newID()
+			path := filepath.Join(m.workersDir, id+".sock")
+			cmd := exec.Command(os.Args[0], "-test.run=^TestDrainCrash$")
+			cmd.Env = append(os.Environ(), "LIMPET_TEST_DRAIN_SOCKET="+path)
+			cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if cmd.ProcessState == nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				}
+			}()
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				ack, err := probeWorker(path, id)
+				if err == nil && ack.endingFor(id) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("收尾 worker 未出现: %+v, %v", ack, err)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			h := &workerHandle{uuid: id, socketPath: path}
+			m.sessions[id] = h
+			m.registry[id] = regEntry{Name: id, CreatedAt: time.Now()}
+			sub, _ := m.subscribeEvents()
+			m.reconcileWorkers()
+			waitForEndEvent(t, sub, id)
+			m.unsubscribeEvents(sub)
+			if err := cmd.Process.Signal(syscall.SIGKILL); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Wait(); err == nil || !cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled() {
+				t.Fatalf("worker 没有被强杀: %v", err)
+			}
+			if _, err := os.Lstat(path); err != nil {
+				t.Fatalf("强杀 fixture 未留下 socket: %v", err)
+			}
+			if scan {
+				t.Setenv("LIMPET_HOME", filepath.Dir(m.workersDir))
+				restarted, err := newManager(launchDirect)
+				if err != nil || restarted.get(id) != nil || len(restarted.drainingSockets) != 0 {
+					t.Fatalf("启动扫描未清理残留或复活已结束会话: %v", err)
+				}
+			} else {
+				runTestWorkerWatch(t, m)
+				waitWorkerSocketGone(t, path, 2*time.Second)
+			}
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) ||
+				m.get(id) != nil || len(sub.queue) != 0 {
+				t.Fatalf("强杀后 socket 残留、会话复活或重复广播: %v", err)
+			}
+		})
+	}
+}
+
+func TestReconcileClear(t *testing.T) {
+	m := testManager(t)
+	id := newID()
+	var seq atomic.Uint64
+	seq.Store(1)
+	testProbeSocket(t, m, id, func(req handshakeReq) handshakeAck {
+		ack := handshakeAck{Op: req.Op, UUID: id, OK: true}
+		if req.Op == "probe" {
+			ack.StatusSeq = seq.Load()
+			if ack.StatusSeq == 1 {
+				ack.Status, ack.AttentionSeq = &harnessStatus{State: "done"}, 1
+			}
+		}
+		return ack
+	})
+	h, err := m.discover(id, "lost-clear", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq.Store(2) // No control push for the last clear.
+	runTestWorkerWatch(t, m)
+	deadline := time.Now().Add(time.Second)
+	for {
+		m.mu.Lock()
+		got := h.statusSnapshot
+		m.mu.Unlock()
+		if got.StatusSeq == 2 && got.Status == nil && got.AttentionSeq == 0 && !m.needsReconcile() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("无订阅者时巡检未补齐最后一条 clear: %+v", got)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

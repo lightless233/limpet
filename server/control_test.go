@@ -18,11 +18,7 @@ import (
 )
 
 func TestControlDirectoryOwnership(t *testing.T) {
-	dir, err := os.MkdirTemp("", "limpet-control-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := testSocketHome(t)
 	lock, err := lockServer(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -74,30 +70,33 @@ func testControl(t *testing.T, m *manager, req controlRequest) controlReply {
 	return r
 }
 
-func testProbeSocket(t *testing.T, m *manager, id string, respond func(handshakeReq) handshakeAck) {
+func testProbeSocket(t *testing.T, m *manager, id string, respond func(handshakeReq) handshakeAck) *net.UnixListener {
 	t.Helper()
-	l, err := net.Listen("unix", filepath.Join(m.workersDir, id+".sock"))
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(m.workersDir, id+".sock"), Net: "unix"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = l.Close() })
-	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer c.Close()
-				_ = c.SetDeadline(time.Now().Add(controlBudget))
-				_, body, err := readFrame(c)
-				var req handshakeReq
-				if err == nil && json.Unmarshal(body, &req) == nil {
-					_ = writeJSONFrame(c, ftHandshakeAck, respond(req))
-				}
-			}()
+	go serveProbeFixture(l, respond)
+	return l
+}
+
+func serveProbeFixture(l net.Listener, respond func(handshakeReq) handshakeAck) {
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			return
 		}
-	}()
+		go func() {
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(controlBudget))
+			_, body, err := readFrame(c)
+			var req handshakeReq
+			if err == nil && json.Unmarshal(body, &req) == nil {
+				_ = writeJSONFrame(c, ftHandshakeAck, respond(req))
+			}
+		}()
+	}
 }
 
 func TestControlRegisterAndDiscover(t *testing.T) {

@@ -110,6 +110,8 @@ func runServer() error {
 	}
 	defer control.Close()
 	go m.serveControl(control)
+	m.reconcileWorkers()
+	go m.watchWorkers(ctx, reconcileInterval)
 
 	srv := &http.Server{Addr: addr, Handler: m.handler()}
 
@@ -142,6 +144,7 @@ func (m *manager) handler() http.Handler {
 	mux.HandleFunc("POST /api/term/{id}/close", m.handleClose)
 	mux.HandleFunc("POST /api/term/{id}/rename", m.handleRename)
 	mux.HandleFunc("GET /api/ws/term/{id}", m.handleWS)
+	mux.HandleFunc("GET /api/ws/events", m.handleEvents)
 
 	// 未知 API 路由统一 404 JSON，不静默落进静态文件。
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {

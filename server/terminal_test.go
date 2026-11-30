@@ -36,11 +36,7 @@ func TestCLITerminalExit(t *testing.T) {
 		{"blocked-output", "", 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir, err := os.MkdirTemp("", "limpet-terminal-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer os.RemoveAll(dir)
+			dir := testSocketHome(t)
 			path := filepath.Join(dir, "tty.sock")
 			l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 			if err != nil {

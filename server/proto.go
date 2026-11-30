@@ -99,6 +99,10 @@ func (a handshakeAck) readyFor(id string) bool {
 	return a.Op == "probe" && a.OK && a.UUID == id && (a.Ready == nil || *a.Ready)
 }
 
+func (a handshakeAck) endingFor(id string) bool {
+	return a.Op == "probe" && a.OK && a.UUID == id && a.Ready != nil && !*a.Ready
+}
+
 // resizeMsg 是 ftResize 的窗口尺寸申报。
 type resizeMsg struct {
 	Cols uint16 `json:"cols"`

@@ -19,11 +19,7 @@ import (
 
 func cliTestWorker(t *testing.T, argv ...string) (paths sessionPaths, id, socket string) {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "limpet-worker-test-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := testSocketHome(t)
 	return startTestCLIWorker(t, dir, dir, argv...)
 }
 
