@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
+import { tabAttention } from './attention'
 import AppIcon from './components/AppIcon.vue'
 import SessionList from './components/SessionList.vue'
 import TerminalView from './components/TerminalView.vue'
@@ -11,11 +12,15 @@ const activeId = ref<string>()
 const initialName = ref('')
 const activeName = computed(() => store.sessions.value.find((s) => s.id === activeId.value)?.name ?? initialName.value)
 let stopAutoRefresh: (() => void) | undefined
+const renderAttention = tabAttention(document)
+watch(() => store.unread.value.size, renderAttention, { immediate: true })
+watch(activeId, store.syncFocus, { flush: 'sync' })
 
 function open(id: string, name: string) {
   const entering = !activeId.value
   const switching = activeId.value !== undefined && activeId.value !== id
   activeId.value = id
+  store.markSeen(id)
   initialName.value = name
   // PWA/浏览器的返回手势依赖历史栈：进终端压一条记录；终端间切换原地替换，
   // 保证无论切过几个会话，一次返回都直接回到会话列表。不改 URL 路径。
@@ -30,7 +35,7 @@ function back() {
     return
   }
   activeId.value = undefined
-  void store.refresh()
+  void store.refresh({ silent: true })
 }
 
 function onPopState(e: PopStateEvent) {
@@ -41,21 +46,22 @@ function onPopState(e: PopStateEvent) {
     return
   }
   activeId.value = undefined
-  void store.refresh()
+  void store.refresh({ silent: true })
 }
 
 onMounted(() => {
   // 刷新/重载后历史条目可能残留上一轮的会话标记：清掉，让返回手势仍等价于回列表。
   if (history.state?.limpetSession) history.replaceState(null, '')
   window.addEventListener('popstate', onPopState)
-  void store.refresh()
+  void store.refresh({ silent: true })
   void store.loadScrollback()
-  stopAutoRefresh = store.startAutoRefresh(() => !activeId.value)
+  stopAutoRefresh = store.startAutoRefresh(() => activeId.value)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', onPopState)
   stopAutoRefresh?.()
+  renderAttention(0)
 })
 </script>
 
@@ -73,8 +79,11 @@ onBeforeUnmount(() => {
       :key="activeId"
       :session-id="activeId"
       :session-name="activeName"
+      :active-harness="store.harnessFor(activeId)"
       :sessions="store.sessions.value"
+      :unread="store.unread.value"
       :sessions-loading="store.loading.value"
+      :sessions-refreshing="store.refreshing.value"
       :sessions-error="store.loadError.value"
       :auth-expired="store.authExpired.value"
       :scrollback="store.scrollback.value"

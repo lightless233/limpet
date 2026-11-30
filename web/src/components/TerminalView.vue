@@ -42,23 +42,33 @@ import { WebglAddon } from '@xterm/addon-webgl'
 import { Terminal, type ITheme } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 import { groupSessions, MAX_SCROLLBACK, type ScrollbackResult, type SessionItem, type SessionOrder } from '../sessions'
+import { visibleStatus, type SessionStatus as SessionStatusFields } from '../attention'
+import { harnessInput } from '../harness-input'
 import { resolvedTheme, setThemeMode, themeMode, type ResolvedTheme, type ThemeMode } from '../theme'
 import AppIcon from './AppIcon.vue'
+import SessionStatus from './SessionStatus.vue'
 
 const props = defineProps<{
   sessionId: string; sessionName: string; sessions: SessionItem[]
-  sessionsLoading: boolean; sessionsError: string; authExpired: boolean
+  activeHarness?: SessionStatusFields['harness']
+  unread: ReadonlySet<string>
+  sessionsLoading: boolean; sessionsRefreshing: boolean; sessionsError: string; authExpired: boolean
   scrollback: number
   order: SessionOrder
   loadScrollback: () => Promise<number>
   saveScrollback: (lines: number) => Promise<ScrollbackResult>
 }>()
 const emit = defineEmits<{
-  back: []; openSession: [id: string, name: string]; refreshSessions: []; sessionAuthExpired: []
+  back: []; openSession: [id: string, name: string]
+  refreshSessions: [options?: { silent: boolean }]; sessionAuthExpired: []
 }>()
 // 快速切换弹窗与侧边栏共用一套分组排序：「临时工作区」有会话时才出现且排最底
 // （不传 includeEmptyTemp，空分组不占位）。
 const workspaces = computed(() => groupSessions(props.sessions, props.order))
+
+function switchStatus(session: SessionItem) {
+  return visibleStatus(session.status, props.unread.has(session.id))
+}
 
 // server 每 20s 发一帧 ping；超过这个时限没收到任何消息即判定连接已死（与服务端的 60s 判定对称）。
 const PING_TIMEOUT_MS = 60_000
@@ -97,6 +107,7 @@ type Connection = {
   fit: FitAddon
   fitFrame: number
   stopLayout?: () => void
+  stopInput?: () => void
 }
 const encoder = new TextEncoder()
 let connection: Connection | undefined
@@ -182,6 +193,7 @@ function disposeConnection() {
     previous.queue.length = 0
     cancelAnimationFrame(previous.fitFrame)
     previous.stopLayout?.()
+    previous.stopInput?.()
     const { socket } = previous
     socket.onopen = socket.onmessage = socket.onclose = null
     socket.close()
@@ -259,7 +271,7 @@ async function onDisconnected(code: number) {
   if (unmounted) return
   if (code === 1000) {
     status.value = 'ended'
-    emit('refreshSessions')
+    emit('refreshSessions', { silent: true })
     return
   }
   status.value = 'reconnecting'
@@ -271,7 +283,7 @@ async function onDisconnected(code: number) {
     waitingToReconnect = false
     status.value = verdict === 'gone' ? 'ended' : 'authExpired'
     if (verdict === 'auth') emit('sessionAuthExpired')
-    else emit('refreshSessions')
+    else emit('refreshSessions', { silent: true })
     return
   }
   scheduleReconnect()
@@ -412,6 +424,10 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
     terminal.unicode.activeVersion = '11'
     terminal.loadAddon(new WebLinksAddon())
     terminal.open(host)
+    const input = harnessInput(host.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea'), (bytes) => {
+      if (connection === current) sendInput(encoder.encode(bytes))
+    })
+    current.stopInput = input.dispose
     if (detectRenderer() === 'webgl') {
       let addon: WebglAddon | undefined
       try {
@@ -432,6 +448,7 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
       sendInput(bytes)
     })
     terminal.attachCustomKeyEventHandler((event) => {
+      if (!input.handle(event, props.activeHarness)) return false
       if (event.type !== 'keydown' || event.altKey || event.isComposing || event.ctrlKey === event.metaKey) return true
       const key = event.key.toLowerCase()
       // 拦截 xterm 的按键编码，保留浏览器 paste 事件的默认动作。
@@ -460,7 +477,7 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
     return
   }
   if (connection !== current) return
-  emit('refreshSessions')
+  emit('refreshSessions', { silent: true })
   void nextTick(() => {
     const focus = document.activeElement
     if (connection === current && status.value === 'connected' &&
@@ -754,7 +771,7 @@ function composerEnter(e: KeyboardEvent) {
 }
 
 function refreshQuickSwitch(e: ToggleEvent) {
-  if (e.newState === 'open') emit('refreshSessions')
+  if (e.newState === 'open') emit('refreshSessions', { silent: true })
 }
 
 const statusText = {
@@ -803,7 +820,9 @@ function reloadPage() {
       <p v-if="authExpired" role="status" class="text-sm text-[var(--limpet-danger)]">登录已失效</p>
       <template v-else>
         <p v-if="sessionsError" role="alert" class="text-sm text-[var(--limpet-danger)]">
-          {{ sessionsError }} <button class="control" @click="emit('refreshSessions')">重试</button>
+          {{ sessionsError }} <button class="control" :disabled="sessionsRefreshing" @click="emit('refreshSessions')">
+            <AppIcon v-if="sessionsRefreshing" name="refresh" class="motion-safe:animate-spin" /> 重试
+          </button>
         </p>
         <p v-else-if="sessionsLoading && !sessions.length" class="text-sm text-[var(--limpet-muted)]">加载中…</p>
         <section v-for="group in workspaces" :key="group.key" class="mb-2 min-w-0">
@@ -811,10 +830,13 @@ function reloadPage() {
           <ul class="grid gap-1">
             <li v-for="session in group.items" :key="session.id" class="min-w-0">
               <button class="control w-full min-w-0 justify-start text-left" :aria-current="session.id === sessionId ? 'true' : undefined"
+                :data-session-status="switchStatus(session)"
                 :disabled="session.id === sessionId" @click="emit('openSession', session.id, session.name)">
-                <span class="size-1.5 shrink-0 rounded-full"
-                  :class="session.attached ? 'bg-[var(--limpet-accent)]' : 'bg-[var(--limpet-muted)]'"></span>
-                <span class="truncate">{{ session.name }}</span>
+                <span class="size-1.5 shrink-0 rounded-full" aria-hidden="true"
+                  :class="switchStatus(session) ? 'bg-[var(--limpet-status-color)]' :
+                    session.attached ? 'bg-[var(--limpet-accent)]' : 'bg-[var(--limpet-muted)]'"></span>
+                <span class="min-w-0 flex-1 truncate">{{ session.name }}</span>
+                <SessionStatus v-if="session.status && switchStatus(session)" :status="session.status" compact />
               </button>
             </li>
           </ul>

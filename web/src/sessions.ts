@@ -1,6 +1,7 @@
-import { ref } from 'vue'
+import { computed, ref, shallowReactive, watch } from 'vue'
+import { useAttention, type SessionStatus, type StatusItem } from './attention.ts'
 
-export interface SessionItem {
+export interface SessionItem extends SessionStatus {
   id: string
   name: string
   created: string
@@ -123,6 +124,8 @@ export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMP
 }
 
 const POLL_INTERVAL_MS = 5000
+const EVENTS_TIMEOUT_MS = 60_000
+const EVENTS_MAX_BACKOFF_MS = 30_000
 export const MAX_SCROLLBACK = 1_000_000
 
 export interface ScrollbackResult {
@@ -133,7 +136,10 @@ export interface ScrollbackResult {
 }
 
 export function useSessions() {
-  const sessions = ref<SessionItem[]>([])
+  const rows = ref<SessionItem[]>([])
+  const statuses = shallowReactive(new Map<string, SessionStatus>())
+  const sessions = computed(() => rows.value.map((row) => ({ ...row, ...statuses.get(row.id) })))
+  const attention = useAttention(statuses)
   const loading = ref(true)
   const refreshing = ref(false)
   const loadError = ref('')
@@ -143,6 +149,10 @@ export function useSessions() {
   let settingsVersion = 0
   let appliedSettingsVersion = 0
   let refreshVersion = 0
+  let manualVersion = 0
+  const inFlight = new Set<number>()
+  const endedVersion = new Map<string, number>()
+  let pendingRefetch = false
   let orderVersion = 0
   let appliedOrderVersion = 0
   let savingOrder = false
@@ -150,6 +160,7 @@ export function useSessions() {
 
   async function request(url: string, init?: RequestInit) {
     const res = await fetch(url, { ...init, redirect: 'manual', cache: 'no-store' })
+    if (init?.signal?.aborted) return
     if (res.type === 'opaqueredirect') {
       authExpired.value = true
       return
@@ -264,40 +275,186 @@ export function useSessions() {
     await saveOrder({ workspaces: [], sessions: {} })
   }
 
+  function applyStatus(item: StatusItem) {
+    if ((item.statusSeq ?? 0) < (statuses.get(item.id)?.statusSeq ?? 0)) return
+    const status: SessionStatus = {
+      harness: item.harness, status: item.status,
+      statusSeq: item.statusSeq, attentionSeq: item.attentionSeq,
+    }
+    statuses.set(item.id, status)
+    attention.observe(item.id, status)
+  }
+
+  function pruneEndedVersions() {
+    const oldestRequest = Math.min(...inFlight)
+    for (const [id, ended] of endedVersion) {
+      if (oldestRequest > ended) endedVersion.delete(id)
+    }
+  }
+
+  function endSession(id: string) {
+    endedVersion.set(id, refreshVersion)
+    rows.value = rows.value.filter((row) => row.id !== id)
+    statuses.delete(id)
+    attention.remove(id)
+    pruneEndedVersions()
+  }
+
+  function syncFocus(id?: string) {
+    attention.setFocused(document.visibilityState === 'visible' && document.hasFocus() ? id : undefined)
+  }
+
   async function refresh(opts?: { silent?: boolean }) {
     if (authExpired.value) return
     const silent = opts?.silent === true
-    if (silent && refreshing.value) return
+    if (silent && inFlight.has(refreshVersion)) {
+      pendingRefetch = true
+      return
+    }
     const version = ++refreshVersion
-    refreshing.value = true
+    pendingRefetch = false
+    inFlight.add(version)
+    if (!silent) {
+      manualVersion = version
+      refreshing.value = true
+    }
     void loadOrder()
-    if (!silent || !sessions.value.length) loading.value = true
-    if (!silent) loadError.value = ''
+    if (!rows.value.length) loading.value = true
     try {
       const res = await request('/api/term')
       if (!res) return
       if (!res.ok) throw new Error('HTTP ' + res.status)
       const list: SessionItem[] = await res.json()
-      if (version === refreshVersion) {
-        sessions.value = list
+      if (version === refreshVersion && !authExpired.value) {
+        const next = list.filter((row) => version > (endedVersion.get(row.id) ?? -1))
+        const nextIds = new Set(next.map((row) => row.id))
+        for (const row of rows.value) {
+          if (!nextIds.has(row.id)) endSession(row.id)
+        }
+        for (const row of next) applyStatus(row)
+        rows.value = next
         loadError.value = ''
       }
     } catch (e) {
-      if (version === refreshVersion && (!silent || !sessions.value.length)) {
+      if (version === refreshVersion && (!silent || !rows.value.length)) {
         loadError.value = e instanceof Error ? e.message : String(e)
       }
     } finally {
+      inFlight.delete(version)
+      pruneEndedVersions()
+      if (version === manualVersion) refreshing.value = false
       if (version === refreshVersion) {
         loading.value = false
-        refreshing.value = false
-        scheduleNextPoll?.()
+        if (pendingRefetch && !authExpired.value) void refresh({ silent: true })
+        else scheduleNextPoll?.()
       }
     }
   }
 
-  function startAutoRefresh(shouldRefreshOnOnline: () => boolean) {
+  function startAutoRefresh(activeSession: () => string | undefined) {
     let stopped = false
     let timer = 0
+    let socket: WebSocket | undefined
+    let lastMsgAt = 0
+    let retryTimer = 0
+    let retryDelay = 1000
+    let authProbe: AbortController | undefined
+
+    function closeSocket() {
+      const current = socket
+      socket = undefined
+      if (current) {
+        current.onmessage = current.onclose = null
+        current.close()
+      }
+    }
+
+    function clearRetry() {
+      clearTimeout(retryTimer)
+      retryTimer = 0
+    }
+
+    function cancelAuthProbe() {
+      authProbe?.abort()
+      authProbe = undefined
+    }
+
+    async function probeAuth() {
+      if (authProbe || stopped || authExpired.value) return
+      const probe = authProbe = new AbortController()
+      try {
+        await request('/api/term', { signal: AbortSignal.any([probe.signal, AbortSignal.timeout(5000)]) })
+      } catch {
+        // Without a redirect the next connection attempt can recover.
+      } finally {
+        if (authProbe === probe) authProbe = undefined
+      }
+    }
+
+    function disconnected() {
+      closeSocket()
+      if (stopped || authExpired.value) return
+      clearRetry()
+      retryTimer = window.setTimeout(connect, retryDelay)
+      retryDelay = Math.min(retryDelay * 2, EVENTS_MAX_BACKOFF_MS)
+      void probeAuth()
+    }
+
+    function connect() {
+      clearRetry()
+      if (stopped || authExpired.value || socket) return
+      const knownAtConnect = new Set([...rows.value.map((row) => row.id), ...statuses.keys()])
+      const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
+      const current = socket = new WebSocket(`${protocol}//${location.host}/api/ws/events`)
+      lastMsgAt = Date.now()
+      current.onclose = () => { if (socket === current) disconnected() }
+      current.onmessage = (message) => {
+        if (socket !== current || typeof message.data !== 'string') return
+        lastMsgAt = Date.now()
+        let event: { type: 'ping' } | { type: 'session_ended'; id: string } |
+          { type: 'snapshot'; items: StatusItem[] } | ({ type: 'status' } & StatusItem)
+        try { event = JSON.parse(message.data) } catch { return }
+        switch (event?.type) {
+          case 'ping':
+            if (current.readyState === WebSocket.OPEN) current.send('{"type":"pong"}')
+            break
+          case 'session_ended':
+            if (typeof event.id === 'string') endSession(event.id)
+            break
+          case 'status':
+            if (typeof event.id !== 'string' || endedVersion.has(event.id)) return
+            applyStatus(event)
+            if (!rows.value.some((row) => row.id === event.id)) void refresh({ silent: true })
+            break
+          case 'snapshot': {
+            if (!Array.isArray(event.items)) return
+            retryDelay = 1000
+            cancelAuthProbe()
+            const present = new Set(event.items.map((item) => item.id))
+            for (const id of knownAtConnect) {
+              if (!present.has(id)) endSession(id)
+            }
+            attention.baseline(event.items)
+            for (const item of event.items) {
+              if (!endedVersion.has(item.id)) applyStatus(item)
+            }
+            const metadata = new Set(rows.value.map((row) => row.id))
+            attention.pruneSeen(new Set([...metadata, ...statuses.keys()]))
+            if (event.items.some((item) => !metadata.has(item.id))) void refresh({ silent: true })
+            break
+          }
+        }
+      }
+    }
+
+    function checkLiveness() {
+      if (socket && Date.now() - lastMsgAt > EVENTS_TIMEOUT_MS) disconnected()
+    }
+
+    function resumeEvents() {
+      checkLiveness()
+      if (!socket) connect()
+    }
 
     const clearPoll = () => {
       clearTimeout(timer)
@@ -316,7 +473,9 @@ export function useSessions() {
     scheduleNextPoll = schedule
 
     const onVisibility = () => {
+      syncFocus(activeSession())
       if (document.visibilityState === 'visible') {
+        resumeEvents()
         clearPoll()
         void refresh({ silent: true })
       } else {
@@ -324,29 +483,54 @@ export function useSessions() {
       }
     }
     const onFocus = () => {
-      if (document.visibilityState === 'visible') void refresh({ silent: true })
+      syncFocus(activeSession())
+      if (document.visibilityState === 'visible') {
+        resumeEvents()
+        void refresh({ silent: true })
+      }
     }
+    const onBlur = () => attention.setFocused()
     const onOnline = () => {
-      if (shouldRefreshOnOnline()) void refresh({ silent: true })
+      resumeEvents()
+      void refresh({ silent: true })
     }
 
+    const watchdog = window.setInterval(checkLiveness, 1000)
+    function stopConnections() {
+      clearInterval(watchdog)
+      clearPoll()
+      clearRetry()
+      cancelAuthProbe()
+      closeSocket()
+    }
+    const stopAuthWatch = watch(authExpired, (expired) => {
+      if (expired) stopConnections()
+    }, { flush: 'sync' })
     document.addEventListener('visibilitychange', onVisibility)
     window.addEventListener('focus', onFocus)
+    window.addEventListener('blur', onBlur)
     window.addEventListener('online', onOnline)
+    syncFocus(activeSession())
+    connect()
     schedule()
 
     return () => {
       stopped = true
       scheduleNextPoll = undefined
-      clearPoll()
+      stopAuthWatch()
+      stopConnections()
+      attention.dispose()
       document.removeEventListener('visibilitychange', onVisibility)
       window.removeEventListener('focus', onFocus)
+      window.removeEventListener('blur', onBlur)
       window.removeEventListener('online', onOnline)
     }
   }
 
   return {
     sessions, loading, refreshing, loadError, authExpired, request, refresh, startAutoRefresh,
+    endSession, syncFocus, markSeen: attention.markSeen, unread: attention.unread, completions: attention.completions,
+    harnessFor: (id: string | undefined) => id ? statuses.get(id)?.harness : undefined,
     scrollback, loadScrollback, saveScrollback, order, saveOrder, resetOrder,
   }
 }

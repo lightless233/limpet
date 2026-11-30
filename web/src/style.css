@@ -14,6 +14,8 @@
   --limpet-accent: #34d399;
   --limpet-warn: #fbbf24;
   --limpet-danger: #f87171;
+  --limpet-working: #60a5fa;
+  --limpet-done: #6ee7b7;
   --limpet-on-accent: #121417;
   --limpet-hover: rgb(255 255 255 / 5%);
   --limpet-hover-soft: rgb(255 255 255 / 4%);
@@ -47,6 +49,8 @@
   --limpet-accent: #0d9468;
   --limpet-warn: #b45309;
   --limpet-danger: #dc2626;
+  --limpet-working: #1d4ed8;
+  --limpet-done: #047857;
   --limpet-on-accent: #f8faf9;
   --limpet-hover: rgb(0 0 0 / 5%);
   --limpet-hover-soft: rgb(0 0 0 / 4%);
@@ -55,6 +59,11 @@
   --limpet-shadow: 0 8px 24px rgb(31 36 44 / 16%);
   --limpet-backdrop: rgb(31 36 44 / 45%);
 }
+
+:where([data-session-status="working"]) { --limpet-status-color: var(--limpet-working); }
+:where([data-session-status="done"]) { --limpet-status-color: var(--limpet-done); }
+:where([data-session-status="blocked"]) { --limpet-status-color: var(--limpet-warn); }
+:where([data-session-status="error"]) { --limpet-status-color: var(--limpet-danger); }
 
 @layer components {
   .control {

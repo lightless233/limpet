@@ -1,18 +1,25 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, toRaw, useId, useTemplateRef, watch } from 'vue'
-import { groupSessions, TEMP_WORKSPACE_KEY, workspaceKey, type SessionOrder, type useSessions } from '../sessions'
+import { groupSessions, TEMP_WORKSPACE_KEY, workspaceKey, type SessionItem, type SessionOrder, type useSessions } from '../sessions'
+import { visibleStatus } from '../attention'
 import { resolvedTheme, toggleTheme } from '../theme'
 import AppIcon from './AppIcon.vue'
+import SessionStatus from './SessionStatus.vue'
 
 const props = defineProps<{ store: ReturnType<typeof useSessions>; activeId?: string }>()
 const emit = defineEmits<{ open: [id: string, name: string] }>()
-const { sessions, loading, refreshing, loadError, authExpired, request, refresh, order, saveOrder, resetOrder } = props.store
+const { sessions, loading, refreshing, loadError, authExpired, request, refresh, order, saveOrder, resetOrder,
+  endSession, unread, completions } = props.store
 const busy = ref(false)
 const closing = ref(new Set<string>())
 const closeError = ref('')
 const createError = ref('')
 const creating = ref(new Set<string>())
 const workspaces = computed(() => groupSessions(sessions.value, order.value, { includeEmptyTemp: true }))
+
+function rowStatus(session: SessionItem) {
+  return visibleStatus(session.status, unread.value.has(session.id) || completions.has(session.id))
+}
 
 const orderDirty = computed(() => order.value.workspaces.length > 0 || Object.keys(order.value.sessions).length > 0)
 const restoring = ref(false)
@@ -232,7 +239,7 @@ async function requestCreate(name: string, cwd: string, preset: Preset): Promise
 function openCreated(created: CreatedSession) {
   setCollapsed(workspaceKey(created.cwd), false)
   emit('open', created.id, created.name)
-  void refresh()
+  void refresh({ silent: true })
 }
 
 async function selectPreset(preset: Preset) {
@@ -613,7 +620,7 @@ async function submitAction() {
       throw new Error(data.error ?? 'HTTP ' + res.status)
     }
     if (action.value === current) dialog.value?.close()
-    await refresh()
+    await refresh({ silent: true })
   } catch (e) {
     actionError.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -632,8 +639,8 @@ async function closeSession(id: string) {
       const data = await res.json().catch(() => ({}))
       throw new Error(data.error ?? 'HTTP ' + res.status)
     }
-    sessions.value = sessions.value.filter((item) => item.id !== id)
-    await refresh()
+    endSession(id)
+    await refresh({ silent: true })
   } catch (e) {
     closeError.value = '关闭失败：' + (e instanceof Error ? e.message : String(e))
   } finally {
@@ -659,7 +666,7 @@ function fmtTime(iso: string) {
       </h1>
       <div v-if="!authExpired" class="flex shrink-0 items-center gap-1">
         <button class="control" aria-label="刷新列表" title="刷新列表" :disabled="refreshing" @click="refresh()">
-          <AppIcon name="refresh" :class="{ 'animate-spin': refreshing }" />
+          <AppIcon name="refresh" :class="{ 'motion-safe:animate-spin': refreshing }" />
         </button>
         <button class="control" :aria-label="resolvedTheme === 'dark' ? '切换浅色模式' : '切换深色模式'"
           :title="resolvedTheme === 'dark' ? '切换浅色模式' : '切换深色模式'" @click="toggleTheme">
@@ -686,7 +693,9 @@ function fmtTime(iso: string) {
       <p v-if="createError" role="alert" class="wrap-anywhere p-2 text-sm text-[var(--limpet-danger)]">{{ createError }}</p>
       <p v-if="closeError" role="alert" class="wrap-anywhere p-2 text-sm text-[var(--limpet-danger)]">{{ closeError }}</p>
       <p v-if="loadError" role="alert" class="p-2 text-sm text-[var(--limpet-danger)]">
-        {{ loadError }} <button class="control" @click="refresh()">重试</button>
+        {{ loadError }} <button class="control" :disabled="refreshing" @click="refresh()">
+          <AppIcon v-if="refreshing" name="refresh" class="motion-safe:animate-spin" /> 重试
+        </button>
       </p>
       <p v-else-if="loading && !sessions.length" class="p-2 text-sm text-[var(--limpet-muted)]">加载中…</p>
       <p v-else-if="!sessions.length" class="p-2 text-sm text-[var(--limpet-muted)]">还没有会话</p>
@@ -734,12 +743,17 @@ function fmtTime(iso: string) {
         <ul v-show="!collapsed.has(group.key)" :id="workspaceListId + '-' + index" class="grid min-w-0 gap-0.5 pl-2">
           <li v-for="(s, si) in group.items" :key="s.id" :data-session-id="s.id"
             class="session-row flex min-w-0 items-center gap-0.5 rounded-md px-1"
+            :data-session-status="rowStatus(s)"
             :class="{
               'session-row-active': activeId === s.id,
               'drag-dragging': isDraggingSession(group.key, s.id),
               'drag-target-before': sessionBefore(group.key, si),
               'drag-target-after': sessionAfter(group.key, group.items.length, si),
             }">
+            <span v-if="completions.has(s.id)" :key="completions.get(s.id)"
+              class="row-effect completion-sweep" aria-hidden="true"></span>
+            <span v-else-if="s.status?.state === 'working' || s.status?.state === 'blocked'"
+              class="row-effect" aria-hidden="true"></span>
             <button type="button" class="control drag-handle shrink-0 bg-transparent text-[var(--limpet-muted)]"
               aria-label="拖动调整会话顺序" title="拖动调整顺序"
               @pointerdown="startDrag($event, { kind: 'session', groupKey: group.key, id: s.id })">
@@ -755,9 +769,10 @@ function fmtTime(iso: string) {
                 <span class="size-1.5 shrink-0 rounded-full" :class="s.attached ? 'bg-[var(--limpet-accent)]' : 'bg-[var(--limpet-muted)]'"
                   :title="s.attached ? '使用中' : '空闲'"></span>
                 <span class="min-w-0 flex-1 truncate text-sm font-medium">{{ s.name }}</span>
+                <SessionStatus v-if="s.status && rowStatus(s)" :status="s.status" :new-completion="completions.get(s.id)" />
               </span>
               <span class="flex min-w-0 items-center gap-1.5 pl-3.5 text-xs text-[var(--limpet-muted)]">
-                <span v-if="s.cmd" :data-command="s.cmd" class="command-badge shrink-0 max-w-[6rem] truncate rounded border px-1.5 font-medium [font-family:var(--limpet-mono)]">{{ s.cmd }}</span>
+                <span v-if="s.harness || s.cmd" :data-command="s.harness || s.cmd" class="command-badge min-w-0 max-w-[6rem] truncate rounded border px-1.5 font-medium [font-family:var(--limpet-mono)]">{{ s.harness || s.cmd }}</span>
                 <time :datetime="s.created" class="shrink-0">{{ fmtTime(s.created) }}</time>
               </span>
             </button>
@@ -963,6 +978,48 @@ function fmtTime(iso: string) {
   background: var(--limpet-control);
   box-shadow: inset 2px 0 0 var(--limpet-accent);
 }
+.session-row[data-session-status] {
+  position: relative;
+  isolation: isolate;
+  background-color: color-mix(in srgb, var(--limpet-status-color) 13%, var(--limpet-surface));
+  box-shadow: inset 3px 0 0 var(--limpet-status-color);
+}
+.session-row-active[data-session-status] {
+  background-color: color-mix(in srgb, var(--limpet-status-color) 20%, var(--limpet-control));
+}
+.row-effect {
+  position: absolute;
+  inset: 0 0 0 3px;
+  z-index: -1;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .row-effect::before {
+    position: absolute;
+    inset: 0;
+    content: '';
+    opacity: 0;
+  }
+  :is([data-session-status="working"] .row-effect, .completion-sweep)::before {
+    background: linear-gradient(105deg, transparent 20%,
+      color-mix(in srgb, var(--limpet-status-color) 35%, transparent) 50%, transparent 80%);
+  }
+  [data-session-status="working"] .row-effect::before { animation: row-sweep 2.8s ease-out infinite; }
+  .completion-sweep::before { animation: row-sweep 1.2s ease-out both; }
+  [data-session-status="blocked"] .row-effect::before {
+    background: color-mix(in srgb, var(--limpet-status-color) 16%, transparent);
+    animation: row-breathe 2.4s ease-in-out infinite;
+  }
+}
+@keyframes row-sweep {
+  0% { opacity: 0; translate: -90% 0; }
+  18% { opacity: 1; }
+  85% { opacity: 0.8; }
+  100% { opacity: 0; translate: 90% 0; }
+}
+@keyframes row-breathe { 50% { opacity: 1; } }
 .workspace-heading {
   margin-bottom: 0.125rem;
 }
