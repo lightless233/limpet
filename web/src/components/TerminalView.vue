@@ -460,7 +460,7 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
     terminal.open(host)
     const textarea = host.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')!
     const input = harnessInput(textarea, (bytes) => {
-      if (connection === current) sendInput(encoder.encode(bytes))
+      if (connection === current) sendUserInput(encoder.encode(bytes))
     })
     current.stopInput = input.dispose
     if (detectRenderer() === 'webgl') {
@@ -594,6 +594,12 @@ function sendInput(bytes: Uint8Array): boolean {
   }
 }
 
+function sendUserInput(bytes: Uint8Array): boolean {
+  const sent = sendInput(bytes)
+  if (sent && !selectionOpen.value) scrollToBottom()
+  return sent
+}
+
 function onData(chunk: string) {
   if (ctrlSticky.value && chunk.length === 1) {
     let code = chunk.charCodeAt(0)
@@ -635,8 +641,7 @@ const KEY_DEFS: { label: string; bytes: string }[] = [
 const ctrlSticky = ref(false)
 
 function sendKey(bytes: string) {
-  sendInput(encoder.encode(bytes))
-  resetRealtimeInput()
+  if (!sendRealtimeControl(bytes)) return
   if (!coarsePointer.matches && document.activeElement !== realtimeInput.value) term.value?.focus()
 }
 
@@ -850,7 +855,7 @@ function panTerminal() {
 }
 
 function scrollToBottom() {
-  if (selectionScroll.value) {
+  if (selectionOpen.value && selectionScroll.value) {
     selectionScroll.value.scrollTop = selectionScroll.value.scrollHeight
     return
   }
@@ -910,7 +915,7 @@ function toggleComposer() {
 }
 
 function sendDraft(enter: boolean) {
-  if (sendInput(encoder.encode(draft.value + (enter ? '\r' : '')))) {
+  if (sendUserInput(encoder.encode(draft.value + (enter ? '\r' : '')))) {
     draft.value = ''
     composerInput.value?.focus({ preventScroll: true })
   }
@@ -973,7 +978,7 @@ function syncRealtime(input: HTMLInputElement): boolean {
   const active = realtimeActive()
   const control = active && ctrlSticky.value && !synced && stickyControl(text)
   if (control) return sendStickyControl(control)
-  const baseline = syncInput(synced, text, active, (data) => sendInput(encoder.encode(data)))
+  const baseline = syncInput(synced, text, active, (data) => sendUserInput(encoder.encode(data)))
   if (baseline === null) {
     resetRealtimeInput()
     return false
@@ -1032,12 +1037,12 @@ function realtimeBeforeInput(event: InputEvent) {
   if (!input || composition?.input === input || event.isComposing || !realtimeActive()) return
   if (event.cancelable && event.inputType === 'deleteContentBackward' && sentinel && input.value === INPUT_SENTINEL) {
     event.preventDefault()
-    if (!sendInput(Uint8Array.of(0x7f))) resetRealtimeInput()
+    if (!sendUserInput(Uint8Array.of(0x7f))) resetRealtimeInput()
   }
 }
 
 function sendStickyControl(bytes: Uint8Array) {
-  const sent = sendInput(bytes)
+  const sent = sendUserInput(bytes)
   ctrlSticky.value = false
   resetRealtimeInput()
   return sent
@@ -1053,7 +1058,7 @@ function realtimeEdit(event: InputEvent) {
     return
   }
   if (type === 'deleteContentBackward' && sentinel && !input.value) {
-    if (sendInput(Uint8Array.of(0x7f))) writeRealtimeMirror()
+    if (sendUserInput(Uint8Array.of(0x7f))) writeRealtimeMirror()
     else resetRealtimeInput()
     return
   }
@@ -1067,25 +1072,33 @@ function realtimePaste(event: ClipboardEvent) {
   const payload = multilinePaste(text, term.value?.modes.bracketedPasteMode ?? false)
   if (payload === undefined) return
   event.preventDefault()
-  sendInput(encoder.encode(payload))
+  sendUserInput(encoder.encode(payload))
   resetRealtimeInput()
+}
+
+function sendRealtimeControl(bytes: string, syncTail = false): boolean {
+  const input = realtimeInput.value
+  const pending = composition?.input === input ? composition : undefined
+  if (pending) {
+    if (!pending.ended) {
+      resetRealtimeInput()
+      return false
+    }
+    if (!flushComposition(pending)) return false
+  } else if (syncTail && input && !syncRealtime(input)) {
+    return false
+  }
+  const sent = sendUserInput(encoder.encode(bytes))
+  resetRealtimeInput()
+  return sent
 }
 
 function submitRealtime() {
-  const input = realtimeInput.value
-  if (!input || !realtimeActive()) return
-  const pending = composition?.input === input ? composition : undefined
-  if (pending && !pending.ended) {
-    resetRealtimeInput()
-    return
-  }
-  if (!(pending ? flushComposition(pending) : syncRealtime(input))) return
-  sendInput(Uint8Array.of(0x0d))
-  resetRealtimeInput()
+  if (realtimeInput.value && realtimeActive()) sendRealtimeControl('\r', true)
 }
 
 function realtimeKey(event: KeyboardEvent) {
-  if (event.isComposing || event.keyCode === 229 || (composition?.input === event.currentTarget && !composition.ended)) return
+  if (event.isComposing || event.keyCode === 229) return
   if (event.ctrlKey || event.altKey || event.metaKey) return
   if (event.key === 'Enter') {
     if (!event.shiftKey) {
@@ -1093,8 +1106,7 @@ function realtimeKey(event: KeyboardEvent) {
       submitRealtime()
     } else if (props.activeHarness === 'agy' || props.activeHarness === 'codex') {
       event.preventDefault()
-      sendInput(encoder.encode('\x1b[13;2u'))
-      resetRealtimeInput()
+      sendRealtimeControl('\x1b[13;2u')
     } else {
       // 单行框的隐式表单提交不应把 Shift+Enter 变成普通回车。
       event.preventDefault()
@@ -1104,10 +1116,10 @@ function realtimeKey(event: KeyboardEvent) {
   const navigation = navigationInput(event)
   if (navigation) {
     event.preventDefault()
-    sendInput(encoder.encode(navigation))
-    resetRealtimeInput()
+    sendRealtimeControl(navigation)
     return
   }
+  if (composition?.input === event.currentTarget && !composition.ended) return
   const control = ctrlSticky.value && stickyControl(event.key)
   if (control) {
     event.preventDefault()
