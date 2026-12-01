@@ -320,6 +320,7 @@ async function connect() {
       return
     }
     if (ctl?.type === 'ready' && !current.ready) {
+      if (checkLiveness()) return
       current.ready = true
       openTerminal(current, parseDimensions(ctl))
     } else if (ctl?.type === 'size' && lockedWidth.value) {
