@@ -69,13 +69,13 @@
 ## 三、单 WebGL 上下文持有与释放契约
 
 - **应用侧不变量**：同页同一时刻至多只有 **`1` 个**持有终端 `WebglAddon` 渲染器的实例（仅归当前活跃终端所有）。
-- **精确捕获与五路统一释放**：
-  - 挂载 `WebglAddon` 前后比对 `.xterm-screen` 内新增 `<canvas>`，并在 `loadAddon` 成功后立即记录该 addon 对应的 `{ addon, gl }`（绝不对未绑定或 2D 的 canvas 探测调用 `getContext('webgl2')`）；
-  - 由单一释放入口按 addon 身份匹配统一负责全部 5 条路径：**失活（`active: true -> false`）**、**`disposeConnection()`**、**`onBeforeUnmount()`**、**加载异常回滚**与**自然 `onContextLoss`**；
-  - 释放动作：先核对并清除当前连接持有引用（避免旧回调误清后续新 addon）→ 调用 `addon.dispose()`（摘除监听器、移除 canvas、恢复 xterm 内置 DOM 渲染）→ 若已捕获的 `gl` 支持 `WEBGL_lose_context` 且 `!gl.isContextLost()`，调用 `loseContext()` 使旧上下文同步进入 `lost` 状态。
+- **精确捕获与统一释放**：
+  - 挂载 `WebglAddon` 前先记录 `.xterm-screen` 既有 `<canvas>` 集合，加载成功后比对新增 `<canvas>` 并记录该 addon 对应的 `{ addon, gl }`（绝不对未绑定或 2D 的 canvas 探测调用 `getContext('webgl2')`）；
+  - 由单一释放入口按 addon 身份匹配统一负责**失活（`active: true -> false`）**、**`disposeConnection()`**（同步覆盖重连与 `onBeforeUnmount()`）与**自然 `onContextLoss`**：先核对并清除当前连接持有引用（避免旧回调误清后续新 addon）→ 调用 `addon.dispose()`（摘除监听器、移除 canvas、恢复 xterm 内置 DOM 渲染）→ 若已捕获的 `gl` 支持 `WEBGL_lose_context` 且 `!gl.isContextLost()`，调用 `loseContext()` 使旧上下文进入 `lost` 状态；
+  - **加载中途异常兜底**：若 `terminal.loadAddon(addon)` 在创建 GL / 追加 canvas 之后、构造完成之前抛错，异常分支基于加载前的 canvas 快照回收本次新增的 canvas（存在已绑定 `webgl2` 上下文时调 `loseContext()` 并移出 DOM）同时调用 `addon.dispose()`，安全回退至 DOM 渲染（对第三方 addon 构造抛错前尚未注册的内部资源仅作尽力回收，不作越界承诺）。
 - **交接与回退**：
   - 切会话时先由失活路径同步释放旧实例 WebGL，再由激活路径在 DOM 更新后（`flush: 'post'`）复核当前仍活跃、连接代次有效且未进入重建后，按需挂载新 `WebglAddon`；后台收到 `ready` 不挂 WebGL；加载失败静默回退 DOM 渲染且终端功能不受影响。
-- **未核实运行时边界**：GPU 进程底层显存实际回收时机、Safari 多标签页/系统级 WebGL 配额及极端 context 创建失败后的恢复行为，须通过浏览器专项实测验证。
+- **未核实运行时边界**：GPU 进程底层显存实际回收时机与 Safari 多标签页/系统级 WebGL 配额，须通过浏览器专项实测验证。
 
 ## 四、后台输入封锁、静默隔离与单一激活对账流水线
 
@@ -96,20 +96,21 @@
 
 ### 4.3 单一激活与偏好对账流水线
 
-为消除后台保存回包晚于切换、多次重建与旧布局读数竞态，切回激活与活跃态设置变更统一收敛到同一条对账流水线：
+为消除后台保存回包晚于切换、`ready` 前后偏好漂移、多次重建与旧布局读数竞态，**切回激活**、**活跃态 `props.scrollback` 变化**与**活跃态 `ready` 就绪**统一收敛到同一条对账流水线：
 
 - **设置保存与建连唯一真相**：后台实例上完成的 `submitScrollback()` 仅更新表单反馈与响应式 `store.scrollback`，**绝不在后台直接触发 `connect()`**；`connect()` 统一先同步最新 `limpet.lock-width` 并 `await props.loadScrollback()` 以 `store` 最新值为准，不再允许传入过期 `confirmedScrollback` 覆盖最新设置。
-- **统一对账步骤（`active: false -> true` 且 `flush: 'post'`，以及活跃期 `props.scrollback` 变化）**：
+- **终态守卫（先于一切对账）**：`App.vue` 将槽位 `ended` 状态透传给 `<TerminalView>`；只要处于 `props.ended === true`、`props.authExpired === true` 或本地 `status` 为 `ended` / `authExpired` / `error`，偏好变化**严禁**触发重建 `connect()`，防止晚到的设置回包摧毁已结束活跃终端的最终输出或干扰鉴权终态。
+- **统一对账步骤（活跃态下执行）**：
   1. **活性初检**：立即执行 `checkLiveness()`；若已超时则直接转前台重连并终止本轮后续步骤；
   2. **一次性快照目标偏好**：同时读取最新 `props.scrollback`、`localStorage['limpet.lock-width']` 与 `localStorage['limpet.font-size']`（缺省时按当前响应式默认字号 `matchMedia('(min-width: 768px)').matches ? 13 : 11`）；
-  3. **单一重建判定**：若 `connection.scrollback !== targetScrollback` 或（`supportsLockWidth === true && lockedWidth !== targetLockWidth`），同步 `lockPreference` 后仅发起 **1 次** `connect()` 并立即结束本轮（不再对即将销毁的旧 xterm 挂载 WebGL、fit 或聚焦）；
+  3. **单一重建判定**（仅当当前连接已处于非终态且 `status === 'connected'`）：以本次连接实际生效的 `connection.scrollback` 与 `lockedWidth` 为准，若 `connection.scrollback !== targetScrollback` 或（`supportsLockWidth === true && lockedWidth !== targetLockWidth`），同步 `lockPreference` 后仅发起 **1 次** `connect()` 并立即结束本轮（不再对即将销毁的旧 xterm 挂载 WebGL、fit 或聚焦）。活跃态 `openTerminal()` 收到 `ready` 完成初始化后同样复核此条件，避免 `connecting` 期间于其他会话切走并修改锁宽导致永久失配；
   4. **原地对账（无需重建时）**：
      - 若字号变化则原地 `applyFontSize()` 并置 `pendingFit = true`（不断连）；
      - 挂载 `WebglAddon` 并调用 `syncViewport()`；
-     - **等待下一个 `nextTick` 让视口高度与 `marginTop` 样式落入 DOM 后**再执行布局测量：
-       - **非锁宽**：当 `current.pendingFit || current.reportedSize === null` 时，**在非暂停前提下**由 `scheduleFit(current, true) → FIFO` 写入屏障执行一次 `fitLayout()` 与 `reportResize()`（保留旧 worker 缺失 `remoteSize` 时回放前那次仅本地初始 fit；确保后台 `ready` 的延后首报发 `1` 帧、已申报同尺寸发 `0` 帧、尺寸变化发 `1` 帧、锁宽发 `0` 帧非零申报，`0×0` 握手另计）；仅在真正完成 fit 时清零 `pendingFit`；粗指针下在最终 fit 完成后执行 `followOuter(false)`；
+     - **等待下一个 `nextTick` 让视口高度与 `marginTop` 样式落入 DOM 后，先复核 `props.active && connection === current`** 再执行布局与滚动对账：
+       - **非锁宽**：当 `current.pendingFit || current.reportedSize === null` 时，**在非暂停前提下**由 `scheduleFit(current, true) → FIFO` 写入屏障执行一次 `fitLayout()` 与 `reportResize()`（保留旧 worker 缺失 `remoteSize` 时回放前那次仅本地初始 fit；确保后台 `ready` 的延后首报发 `1` 帧、已申报同尺寸发 `0` 帧、尺寸变化发 `1` 帧、锁宽发 `0` 帧非零申报，`0×0` 握手另计），仅在真正完成 fit 时清零 `pendingFit`；**移动端跟随与是否触发 fit 解耦**——有 fit 时在 FIFO 完成后执行 `followOuter(false)`，无 fit（同尺寸后台持续输出）时在 `nextTick` 后直接执行一次 `followOuter(false)`；
        - **锁宽**：刷新 `host.style.width`、`horizontalRange`、`syncRail()` 与 `followOuter(false)`；
-  5. **焦点恢复**：桌面细指针下按既有焦点守卫恢复 `term.focus()`。
+  5. **焦点恢复**：在 `nextTick` 复核仍活跃且未换连接后，桌面细指针下按既有焦点守卫恢复 `term.focus()`。
 
 ## 五、非目标与已知边界
 
@@ -124,7 +125,9 @@
 
 ### 6.1 纯逻辑单元测试（`npm --prefix web test`）
 
-1. `terminal-pool.test.mjs` 覆盖：`TERMINAL_POOL_CAPACITY === 6`、稳定 `mounted` 与独立 LRU 顺序、命中升 MRU 不重排 `mounted`、第 7 个淘汰第 1 个且不误清未读、`slot.ended` 标记与离场移出、按 `id` 幂等淘汰、及 `authExpired` 批量清退非活跃项。
+1. `terminal-pool.test.mjs` 覆盖：
+   - 池模型：`TERMINAL_POOL_CAPACITY === 6`、稳定 `mounted` 与独立 LRU 顺序、命中升 MRU 不重排 `mounted`、第 7 个淘汰第 1 个且不误清未读、`slot.ended` 标记与离场移出、按 `id` 幂等淘汰、及 `authExpired` 批量清退非活跃项；
+   - 连接超时纯判定函数：`connecting` 阶段以 `startedAt` 计算 60s 总截止且期间 `ping` 刷新 `lastMsgAt` 不续期握手截止；`connected` 阶段以 `lastMsgAt` 计算 60s 心跳超时；终态（`ended`/`authExpired`/`error`）永不触发超时（以 1ms 确定性单测替代全页 `page.clock` 劫持）。
 
 ### 6.2 构建与零后端变动基线
 
@@ -133,17 +136,21 @@
 
 ### 6.3 自动化浏览器专项验收（`LIMPET_HOME=~/.limpet-dev`）
 
-4. 使用 `$PWD/.runtime/limpet-server-016` 搭配可控 TCP 中继，在桌面（`1440×900`）与移动（`375×812`，`hasTouch: true`）下以 `main[data-terminal-active="true"][data-session-id="..."]` 定位活跃终端，按 UUID 分别统计 WS 建连与关闭，区分全局 `/api/term` 轮询与终端断线核对，验证以下行为：
+4. 使用 `$PWD/.runtime/limpet-server-016` 搭配可控 TCP 中继，在桌面（`1440×900`）与移动（`375×812`，`hasTouch: true`）下以 `main[data-terminal-active="true"][data-session-id="..."]` 定位活跃终端，按 UUID 统计 WS 建连与关闭，并独立识别 `/api/term` 请求来源（全局轮询 vs 终端断线核对），验证以下行为：
    - **秒切、零重连与后台实时输出**：桌面侧栏/快速切换、移动「返回会话列表」再点进，均零新增 WS 连接且后台期间写入的输出切回立即可见；
    - **舞台几何与命中**：在 `64rem` 两侧与移动列表态用 `getBoundingClientRect()`、`elementFromPoint()`、实际点击与 Tab 校验布局和命中无遮挡；分别以 layout viewport 缩高和 `visualViewport.height/offsetTop` 模拟验证 header、输入条、`.terminal-frame` 与锁宽 `.terminal-pan` 无回归（标注实机软键盘仍需真机复核）；
    - **历史导航与 Spec 012 联动**：验证 `popstate` 命中池中会话零重连、LRU 未命中走一次新接入、指向后台已结束会话收敛终态无残槽；覆盖未读数、重命名与深/浅色主题后台同步；
    - **LRU=6 淘汰语义**：连续打开 7 个会话淘汰第 1 个并关闭其 WS；访问第 1 个后再开第 7 个改淘汰第 2 个；
-   - **可见内容滚动保持**：桌面端记录 `viewportY/baseY` 与顶部可见行标记、移动端与锁宽记录 `.terminal-frame` 纵横偏移与 rail 偏移，覆盖上翻历史停留原处、贴底随后台新输出保持最新底部、同尺寸往返与尺寸变化；
-   - **后台隔离与多实例安全**：隐藏实例不向 PTY 发送用户输入或鼠标事件、仍可正常回 `pong` 与自动查询报告；全页零重复 DOM `id`，失活自动关闭 popover 后 Tab/焦点/B 选区工具栏与 `Escape` 正常，且后台 `ready` 晚到不抢当前焦点；
-   - **后台断线与终态收敛**：后台 WS 被切断后立即移出池且 `0` 后台重连（跨过初始退避窗口观察）；后台会话结束立即释放槽位；活跃会话结束保留「会话已结束」并在离开时移出；活跃 A + 后台 B 重跑 `S4`（B 零新增终端请求、A 完成 `/api/term` 核对并展示「刷新页面」）；
+   - **可见内容滚动保持**：桌面端记录 `viewportY/baseY` 与顶部可见行标记、移动端与锁宽记录 `.terminal-frame` 纵横偏移与 rail 偏移，覆盖上翻历史停留原处、同尺寸往返后台持续输出后贴底自动跟随，以及尺寸变化后的恢复；
+   - **后台隔离与多实例安全**：覆盖「按住鼠标切换再释放」不向隐藏会话 PTY 发鼠标/用户输入，且后台仍可正常回 `pong` 与自动查询报告；全页零重复 DOM `id`，失活自动关闭 popover 后 Tab/焦点/B 选区工具栏与 `Escape` 正常，且后台 `ready` 晚到不抢当前焦点；
+   - **后台断线与终态竞态收敛**：
+     - 后台 WS 被切断后立即移出池且 `0` 后台重连（跨过初始退避窗口观察无新增终端核对与拨号）；
+     - 后台会话结束立即释放槽位；
+     - 活跃退出用例验证保留最终尾输出与「会话已结束」直至离开；另用中继短暂扣住活跃会话 A 的终端 WS（使 `/api/ws/events` 的 `session_ended` 先于 WS `1000` 到达），在两路通知之间切离 A，断言 `slot.ended` 立即释放 A 的槽位；
+     - 活跃 A + 后台 B 重跑 `S4`（保持真实 `/api/settings` 302 路径不被 route 遮蔽，断言 B 零新增终端请求、A 完成 `/api/term` 核对并展示「刷新页面」）；
    - **Spec 015 协同与延后首报**：后台拖拽侧栏 `0` 帧 `resize`、前台松手 `1` 帧、后台 `ready` 首次激活延后首报 `1` 帧、已申报同尺寸 `0` 帧、锁宽 `0` 非零帧（`0×0` 另计）；
-   - **WebGL 上下文实证**：页面初始化 hook `HTMLCanvasElement.prototype.getContext` 追踪成功创建的 GL 对象（含脱离 DOM 的 canvas），验证切会话与重连后旧对象 `isContextLost() === true`、同页非 lost 终端 WebGL2 上下文 `<= 1`，切回旧会话后正常渲染且可继续输入；
-   - **偏好对账与只读保护**：在共享 `~/.limpet-dev` 中通过浏览器 route 拦截 `GET/PUT /api/settings` 模拟延迟回包（覆盖回包时 A 在后台与已切回两种情形），验证 `fontSize`/`lockWidth` 切回同步及同时改 `lockWidth` + `scrollback` 仅触发 `1` 次重建，不污染 `~/.limpet-dev/settings.json` 与其他开发 worker。
+   - **WebGL 上下文实证**：页面初始化 hook `HTMLCanvasElement.prototype.getContext` 追踪成功创建的 GL 对象（含脱离 DOM 的 canvas），并**首先断言本用例实际启用了 WebGL（创建的终端 WebGL2 context 数 `>= 1`，严禁在 DOM fallback 下以 `0 <= 1` 空通过）**，再验证切会话与重连后旧对象 `isContextLost() === true`、同页非 lost 终端 WebGL2 上下文 `<= 1`，切回旧会话后正常渲染且可继续输入；
+   - **偏好对账与只读保护**：**仅在偏好子用例作用域内**通过浏览器 route 拦截 `GET/PUT /api/settings`（测完立即 `unroute`，不影响 `S4` 与 `~/.limpet-dev/settings.json`），覆盖：延迟 `PUT` 回包时 A 在后台、已切回、及 A 已进入终态（断言已结束活跃终端输出不被销毁重建）；延迟 A 的 `ready`，在 B 改锁宽并先切回 A 再放行 `ready` 完成一次对账；同时改 `lockWidth` + `scrollback` 仅触发 `1` 次重建；以及 `fontSize` 切回同步。
 
 ### 6.4 既有回归与清理
 
