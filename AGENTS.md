@@ -14,3 +14,5 @@
 - `pgrep -f` / `pkill -f` 会匹配 agent 外层 shell 的命令行（里面是整段命令文本）：测试用的标记字面量不要出现在同一条命令里，模式用 `[x]yz` 形式。
 - 正式部署：`deploy/install.sh`（见 `deploy/README.md`）。服务监听 `127.0.0.1:13000`，安装目录 `/opt/limpet`，不依赖本仓库的路径。
 - **上线必须由用户明确指示**：`deploy/install.sh` 会启用并启动正式服务（经 Tunnel 对外可达）。没有用户的明确指示不要执行它，也不要用任何别的方式启动正式服务。
+- 构建内嵌前端测试二进制必须显式指定 `-o`（如 `go build -tags limpet_embed -o "$PWD/.runtime/..." ./server`）；仓库根目录已有 `server/` 目录，省略 `-o` 会触发输出名冲突。
+- 修改前端壳层、顶栏或桌面双栏断点前须通读 `tests/limet-reconnect-browser-test.mjs`：既有回归直接断言 `heading "Limpet"`、精确按钮名 `"新建"`、`<aside aria-label="会话列表">` 及 `authExpired` 下的 `"刷新页面"`；Tailwind v4 桌面 `lg:` 断点为 `64rem`（非 `1024px`）。
