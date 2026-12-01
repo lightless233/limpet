@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { visibleStatus } from '../src/attention.ts'
+import {
+  aggregateSidebarStatus, clampSidebarWidth, commitSidebarDrag, parseSidebarLayout,
+  previewSidebarDrag, serializeSidebarLayout, sessionMonogram,
+} from '../src/sidebar-layout.ts'
+
+const layout = (width, collapsed = false) => ({ width, collapsed })
+
+test('sidebar clamps expanded widths to 220–480px', () => {
+  assert.deepEqual([56, 220, 340, 480, 640].map(clampSidebarWidth), [220, 220, 340, 480, 480])
+})
+
+test('drag preview resists, collapses and re-expands with hysteresis across frames', () => {
+  const committed = layout(340)
+  let preview = committed
+  for (const [rawWidth, expected] of [
+    [219, layout(220)], [130, layout(220)], [129, layout(220, true)],
+    [145, layout(220, true)], [153, layout(220, true)], [154, layout(220)],
+    [145, layout(220)], [420, layout(420)], [550, layout(480)],
+  ]) {
+    preview = previewSidebarDrag(preview, rawWidth)
+    assert.deepEqual(preview, expected, `target width ${rawWidth}px`)
+  }
+  assert.deepEqual(commitSidebarDrag(committed, preview), layout(480))
+  assert.deepEqual(commitSidebarDrag(committed, previewSidebarDrag(preview, 129)), layout(340, true))
+  assert.deepEqual(committed, layout(340))
+})
+
+test('stored sidebar preferences round-trip, clamp and recover from invalid values', () => {
+  assert.equal(serializeSidebarLayout(layout(420, true)), '{"width":420,"collapsed":true}')
+  assert.deepEqual(parseSidebarLayout(serializeSidebarLayout(layout(420, true))), layout(420, true))
+  assert.deepEqual(parseSidebarLayout('{"width":56,"collapsed":true}'), layout(220, true))
+  assert.deepEqual(parseSidebarLayout('{"width":900,"collapsed":false}'), layout(480))
+  for (const value of [null, '{', 'null', '[]', '{}', '{"width":"340","collapsed":false}',
+    '{"width":1e999,"collapsed":true}', '{"width":340,"collapsed":"false"}']) {
+    assert.deepEqual(parseSidebarLayout(value), layout(288), String(value))
+  }
+})
+
+test('session monograms keep display characters and distinguish words and numeric suffixes', () => {
+  for (const [name, expected] of [
+    ['部署监控', '部'], ['…かな', 'か'], ['한글', '한'], ['ＡＢ', 'Ａ'], ['🚀deploy', '🚀'],
+    ['👩‍💻deploy', '👩‍💻'], [' codex-2 ', 'C2'], ['zsh-1', 'Z1'], ['limpet-dev', 'LD'],
+    ['--codex/fix', 'CF'], ['limpet', 'Li'], ['café', 'Ca'], ['é', 'É'], ['a', 'A'], ['?!', '?'],
+    ['!!', '!'], ['\t ', '?'],
+  ]) {
+    assert.equal(sessionMonogram(name), expected, name)
+  }
+})
+
+test('workspace attention uses visible row states and ignores read completions', () => {
+  const rowStatus = (state, showDone = false) => visibleStatus({ state, updatedAt: 1 }, showDone)
+  const read = rowStatus('done')
+  const done = rowStatus('done', true)
+  assert.equal(aggregateSidebarStatus([read, rowStatus('idle')]), undefined)
+  assert.equal(aggregateSidebarStatus([read, done]), 'done')
+  assert.equal(aggregateSidebarStatus([done, rowStatus('working')]), 'working')
+  assert.equal(aggregateSidebarStatus([rowStatus('working'), rowStatus('blocked'), done]), 'blocked')
+  assert.equal(aggregateSidebarStatus([rowStatus('blocked'), rowStatus('error'), done]), 'error')
+})
