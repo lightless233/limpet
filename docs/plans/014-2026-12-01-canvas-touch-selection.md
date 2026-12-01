@@ -46,7 +46,7 @@
 - **目标**：在 `TerminalView.vue` 完成双水滴手柄、悬浮「复制 / 选整行」操作条与轻量提示集成，并**在同一单元内**完整拆除旧只读选择层、旧 `selectionOpen` 门控与旧代码死导出。
 - **涉及模块**：`web/src/components/TerminalView.vue`、`web/src/style.css`、`web/src/components/AppIcon.vue`、`web/src/terminal-selection.ts`、`web/tests/terminal-selection.test.mjs`。
 - **核心边界与要求**：
-  - 覆盖层渲染双水滴手柄（带 `≥44×44` px 透明命中热区、`touch-action: none`、垂柄防遮挡、出界隐藏）与悬浮操作条（拖动中隐藏；「复制」优先 `navigator.clipboard.writeText` + 离屏只读 `<textarea readonly tabindex="-1">` 降级，成功清选区轻提示，失败保区提示；「选整行」扩展后保持选区打开）；
+  - 覆盖层渲染双水滴手柄（带 `≥44×44` px 透明命中热区、`touch-action: none`、垂柄防遮挡、出界隐藏）与悬浮操作条（拖动中隐藏；「复制」在 `getSelection() === ''` 时直接清选区提前返回、跳过两种写入路径与「已复制」提示以保留既有剪贴板，非空时优先 `navigator.clipboard.writeText` + 离屏只读 `<textarea readonly tabindex="-1">` 降级，成功清选区轻提示，失败保区提示；「选整行」扩展后保持选区打开）；
   - **迁移与清理门控**：逐一移除底栏「选择文本」按钮、`<section class="terminal-selection">`、`AppIcon` `selection` 图标、`.terminal-selection*`/`.terminal-selecting` 样式，以及 `selectionOpen` 在画布/底栏/输入上的全部旧门控（保留接入/重连 `inert`）；
   - 保留 S9 用户主动点按焦点契约；在 `sendUserInput` 成功发送后先清除画布选区再执行 `scrollToBottom()`；实时框 `realtimeKey()` 在有选中区且无顶层弹窗时优先消费 `Escape` 清选区不发 `\x1b`；
   - 同步删除 `terminal-selection.ts` 中仅服务旧只读 `<pre>` 快照与 `copy` 裁剪的函数与对应旧单测，保留 `isTouchContextMenu` 及全路径单测。
@@ -58,7 +58,7 @@
 - **目标**：验证全量前端单测、TypeScript 类型与生产构建、内嵌 Go 编译，并通过 `LIMPET_HOME=~/.limpet-dev` 下真实 PTY 的 Playwright 端到端验收与既有 S1–S10 回归。
 - **验收要点**：
   - `npm --prefix web test` 与 `npm --prefix web run build` 全绿；构建测试二进制 `go build -tags limpet_embed ./server`；
-  - 专项 Playwright（移动视口 `375×812` & `360×780`，`hasTouch: true`；另含桌面端检查）覆盖 Spec 014 §7.3 全部条款：统一手势（`1–7px` 慢移、宿主外第二指、长按当次抬手不退出、空白格 1 格）、同一 URL 与 `ANY` 模式（DEFAULT/SGR）下的短点正对照 vs 长按/退出零出站帧与不打开链接、流式裁剪起点行自动退选、仅改列数/切屏/重连换代收口、外层与历史同时有余量时的上下交接顺序与越界指尖不跳行/到边停帧、锁宽横移+惯性 `transform` 回弹不漂移、活动柄出界后继续拖滚、TUI 下激活态滑屏浏览、实时框直接发字清选区与 `Escape` 优先清选区、「选整行」与「复制」含失败降级/保区、旧 UI 拆除与桌面端零回归；
+  - 专项 Playwright（移动视口 `375×812` & `360×780`，`hasTouch: true`；另含桌面端检查）覆盖 Spec 014 §7.3 全部条款：统一手势（`1–7px` 慢移、宿主外第二指、长按当次抬手不退出、空白格 1 格）、同一 URL 与 `ANY` 模式（DEFAULT/SGR）下的短点正对照 vs 长按该 URL 与选区激活态轻点同一 URL 退出零出站帧与不打开链接（再点一次恢复打开与上报）、流式裁剪起点行自动退选、仅改列数/切屏/重连换代收口、外层与历史同时有余量时的上下交接顺序与越界指尖不跳行/到边停帧、锁宽横移+惯性 `transform` 回弹不漂移、活动柄出界后继续拖滚、TUI 下激活态滑屏浏览、实时框直接发字清选区与 `Escape` 优先清选区、「选整行」与「复制」含空串保剪贴板提前退出及失败降级/保区、旧 UI 拆除与桌面端零回归；
   - 原样运行 `tests/limet-reconnect-browser-test.mjs`（S1–S10）全绿；
   - 用普通 `kill` 停掉测试 server 并清理 `.runtime/` 与临时脚本，不动正式 `~/.limpet` 与 `/opt/limpet`；按 `AGENTS.md` 自动 commit（不 push），清晰列出真机待复测项（含短点放行与长按/退出抑制）。
 
