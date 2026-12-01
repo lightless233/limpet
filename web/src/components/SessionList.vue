@@ -353,8 +353,11 @@ async function toggleActionMenu(event: MouseEvent, groupKey: string, sessionId?:
   const above = anchor.top - bounds.height - gap
   const maxTop = window.innerHeight - bounds.height - margin
   const top = below > maxTop && anchor.top > window.innerHeight - anchor.bottom ? above : below
+  const right = anchor.right + gap
+  const maxLeft = window.innerWidth - bounds.width - margin
+  const left = right <= maxLeft ? right : anchor.right - bounds.width
   el.style.top = `${Math.max(margin, Math.min(top, maxTop))}px`
-  el.style.left = `${Math.max(margin, Math.min(anchor.right - bounds.width, window.innerWidth - bounds.width - margin))}px`
+  el.style.left = `${Math.max(margin, Math.min(left, maxLeft))}px`
   if (focusItem) el.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true })
 }
 
@@ -533,6 +536,12 @@ const liveDetails = computed(() => {
 watch(liveDetails, (session) => {
   if (session && action.value?.mode === 'details') action.value.snapshot = session
 }, { flush: 'sync' })
+const detailsStatus = computed(() => {
+  const session = liveDetails.value
+  if (!session) return '已结束'
+  const status = session.status && statusLabel(session.status)
+  return status || (session.attached ? '使用中' : '空闲')
+})
 
 function selectSessionAction(mode: 'rename' | 'close' | 'details') {
   const session = menuSession.value
@@ -1254,7 +1263,7 @@ function fmtTime(iso: string) {
           <dt>会话名</dt>
           <dd><bdi>{{ action.snapshot.name }}</bdi></dd>
           <dt>状态</dt>
-          <dd>{{ liveDetails ? railSessionStatus(action.snapshot) : '已结束' }}</dd>
+          <dd>{{ detailsStatus }}</dd>
           <dt>工作目录</dt>
           <dd class="flex min-w-0 items-start gap-1">
             <bdi dir="ltr" class="min-w-0 flex-1 py-1.5 [font-family:var(--limpet-mono)]">{{ action.snapshot.cwd || '~' }}</bdi>
