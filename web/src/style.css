@@ -17,6 +17,7 @@
   --limpet-working: #60a5fa;
   --limpet-done: #6ee7b7;
   --limpet-on-accent: #121417;
+  --limpet-safe-left: env(safe-area-inset-left, 0px);
   --limpet-hover: rgb(255 255 255 / 5%);
   --limpet-hover-soft: rgb(255 255 255 / 4%);
   --limpet-divider: rgb(255 255 255 / 7%);
@@ -64,6 +65,33 @@
 :where([data-session-status="done"]) { --limpet-status-color: var(--limpet-done); }
 :where([data-session-status="blocked"]) { --limpet-status-color: var(--limpet-warn); }
 :where([data-session-status="error"]) { --limpet-status-color: var(--limpet-danger); }
+
+@media (min-width: 64rem) {
+  .limpet-layout { grid-template-columns: var(--limpet-sidebar-width, 18rem) minmax(0, 1fr); }
+}
+
+.sidebar-resizer {
+  position: absolute;
+  inset-block: 0;
+  left: calc(var(--limpet-sidebar-width, 18rem) - 3px);
+  z-index: 10;
+  width: 6px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.sidebar-resizer:is(:hover, :focus-visible),
+[data-sidebar-resizing="true"] .sidebar-resizer {
+  outline: none;
+  background: linear-gradient(var(--limpet-accent), var(--limpet-accent)) center / 2px 100% no-repeat;
+}
+
+[data-sidebar-resizing="true"],
+[data-sidebar-resizing="true"] * {
+  cursor: col-resize !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
 
 @layer components {
   .control {
@@ -295,12 +323,12 @@
 
 .terminal-switcher {
   width: min(20rem, 85vw);
-  left: max(0.5rem, env(safe-area-inset-left));
+  left: max(0.5rem, var(--limpet-safe-left));
   right: auto;
 }
 
-@media (min-width: 1024px) {
-  .terminal-switcher { left: calc(18rem + max(0.5rem, env(safe-area-inset-left))); }
+@media (min-width: 64rem) {
+  .terminal-switcher { left: calc(var(--limpet-sidebar-width, 18rem) + max(0.5rem, var(--limpet-safe-left))); }
 }
 
 @media (min-width: 768px) and (pointer: fine) {

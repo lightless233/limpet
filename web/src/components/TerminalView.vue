@@ -62,6 +62,7 @@ const props = defineProps<{
   unread: ReadonlySet<string>
   sessionsLoading: boolean; sessionsRefreshing: boolean; sessionsError: string; authExpired: boolean
   scrollback: number
+  sidebarResizing?: boolean
   order: SessionOrder
   loadScrollback: () => Promise<number>
   saveScrollback: (lines: number) => Promise<ScrollbackResult>
@@ -122,6 +123,8 @@ type Connection = {
   fit: FitAddon
   fitFrame: number
   fitTimer?: number
+  pendingFit: boolean
+  reportedSize: Dimensions | null
   mobileFit?: MobileFitBaseline
   screen?: HTMLElement
   touch?: ReturnType<typeof terminalTouchGesture>
@@ -141,7 +144,6 @@ const defaultFontSize = matchMedia('(min-width: 768px)').matches ? 13 : 11
 const fontSize = ref(readStoredFontSize(localStorage.getItem('limpet.font-size'), defaultFontSize))
 const pinchLabel = ref(false)
 let pinching: { distance: number; size: number; pastDeadZone: boolean } | undefined
-let pendingFitAfterPinch = false
 let pinchLabelTimer = 0
 const viewportHeight = ref<number>()
 const viewportTop = ref(0)
@@ -263,6 +265,7 @@ async function connect(confirmedScrollback?: number) {
   const socket = new WebSocket(`${proto}//${location.host}/api/ws/term/${encodeURIComponent(props.sessionId)}`)
   const current: Connection = {
     generation: gen, socket, queue: [], draining: false, resizing: false, fit: new FitAddon(), fitFrame: 0,
+    pendingFit: false, reportedSize: null,
     writingBytes: 0, scrollback: confirmedScrollback ?? latestScrollback,
   }
   connection = current
@@ -406,15 +409,14 @@ function drain(current: Connection) {
       current.resizing = true
       terminal.write('', () => {
         if (current.generation !== gen || term.value !== terminal) return
-        if (event === 'fit' && pinching) {
-          pendingFitAfterPinch = true
-          current.resizing = false
-          drain(current)
-          return
-        }
         try {
-          if (event === 'fit') fitLayout(current, terminal)
-          else terminal.resize(event.cols, event.rows)
+          if (event === 'fit') {
+            if (fitPaused()) current.pendingFit = true
+            else {
+              fitLayout(current, terminal)
+              reportResize(current, terminal)
+            }
+          } else terminal.resize(event.cols, event.rows)
         } catch (error) {
           failTerminal(error)
           return
@@ -465,7 +467,9 @@ function fitTerminal(terminal: Terminal, fit: FitAddon, mobileSize?: Dimensions)
 
 function reportResize(current: Connection, { cols, rows }: Dimensions) {
   if (connection === current && !lockedWidth.value && current.socket.readyState === WebSocket.OPEN) {
+    if (current.reportedSize?.cols === cols && current.reportedSize.rows === rows) return
     current.socket.send(JSON.stringify({ type: 'resize', cols, rows }))
+    current.reportedSize = { cols, rows }
   }
 }
 
@@ -474,8 +478,9 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
   reconnectDelay = 0
   supportsLockWidth.value = remoteSize !== undefined
   lockedWidth.value = lockPreference.value && remoteSize !== undefined
+  const paused = fitPaused()
   const terminal = new Terminal({
-    ...(lockedWidth.value ? remoteSize : undefined),
+    ...(lockedWidth.value || paused ? remoteSize : undefined),
     allowProposedApi: true,
     scrollback: current.scrollback === 0 ? MAX_SCROLLBACK : current.scrollback,
     fontFamily: getComputedStyle(host).getPropertyValue('--limpet-mono').trim(),
@@ -539,8 +544,9 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
       return false
     })
     if (!lockedWidth.value) {
-      fitLayout(current, terminal, true)
-      reportResize(current, terminal)
+      if (!paused || !remoteSize) fitLayout(current, terminal, true)
+      if (paused) current.pendingFit = true
+      else reportResize(current, terminal)
       terminal.onResize((size) => reportResize(current, size))
     }
     observeLayout(current, terminal, host, textarea)
@@ -556,7 +562,7 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
     const focus = document.activeElement
     if (connection === current && status.value === 'connected' && !coarsePointer.matches &&
         focus !== realtimeInput.value && focus !== composerInput.value &&
-        !focus?.closest('dialog[open], .terminal-popover, button[popovertarget]') &&
+        !focus?.closest('dialog[open], .terminal-popover, button[popovertarget], .sidebar-resizer') &&
         !document.querySelector('.terminal-popover:popover-open')) {
       terminal.focus()
     }
@@ -710,10 +716,23 @@ function syncViewport() {
   if (connection && !coarsePointer.matches) scheduleFit(connection)
 }
 
+function fitPaused() {
+  return Boolean(pinching) || props.sidebarResizing
+}
+
+function flushPendingFit(immediate: boolean) {
+  const current = connection
+  if (fitPaused() || !current?.pendingFit || lockedWidth.value || !term.value) return
+  current.pendingFit = false
+  scheduleFit(current, immediate)
+}
+
+watch(() => props.sidebarResizing, () => flushPendingFit(true), { flush: 'post' })
+
 function scheduleFit(current: Connection, immediate = false) {
   if (lockedWidth.value || !term.value) return
-  if (pinching) {
-    pendingFitAfterPinch = true
+  if (fitPaused()) {
+    current.pendingFit = true
     return
   }
   if (coarsePointer.matches) {
@@ -723,7 +742,7 @@ function scheduleFit(current: Connection, immediate = false) {
       current.fitTimer = window.setTimeout(() => {
         current.fitTimer = undefined
         if (connection !== current) return
-        if (pinching) pendingFitAfterPinch = true
+        if (fitPaused()) current.pendingFit = true
         else deliver(current, 'fit')
       }, 175)
       return
@@ -733,7 +752,7 @@ function scheduleFit(current: Connection, immediate = false) {
   current.fitFrame = requestAnimationFrame(() => {
     current.fitFrame = 0
     if (connection !== current) return
-    if (pinching) pendingFitAfterPinch = true
+    if (fitPaused()) current.pendingFit = true
     else deliver(current, 'fit')
   })
 }
@@ -933,10 +952,9 @@ function endPinch(settle = true) {
   clearTimeout(pinchLabelTimer)
   const changed = gesture !== undefined && fontSize.value !== gesture.size
   if (changed) localStorage.setItem('limpet.font-size', String(fontSize.value))
-  const needsFit = changed || pendingFitAfterPinch
-  pendingFitAfterPinch = false
   if (settle && gesture) {
-    if (needsFit && connection) scheduleFit(connection)
+    if (changed && connection) connection.pendingFit = true
+    flushPendingFit(false)
     pinchLabelTimer = window.setTimeout(() => { pinchLabel.value = false }, 500)
   } else {
     pinchLabel.value = false
