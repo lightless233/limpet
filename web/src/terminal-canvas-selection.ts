@@ -14,6 +14,7 @@ export function terminalCanvasSelection(
   let marker: IMarker | undefined
   let markerListener: ReturnType<IMarker['onDispose']> | undefined
   let dragging = false
+  let writing = false
   let epoch = 0
 
   function unmark() {
@@ -50,6 +51,7 @@ export function terminalCanvasSelection(
   }
 
   function refresh() {
+    if (writing) return
     const range = position()
     if (!range) return
     const visible = clip()
@@ -66,12 +68,20 @@ export function terminalCanvasSelection(
       marker = terminal.registerMarker(range.start.y - baseY - cursorY)
       markerListener = marker.onDispose(clear)
     }
-    terminal.select(range.start.x, range.start.y, selectionLength(range, terminal.cols))
+    writing = true
+    try {
+      terminal.select(range.start.x, range.start.y, selectionLength(range, terminal.cols))
+    } finally {
+      writing = false
+    }
+    // xterm can omit onSelectionChange when the reopened range matches its last notification.
+    refresh()
   }
 
   function start({ x, y }: ScreenPoint) {
     const visible = grid(clip())
     if (!visible) return false
+    epoch++
     select(selectWord(terminal.buffer.active, projectCell(visible, x, y), terminal.cols))
     return true
   }

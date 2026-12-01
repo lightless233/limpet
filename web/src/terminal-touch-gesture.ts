@@ -15,7 +15,7 @@ type Gesture =
   | { kind: 'pending'; id: number; origin: ScreenPoint; time: number; exit: boolean; timer: number }
   | { kind: 'consumed'; id: number }
   | { kind: 'scroll'; id: number; scroll: ScrollGesture }
-  | { kind: 'handle'; id: number; side: SelectionSide; point: ScreenPoint; scroll: ScrollGeometry; last: number }
+  | { kind: 'handle'; id: number; side: SelectionSide; point: ScreenPoint; scroll: ScrollGeometry; last?: number }
   | { kind: 'pinch'; ids: [number, number] }
   | { kind: 'blocked' }
 
@@ -164,8 +164,14 @@ export function terminalTouchGesture(
     const handle = gesture
     if (handle?.kind !== 'handle' || !selection.active) return
     const clip = selection.clip()
-    const delta = edgeScrollDistance(handle.point.y, clip, handle.scroll.cellHeight, now - handle.last)
+    const previous = handle.last
     handle.last = now
+    // The first rAF timestamp can predate the touch handler. Measure between frames.
+    if (previous === undefined) {
+      animation = requestAnimationFrame(edgeFrame)
+      return
+    }
+    const delta = edgeScrollDistance(handle.point.y, clip, handle.scroll.cellHeight, now - previous)
     if (!delta) return
     const step = stepVertical(handle.scroll, delta)
     handle.side = selection.move(handle.side, handle.point, clip, Math.sign(delta))
@@ -218,13 +224,13 @@ export function terminalTouchGesture(
     const id = point.identifier
     if (side && selection.active) {
       event.preventDefault()
-      gesture = { kind: 'handle', id, side, point: coordinates(point), scroll: scrollGeometry(), last: 0 }
+      gesture = { kind: 'handle', id, side, point: coordinates(point), scroll: scrollGeometry() }
       selection.drag(true)
       return
     }
     const origin = coordinates(point)
     const exit = selection.active
-    const timer = !exit && options.coarse.matches ? window.setTimeout(() => {
+    const timer = options.coarse.matches ? window.setTimeout(() => {
       if (gesture?.kind !== 'pending' || gesture.id !== id || !options.ready()) return
       if (selection.start(origin)) {
         resetGesture({ kind: 'consumed', id })
@@ -263,7 +269,7 @@ export function terminalTouchGesture(
       gesture.side = selection.move(gesture.side, gesture.point, clip)
       if (edgeScrollDistance(gesture.point.y, clip, gesture.scroll.cellHeight, 16)) {
         if (!animation) {
-          gesture.last = performance.now()
+          gesture.last = undefined
           animation = requestAnimationFrame(edgeFrame)
         }
       } else {
