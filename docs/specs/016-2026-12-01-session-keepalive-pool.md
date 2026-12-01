@@ -4,157 +4,151 @@
 - 状态：定稿（可实施）
 - 关联与范围：
   - 纯前端实现（`web/`）；**零后端改动**：不修改 `server/`、`go.mod`、`go.sum` 及任何 HTTP / WebSocket 协议，不改变侧边栏 `session.attached` 绿点语义；
-  - 不修改既有 `tests/limet-reconnect-browser-test.mjs` 或 `~/.limpet-dev/settings.json`；
+  - 不修改既有 `tests/limet-reconnect-browser-test.mjs`，不更改共享开发 home `~/.limpet-dev/settings.json`；
   - 保留既有 [Spec 004](004-2026-11-23-multi-view-session.md) 多视图、[Spec 005](005-2026-11-23-heartbeat-auto-reconnect-and-systemd.md) 心跳重连与终态分流、[Spec 007](007-2026-11-26-web-ui-pwa-and-lock-width.md) 锁宽、[Spec 008](008-2026-11-28-xtermjs-webgl-frontend.md) xterm.js FIFO 保序、[Spec 009](009-2026-11-28-configurable-scrollback.md) 可配回滚、[Spec 010](010-2026-11-28-workspace-grouping-and-preset-launch.md) 分组排序、[Spec 012](012-2026-11-30-harness-status-and-attention-indicators.md) 状态感知、[Spec 014](014-2026-12-01-canvas-touch-selection.md) 画布触控选区及 [Spec 015](015-2026-12-01-resizable-sidebar-and-icon-rail.md) 侧栏调宽与全部桌面/移动端测试契约（含 `S1–S10`）。
 - 代码实况基线（编写与核对）：
-  - `web/src/App.vue` 当前以 `<TerminalView v-if="activeId" :key="activeId">` 挂载单一终端，每次切换会话或返回会话列表（`back()` / `popstate`）均会销毁 `TerminalView` 并关闭其 WebSocket，切回时只能重建终端并重新回放快照；
-  - `web/src/components/TerminalView.vue` 当前包含静态 DOM `id`（`quick-switch`、`terminal-tools`、`terminal-scrollback`、`scrollback-hint`、`scrollback-error`、`terminal-draft`）、全局事件监听（`document` 捕获 `keydown`、`window.visualViewport`、`online`、`visibilitychange`）、各自持有的 `fontSize` / `lockPreference` 偏好状态，以及 Spec 015 建立的 `fitPaused()` 与 `Connection.reportedSize` 去重机制；
-  - 项目当前依赖 `@xterm/addon-webgl@0.19.0` 的 `dispose()` 会移除其 canvas 并恢复 xterm 内置 DOM 渲染器，但不会主动调用 `WEBGL_lose_context.loseContext()` 归还 GPU 上下文；
-  - `web/src/sessions.ts` 通过 `endSession(id)` 统一收口会话结束（全局 `/api/ws/events` 的 `session_ended`/`snapshot`、`/api/term` 差集与侧栏关闭），并通过 `authExpired` 表达全局 Access 登录态失效；
-  - `server/workerapp.go` 与 `server/bridge.go` 已原生支持单 worker 多并发 viewer、20s ping/pong 心跳及 8 MiB / 5s 慢消费者背压丢弃（`4001`/`4002`）。
+  - `web/src/App.vue` 当前以 `<TerminalView v-if="activeId" :key="activeId">` 挂载单一终端，每次切换会话或返回列表（`back()` / `popstate`）都会销毁 `TerminalView` 并关闭 WebSocket，历史栈采用「列表进 A `pushState`，A→B `replaceState`」；
+  - `web/src/components/TerminalView.vue` 当前包含静态 DOM `id`（`quick-switch`、`terminal-tools`、`terminal-scrollback`、`scrollback-hint`、`scrollback-error`、`terminal-draft`）、全局事件监听（`document` 捕获 `keydown`、`window.visualViewport`、`online`、`visibilitychange`）、组件级 `fontSize` / `lockPreference` 偏好与看门狗（当前仅判 `status === 'connected'`，且 `lastMsgAt` 自 `onopen` 开始计时），以及 Spec 015 建立的 `fitPaused()` 与 `Connection.reportedSize` 去重机制；
+  - `@xterm/xterm@6.0.0` 的 `Viewport` 真值为 `terminal.buffer.active.viewportY`（`ydisp`）而非 `.xterm-viewport.scrollTop`；`CoreBrowserTerminal` 启用鼠标跟踪时会在 `document` 注册 `mousemove`/`mouseup`（经 `onBinary` 或 `onData` 发送），`CompositionHelper` 存在延迟 IME 提交；
+  - `@xterm/addon-webgl@0.19.0` 的 `dispose()` 会清理监听器、移除其 canvas 并恢复内置 DOM 渲染器，但不会调用 `WEBGL_lose_context.loseContext()`；
+  - `web/src/sessions.ts` 通过 `endSession(id)` 统一收口会话结束并维护 `authExpired`；`server/workerapp.go` 经 `isTerminalReportOnly` 豁免纯终端查询报告的尺寸与活动更新，而普通鼠标/文本输入会按对应 viewer 申报尺寸调整共享 PTY；`server/settings.go` 的 `PUT /api/settings` 会原子写入 `settings.json` 并向同一 `LIMPET_HOME` 下所有在线 worker 广播新回滚配置。
 
 ## 目标
 
-让浏览器标签页内最多同时保活 `6` 个最近使用过的终端会话实例（LRU 池）：在会话之间切换、或「返回会话列表」后再点回最近会话时，无需重连 WebSocket、无需重建 xterm 实例、无需重复回放历史，实现秒切秒连并保留原滚动位置。
+让浏览器标签页内最多同时保活 `6` 个最近使用过的终端会话实例（LRU 池）：在会话之间切换、或「返回会话列表」后再点回最近会话时，无需重连 WebSocket、无需重建 xterm 实例、无需重复回放历史，实现秒切秒连并保留原滚动位置与可见内容。
 
-## 一、LRU 保活池模型与生命周期契约
+## 一、槽位生命周期与统一收口
 
-### 1.1 容量与统一策略
+### 1.1 槽位模型、稳定挂载序与导航共用入口
 
-- **统一定容 `TERMINAL_POOL_CAPACITY = 6`**：桌面端（`>= 64rem`）与移动端（`< 64rem`）均使用固定上限 `6`，不区分端别、不增加用户配置开关。
-- **作用域**：单浏览器标签页内存态（页面刷新或重载后从空池重新积累）。
+- **统一定容 `TERMINAL_POOL_CAPACITY = 6`**：桌面端（`>= 64rem`）与移动端（`< 64rem`）统一上限 `6`，单标签页内存态（刷新/重载后重新积累）。
+- **槽位字段与稳定挂载序**：每个池内槽位保存不可变 `id`、创建/命中时捕获的 `initialName` 与单一终态标记 `ended: boolean`（初始 `false`）。池在 DOM 中的渲染顺序保持稳定——新会话仅在尾部追加挂载，被淘汰会话原地移除，**严禁**因命中提升 MRU 而重排既有 DOM 节点顺序。
+- **独立 LRU 活跃序与历史导航共用入口**：
+  - `open()` 与 `onPopState()` 共用同一套槽位激活、入池与离场收口逻辑；浏览器历史栈写入仍仅由 `open()` 负责（列表进 A `pushState`，A→B `replaceState`）；`open()` 显式调用 `store.markSeen(id)`，`popstate` 沿用 `activeId` 同步 watcher 驱动 `store.syncFocus()`；
+  - **命中池内会话**：保持现有 DOM 与 WebSocket 不变（`0` 新建 WS），仅更新 `slot.initialName`（若有新值）并将该槽位升至 MRU；
+  - **接入池外会话**：若当前池已达 `6` 个，先淘汰 LRU 队尾条目（卸载其 `TerminalView`、关闭 WS、释放资源；**仅因 LRU 淘汰不得误清未读计数**），再于挂载列表尾部追加新槽位并设为 MRU；
+  - **返回列表与前进/后退边界**：`back()` 或 `popstate` 无 `limpetSession` 时清空 `activeId`，原可保活会话留在池内 MRU 位置；`popstate` 携带已不在池中的历史会话时走常规新入池接入，若该会话在后台已结束则按标准终态收敛、绝不残留死槽在后台。
 
-### 1.2 稳定挂载序与 LRU 活跃序分离（核心不变量）
+### 1.2 两级统一终态收口与连接活性截止
 
-- **稳定渲染顺序**：池内条目在 DOM 树中的渲染顺序必须保持稳定——新会话仅在尾部追加挂载，被淘汰会话原地移除，**严禁**在每次切换活跃会话时重排既有 DOM 节点顺序（避免浏览器在节点移动 / `insertBefore` 时重置滚动容器的 `scrollTop`/`scrollLeft`）。
-- **独立 LRU 活跃序**：单独维护最近使用顺序（MRU → LRU）：
-  - **打开已在池内的会话**（点击侧栏、快速切换、或经 `popstate` 切回）：保持其现有 DOM 与 WebSocket 实例不变（`0` 新建 WS 连接），仅将其在 LRU 顺序中移至 MRU，并切换为当前活跃项；
-  - **打开不在池内的会话**：若当前池已达上限 `6`，先淘汰最久未用（LRU）的 1 个条目（卸载对应 `TerminalView`、关闭其 WebSocket、释放 xterm 与资源），再于挂载列表尾部追加该新会话并置为 MRU；
-  - **返回会话列表**（点击「返回」、快速切换「返回会话列表」或 `popstate` 无 `limpetSession`）：清空 `activeId` 回到列表，原存活会话**保留在池内并保持 MRU 位置**，之后再次点开秒连不断开；
-  - **浏览器前进/后退（`popstate`）**：当 `popstate` 携带 `limpetSession` 时，必须走与 `open()` 一致的池入池/激活语义，不得出现 `activeId` 已切换但对应会话未在池中挂载的空白画面；若历史条目对应的会话在后台期间已结束（不再存在于会话列表中），仍按标准流程接入或由 `endSession` / `1000` 自然呈现或收口。
+为统一覆盖并发终态时序、后台握手卡死、在途核对与全局鉴权失效，采用以下两条单一出口契约：
 
-### 1.3 即时淘汰与终态收敛规则
+1. **全局会话结束（`endSession(id)`）与活跃尾输出分离**：
+   - `endSession(id)` 触发时，若 `id` 为**后台**槽位，立即从保活池中移出并卸载释放；
+   - 若 `id` 为**当前活跃**槽位，仅置 `slot.ended = true` 并保持前台挂载，让活跃 `TerminalView` 继续排空 worker 缓冲队列尾部字节并走完 WS `1000` 或 `S8` 核对（兼容 `S6`–`S8`）；用户一旦离开该槽位（切向其他会话或返回列表），因 `slot.ended === true` 立即将该槽位从池中移出（彻底避免 `session_ended` 早于 WS `1000` 到达时残留死槽）。
+   - 同一槽位的全局结束、`evict` 与离场淘汰操作保持**幂等**，且按槽位实例/连接代次匹配，迟到的旧淘汰请求不得误删同 ID 新建槽位。
+2. **连接期统一活性截止与单一生死出口**：
+   - 每次 `connect()` 从发起建连起记录 `startedAt`：
+     - **握手期（尚未收到 `ready` 前）**：适用 `60s` 总截止时间（`Date.now() - startedAt > 60_000`）；**未 `ready` 前收到的 `ping` 仅维持连接不延长握手总截止**（防止卡死在 WS 升级前或只发 `ping` 不发 `ready`）；
+     - **已就绪（`status === 'connected'`）**：沿用 Spec 005 的 `60s` 无声心跳超时（`Date.now() - lastMsgAt > 60_000`）。
+   - **单一生死出口（按 `active` 分流）**：任何 `onclose`、握手/心跳超时或致命错误统一检查当前 `props.active`：
+     - **后台（`!props.active`）**：**严禁**发起 `/api/term` `checkSession()` 核对或启动退避重连，直接清理当前连接并发出 `evict` 请求立即移出保活池（若关闭码为 `1000`，顺带触发一次静默列表刷新）；
+     - **前台（`props.active`）**：保留既有 `S2`–`S9` 异常断线核对、退避重连与终态展示。
+   - **离场撤销非可保活态**：离开会话（`active: true -> false`）时，若本实例处于 `ended`、`error`、`authExpired` 或 `reconnecting`（含前台断线后 `checkSession()` 仍在途），立即递增连接代次 `gen`、撤销退避定时器、丢弃在途 `checkSession()` 返回结果、清理连接并发出 `evict`；所有异步恢复路径（`checkSession()` 返回、`reconnectTimer`、`reconnectNow()`）均必须复查连接代次与当前 `props.active`。首次 `connecting` 状态允许暂留后台，若随后握手失败或超过 `60s` 握手总截止则经上述后台统一出口淘汰。
+3. **全局 `authExpired` 边界（兼容 `S4`）**：
+   - 当 `store.authExpired` 变为 `true` 时，壳层立即清退池中所有**非活跃**槽位，并在后续 `authExpired` 为真期间（含经历史导航切往其他会话时）不再在后台保留任何非活跃槽位；
+   - 当前活跃会话保留原有画面与既有异常断线 `/api/term` 核对路径，确保最终转入 `'authExpired'` 并呈现「刷新页面」（兼容 `S4`）；当 `props.authExpired` 为真时，`reconnectNow()`（`online`/`visibilitychange`）与看门狗不得抢跑重连销毁旧终端，核对完成进入 `'authExpired'` 后禁止一切再拨号。
 
-为避免已结束、已失联或鉴权失效的后台实例空占 `6` 个保活槽位，或在锁屏/网络恢复时引发并发重连风暴，必须遵守以下即时淘汰规则：
+## 二、DOM 隐藏、布局分层与多实例隔离
 
-1. **后台会话结束**：非活跃会话通过全局 `endSession(id)`（`/api/ws/events` 收到 `session_ended` / `snapshot` 缺席、`/api/term` 列表差集或侧栏「关闭会话」完成）或自身 WebSocket 收到关闭码 `1000` 结束时，**立即从保活池中移除并卸载释放**；
-2. **活跃会话结束**：当前正在观看的会话结束时（`1000`、Shell `exit`、列表关闭或 worker 被杀），**保留**其在当前画面展示「会话已结束」与最终输出（与 `S6`、`S7`、`S8` 一致）；当用户离开该会话（切换到其他会话或返回会话列表）时，**立即将其从保活池移除**；
-3. **后台异常断线 / 无声超时 / 致命错误**：非活跃会话在后台发生非 `1000` 断线（如 `1006`、`1011`、`4001`、`4002`）、看门狗判定超过 `60s` 无消息、或进入 `error` 态时，**严禁**在后台发起 `/api/term` 核对（`checkSession()`）或退避重连循环，而是直接向壳层发出淘汰请求，立即从保活池移除并销毁资源；后续用户再次点击该会话时，按正常新入池会话重新建连接入；
-4. **离开非可保活态会话**：用户离开当前会话（切换到另一会话或返回列表）时，若刚离开的会话处于 `ended`、`error`、`authExpired` 或 `reconnecting` 状态，**立即将其移出保活池**（处于 `connecting` 首次握手中的会话允许暂留池中等待完成；若其在后台握手失败或超时，将触发规则 3 自动移出）；
-5. **全局登录失效（`authExpired`）**：当 `store.authExpired` 变为 `true` 时，立即移出池中所有**非活跃**保活会话；保持当前活跃会话（若有）留在页面上继续完成核对并展示「登录已失效」与「刷新页面」按钮（兼容 `S4`）。
+### 2.1 `.terminal-stage` 网格定位、隐式隐藏与视口适配
 
-## 二、DOM 隐藏、布局分层与滚动位保持
-
-### 2.1 `.terminal-stage` 容器与视口适配
-
-- 在 `.limpet-layout` 内引入专用右栏舞台容器 `.terminal-stage` 统一承载所有保活 `<TerminalView>` 实例（以及桌面端无活跃会话时的空态占位 `<main>`），避免多个 `<TerminalView>` 直接成为 `.limpet-layout` 的隐式网格行而破坏 `h-dvh` 高度约束。
-- **隐藏策略（非卸载、非 `display: none`）**：
-  - 不使用 Vue `<KeepAlive>`（其会卸载并重建 DOM 节点，导致浏览器清零原生滚动条 `scrollTop`）；
-  - 不使用 `display: none`（销毁布局盒同样会导致 `scrollTop` 丢失与 xterm 尺寸塌缩）；
-  - 非活跃 `<TerminalView>` 在 `.terminal-stage` 内叠放于底层，以 `visibility: hidden` + `pointer-events: none` + `z-index` 隐藏，同时在宿主元素上设置 `inert`、`aria-hidden="true"`、`data-terminal-active="true" | "false"` 与 `data-session-id`：
-    - 浏览器原生保留 `.xterm-viewport` 与 `.terminal-frame`（锁宽及粗指针模式）的 `scrollTop`/`scrollLeft`；
-    - 无障碍树与常规 DOM 交互（`getByRole`、Tab 导航、点击与 `S1–S10` 断言）在任何时刻至多只能看到 **1 个**可见 `<main>` 与 **1 套**活跃终端控件。
-- **桌面端与移动端无活跃会话（`!activeId`）布局隔离**：
-  - **移动端 / 窄屏（`< 64rem`）**：当 `!activeId` 时，`.terminal-stage` 脱离网格流退居 `<SessionList>` 之下且 `visibility: hidden; pointer-events: none` 不可交互（同时保持自身宽高与内部滚动盒尺寸不塌缩），确保 `<SessionList>` 完整占据 `100dvh` 不被挤压或遮挡；当 `activeId` 存在时，`.terminal-stage` 占满单栏网格，`<SessionList>` 保持隐藏；
-  - **桌面端（`>= 64rem`）**：`.terminal-stage` 始终位于右侧网格列；当 `!activeId` 时展示空态占位 `<main>`（「选择会话以打开终端」+ 非 `authExpired` 下的「新建会话」按钮），当 `activeId` 存在时激活对应 `<TerminalView>`；
-  - **样式层与软键盘尺寸**：严格遵守 Tailwind v4 `@layer` 级联顺序，不得让无层 CSS 覆盖 `hidden` / `@media (min-width: 64rem)` 规则；`<main class="terminal-page">` 在 `.terminal-stage` 内通过 `inset-inline: 0; top: 0` 贴顶铺开（不设置与 `:style="{ height: viewportHeight }"` 冲突的 `bottom: 0`），确保移动端 `visualViewport` 软键盘高度缩窄与 `marginTop` 适配无回归。
+- **舞台容器与布局包含块**：
+  - `.limpet-layout` 保持单栏 `h-dvh` 网格、`64rem` 起切双列；不给 `SessionList` 自身施加无层 `display` 规则，保留 `App.vue` 上 Tailwind v4 `hidden lg:flex` 的响应式切换；
+  - 右侧新增单一 `.terminal-stage` 容器统一承载所有保活 `<TerminalView>`（以及桌面端 `!activeId` 时的空态占位 `<main>`），具备确定的定位包含块与铺满高度：
+    - **桌面端（`>= 64rem`）**：`.terminal-stage` 始终占据右栏网格列；`!activeId` 时渲染空态占位 `<main>`（「选择会话以打开终端」+ 非 `authExpired` 下的「新建会话」按钮）；
+    - **移动端（`< 64rem`）**：`activeId` 存在时 `.terminal-stage` 占满单栏网格；`!activeId` 时 `.terminal-stage` 脱离网格流退居 `<SessionList>` 之下（同尺寸定位覆盖、`visibility: hidden`、`pointer-events: none`），使 `<SessionList>` 独占网格行占满 `100dvh` 无挤压、无点击拦截，同时保证池内所有终端布局盒与内部滚动尺寸不塌缩。
+- **非卸载隐藏与无障碍隔离**：
+  - 不使用 Vue `<KeepAlive>` 与 `display: none`；
+  - 每个 `<TerminalView>` 根节点 `<main class="terminal-page">` 在 `.terminal-stage` 内以 `position: absolute; inset-inline: 0; top: 0`（**不设置**与 `:style="{ height: viewportHeight }"` 冲突的 `bottom: 0`）定位，保留移动端 `visualViewport` 软键盘高度缩窄与 `marginTop` 偏移、外层 `.terminal-frame` 滚动与桌面锁宽 `.terminal-pan` 行为；
+  - 非活跃实例设置 `visibility: hidden`、`pointer-events: none`、底层 `z-index`、宿主 `inert`、`aria-hidden="true"`、`data-terminal-active="true" | "false"` 与 `data-session-id`：宿主 `inert` 同步封住自带 `pointer-events: auto` 的画布手柄，确保辅助技术与 `S1–S10` 选择器在任何时刻至多见 `1` 个可见活跃 `<main>`。
 
 ### 2.2 多实例 DOM `id` 隔离与元数据保鲜
 
-- `TerminalView.vue` 内所有原本静态写死的 `id` 与关联属性（`quick-switch`、`terminal-tools`、`terminal-scrollback`、`scrollback-hint`、`scrollback-error`、`terminal-draft` 及对应 `for` / `popovertarget` / `aria-describedby`）必须全部改为组件实例级 `useId()` 生成的唯一 ID，保证同时挂载最多 6 个实例时页面零重复 `id`。
-- 池中每个 `<TerminalView>` 实例必须持续绑定响应式最新 `sessionName` 与 `activeHarness`：当后台会话在侧栏被重命名或状态更新时，切回该会话顶栏立即显示最新名称与对应快捷键兼容语义。
+- `TerminalView.vue` 内所有静态 DOM `id` 及对应 `for` / `popovertarget` / `aria-describedby`（`quick-switch`、`terminal-tools`、`terminal-scrollback`、`scrollback-hint`、`scrollback-error`、`terminal-draft`）必须使用组件实例级 `useId()`（或单前缀派生）生成唯一 ID，保证池内至多 6 个实例并存时页面零重复 `id`。
+- 每个保活实例持续接收响应式的 `sessionName`（缺失时回退槽位 `initialName`）与 `activeHarness`，后台期间重命名或状态变更后切回立即生效；`resolvedTheme` 保持全局响应式联动，后台与晚到 `ready` 均套用最新主题。
 
-## 三、单 WebGL 上下文配额防护
+## 三、单 WebGL 上下文持有与释放契约
 
-- **全页最多 1 个活跃 WebGL 上下文**：只有当前处于活跃状态（`active === true`）且硬件加速探测为 `'webgl'` 的终端实例才允许持有 `WebglAddon`。
-- **失活即释放（`active: true -> false`）**：
-  1. 先记录当前终端 `.xterm-screen` 下的 `<canvas>` 列表；
-  2. 调用 `webgl.dispose()` 使 xterm.js 切回内置 DOM 渲染器（终端缓冲区、历史滚动、WS 连接全部保持原样，不依赖 xterm 私有内部属性）；
-  3. 对失活前记录的 canvas 调用 `getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext()`，立即同步归还浏览器 WebGL 上下文槽位，防止 Safari / 移动端多页配额耗尽。
-- **激活恢复（`active: false -> true`）**：在切回激活后（DOM 更新完成），若当前支持 WebGL、终端已建立且处于正常渲染状态（非 `ended`/`error`/`authExpired`），重新创建并加载 `WebglAddon`（附带既有 `onContextLoss` 仅清理自身引用并安全回退 DOM）。
-- **后台就绪不抢占**：若会话在后台期间（`active === false`）收到 `ready` 并执行 `openTerminal()`，此时不得挂载 `WebglAddon`；待后续该会话激活时再挂载。
+- **应用侧不变量**：同页同一时刻至多只有 **`1` 个**持有终端 `WebglAddon` 渲染器的实例（仅归当前活跃终端所有）。
+- **精确捕获与五路统一释放**：
+  - 挂载 `WebglAddon` 前后比对 `.xterm-screen` 内新增 `<canvas>`，并在 `loadAddon` 成功后立即记录该 addon 对应的 `{ addon, gl }`（绝不对未绑定或 2D 的 canvas 探测调用 `getContext('webgl2')`）；
+  - 由单一释放入口按 addon 身份匹配统一负责全部 5 条路径：**失活（`active: true -> false`）**、**`disposeConnection()`**、**`onBeforeUnmount()`**、**加载异常回滚**与**自然 `onContextLoss`**；
+  - 释放动作：先核对并清除当前连接持有引用（避免旧回调误清后续新 addon）→ 调用 `addon.dispose()`（摘除监听器、移除 canvas、恢复 xterm 内置 DOM 渲染）→ 若已捕获的 `gl` 支持 `WEBGL_lose_context` 且 `!gl.isContextLost()`，调用 `loseContext()` 使旧上下文同步进入 `lost` 状态。
+- **交接与回退**：
+  - 切会话时先由失活路径同步释放旧实例 WebGL，再由激活路径在 DOM 更新后（`flush: 'post'`）复核当前仍活跃、连接代次有效且未进入重建后，按需挂载新 `WebglAddon`；后台收到 `ready` 不挂 WebGL；加载失败静默回退 DOM 渲染且终端功能不受影响。
+- **未核实运行时边界**：GPU 进程底层显存实际回收时机、Safari 多标签页/系统级 WebGL 配额及极端 context 创建失败后的恢复行为，须通过浏览器专项实测验证，不在文档中作超证据保证。
 
-## 四、后台静默隔离与切回对账
+## 四、后台输入封锁、静默隔离与单一激活对账流水线
 
-### 4.1 复用并扩展 `fitPaused()` 契约
+### 4.1 后台用户输入封锁与原生选区/协议清理
 
-- 将 `TerminalView.vue` 内的 `fitPaused()` 统一定义为：
-  `Boolean(pinching) || props.sidebarResizing || !props.active`
-- **后台静默行为（`active === false`）**：
-  - **零 PTY `resize` 风暴**：`ResizeObserver` 跳过布局读写与拟合计算（非锁宽时仅置 `pendingFit = true`）；无论是侧边栏自由拖拽（Spec 015）、浏览器窗口缩放、移动端软键盘弹收，还是后台会话刚收到 `ready`，后台会话均不得向 worker 发送任何非零 `resize` 帧，避免后台实例误改多视图共享的 PTY 尺寸；
-  - **持续消费与保活**：后台实例继续消费 WS 二进制输出喂入本地 `terminal.write()`、按协议应答 `{"type":"pong"}`（避免触发 `4001` 慢消费或 `4002` 心跳超时），并保留既有自动终端查询应答；
-  - **暂停后台外层滚动 DOM 写入**：`onWriteParsed` 在 `!active` 时跳过 `followOuter()` 对 DOM 几何与 `scrollTop` 的读写，但保留 `following` 内部标志状态（原本贴底的会话在切回时继续跟随到底部，原本上翻查看历史的会话切回时停在原处）。
+- **输入闸门（`props.active`）**：
+  - 所有用户输入通道（`sendUserInput()`、`terminal.onBinary`、`terminal.onData` 的按键/粘性 Ctrl/鼠标/IME 延迟提交）必须检查 `props.active === true`，后台实例**严禁**向 PTY 发送任何用户输入或鼠标事件（阻止 `document` 级鼠标跟踪监听与桌面 `CompositionHelper` 延迟提交跨会话写入后台 PTY 或误抢共享 PTY 尺寸）；
+  - **后台自动查询报告白名单**：`props.active === false` 时，`terminal.onData` 仅当整段载荷完全由标准终端自动查询响应构成时放行（判定规则与 `server/workerapp.go` 的 `isTerminalReportOnly` 对齐：放行 DA/DSR/CPR/DECRQM/OSC 颜色/DCS/APC 等自动回复，明确拦截普通文本、IME 提交与 SGR/X10 鼠标报告）；
+- **原生选区与即时清理**：失活时除清空 Limpet 自有 `canvas?.clear()` 外，同步调用 `term.value?.clearSelection()` 收掉 xterm 原生文档级选区拖拽状态。
 
-### 4.2 全局监听屏蔽与失活瞬态清理
+### 4.2 后台静默隔离与失活瞬态清理
 
-- **全局事件隔离**：
-  - `document` 捕获阶段 `keydown`（`selectionEscape`）：仅在 `active === true` 时响应；
-  - `window.visualViewport` 的 `resize` / `scroll`（`syncViewport`）：仅在 `active === true` 时更新视口高度与触发 `fit`；
-  - `online` / `visibilitychange`（`reconnectNow`）：仅在 `active === true` 且处于允许重连态时执行。
-- **失活瞬态清理（`active: true -> false`）**：
-  - 立即收起本实例内处于打开状态的 `quick-switch` 或 `terminal-tools` popover（防止 `:root:has(.terminal-popover:popover-open)` 隐藏新活跃会话的选区工具栏，或旧 popover 跨会话悬停）；
-  - 若当前 `document.activeElement` 位于本实例宿主 DOM 内，执行失焦（`blur()`）；
-  - 清除画布选区（`canvas?.clear()`）、取消触摸手势（`touch?.cancel()`）、结束双指缩放（`endPinch(false)`）、清除复制提示、重置实时输入镜像与粘性 Ctrl 状态，并取消尚未执行的 `fitFrame` / `fitTimer`；
-  - 在 `openTerminal()` 末尾的桌面自动聚焦逻辑中增加 `props.active` 守卫，防止后台晚到的 `ready` 抢走当前活跃输入焦点；
-  - 按 §1.3 规则 4 检查：若失活时本实例状态为 `ended`、`error`、`authExpired` 或 `reconnecting`，立即通知壳层从保活池中淘汰。
+- **复用并扩展 `fitPaused()`**：`fitPaused() = Boolean(pinching) || props.sidebarResizing || !props.active`。
+  - 非活跃期间：`ResizeObserver` 跳过布局读写，非锁宽时置 `pendingFit = true`；后台 `onWriteParsed` 与外层 `scroll` 监听跳过对 `following` 重算、`followOuter()` 与 `syncRail()` 的 DOM 读写；
+  - **取消待执行 fit 时保留需求**：失活时取消已排队的 `followFrame`，并取消待执行 `fitFrame` / `fitTimer`，但**必须保留 `pendingFit = true`**（不得清除挂起需求）；
+  - 全局 `selectionEscape`、`syncViewport`、`reconnectNow` 及 `openTerminal()` 末尾自动聚焦均增加 `props.active` 守卫。
+- **失活瞬态清理**：收起本实例打开中的 `quick-switch` / `terminal-tools` popover（避免 `:root:has(.terminal-popover:popover-open)` 隐藏新会话选区工具栏）、若焦点在本实例内部则 `blur()`、结束双指缩放（`endPinch(false)`）、取消触摸手势、清除复制提示、重置实时输入镜像与粘性 Ctrl。
 
-### 4.3 切回激活对账（`active: false -> true`）
+### 4.3 单一激活与偏好对账流水线
 
-当用户切回一个已保活的会话且 DOM 已切换为激活态（`flush: 'post'`）后，按以下顺序对账：
+为消除后台保存回包晚于切换、多次重建与旧布局读数竞态，切回激活与活跃态设置变更统一收敛到同一条对账流水线：
 
-1. **立即活性检查**：执行一次 `checkLiveness()`；若后台期间已超过 `60s` 未收到任何消息，立即淘汰或按规则重连，不干等 1 秒看门狗周期；
-2. **后台全局偏好同步**：
-   - `scrollback`：若 `connection.scrollback !== props.scrollback`（且当前非 `ended`/`authExpired`），使用最新 `props.scrollback` 重新建连加载；
-   - `lockWidth`：重新读取 `localStorage` 中的 `limpet.lock-width`；若支持锁宽且目标状态与当前 `lockedWidth` 不一致且处于 `connected`，同步 `lockPreference` 并重新建连应用；
-   - `fontSize`：重新读取 `localStorage` 中的 `limpet.font-size`（缺失时取当前响应式默认字号）；若与当前实例 `fontSize` 不同，原地调用 `applyFontSize()` 并标记 `pendingFit = true`（不断连 WS）；
-3. **恢复硬件渲染与视口**：挂载 `WebglAddon`（按 §三 规则）并执行 `syncViewport()`；
-4. **布局与滚动对账**：
-   - 非锁宽模式：当存在 `pendingFit`（或视口/字号变化）时，经当前连接的 FIFO 写入屏障（`terminal.write('', callback)`）执行一次 `fitLayout()` 与 `reportResize()`（借助 `reportedSize` 去重契约：当前尺寸未变发 `0` 帧、尺寸变化仅发 `1` 帧）；粗指针下调用 `followOuter(false)`，在不破坏历史回看位置的前提下对贴底会话滚至最新底端；
-   - 锁宽模式：若布局宽度变化，刷新 `host.style.width`、`horizontalRange`、`syncRail()`，并调用 `followOuter(false)`；
-5. **焦点恢复**：在桌面细指针下按既有焦点守卫（非输入条/composer/dialog/popover/分隔条）将焦点恢复到 `term.focus()`。
+- **设置保存唯一真相**：后台实例上完成的 `submitScrollback()` 仅更新表单反馈与响应式 `store.scrollback`，**绝不在后台直接触发 `connect()`**；`connect()` 统一先 `await props.loadScrollback()` 并以 `store` 最新值为准，不再允许传入过期 `confirmedScrollback` 覆盖最新设置。
+- **统一对账步骤（`active: false -> true` 且 `flush: 'post'`，以及活跃期 `props.scrollback` 变化）**：
+  1. **活性初检**：立即执行 `checkLiveness()`；若已超时则直接转前台重连并终止本轮后续步骤；
+  2. **一次性快照目标偏好**：同时读取最新 `props.scrollback`、`localStorage['limpet.lock-width']` 与 `localStorage['limpet.font-size']`（缺省时按当前响应式默认字号 `matchMedia('(min-width: 768px)').matches ? 13 : 11`）；
+  3. **单一重建判定**：若 `connection.scrollback !== targetScrollback` 或（`supportsLockWidth === true && lockedWidth !== targetLockWidth`），同步 `lockPreference` 后仅发起 **1 次** `connect()` 并立即结束本轮（不再对即将销毁的旧 xterm 挂载 WebGL、fit 或聚焦）；若尚未收到 `ready`（`supportsLockWidth === null`），先同步 `lockPreference`，并在 `openTerminal()` 确定 `supportsLockWidth` 后复核一次，若与握手申报不一致再按需重建；
+  4. **原地对账（无需重建时）**：
+     - 若字号变化则原地 `applyFontSize()` 并置 `pendingFit = true`（不断连）；
+     - 挂载 `WebglAddon` 并调用 `syncViewport()`；
+     - **等待下一个 `nextTick` 让视口高度与 `marginTop` 样式落入 DOM 后**再执行布局测量：
+       - **非锁宽**：当 `current.pendingFit || current.reportedSize === null` 时，**在非暂停前提下**由 `scheduleFit(current, true) → FIFO` 写入屏障执行一次 `fitLayout()` 与 `reportResize()`（保留旧 worker 缺失 `remoteSize` 时回放前那次仅本地初始 fit；确保后台 `ready` 的延后首报发 `1` 帧、已申报同尺寸发 `0` 帧、尺寸变化发 `1` 帧、锁宽发 `0` 帧非零申报，`0×0` 握手另计）；仅在真正完成 fit 时清零 `pendingFit`；粗指针下在最终 fit 完成后执行 `followOuter(false)`；
+       - **锁宽**：刷新 `host.style.width`、`horizontalRange`、`syncRail()` 与 `followOuter(false)`；
+  5. **焦点恢复**：桌面细指针下按既有焦点守卫恢复 `term.focus()`。
 
-## 五、非目标
+## 五、非目标与已知边界
 
-- 修改 Go 后端（`server/`、`go.mod`、`go.sum`）或新增/变更任何 HTTP / WebSocket 协议帧；
-- 改变侧边栏 `session.attached` 绿点语义（保活会话持续在线连接，绿点维持既有含义）；
-- 提供保活数量用户设置项，或跨页面刷新持久化保活终端内容；
+- 修改 Go 后端（`server/`、`go.mod`、`go.sum`）或任何 HTTP/WS 协议；
+- 改变侧边栏 `session.attached` 绿点语义（保活会话持续在线连接）；
+- 改变 Spec 004 多端并发 viewer 下自动终端查询可能多份回复的既有边界；
+- 新增保活数量 UI 配置，或跨页面刷新持久化保活终端内容；
 - 为后台保活会话提供后台自动退避重连；
-- 修改 `tests/limet-reconnect-browser-test.mjs` 或未获明确指示执行 `git push` / `./deploy/install.sh`。
+- `visibility: hidden` 下 xterm 内部 `RenderService` 依赖 `IntersectionObserver.isIntersecting` 仍可能继续执行 DOM 渲染，多会话持续高输出下的资源开销边界以专项实测观察为准。
 
 ## 六、验收标准
 
-### 6.1 纯逻辑单元测试（`web/tests/terminal-pool.test.mjs`）
+### 6.1 纯逻辑单元测试（`npm --prefix web test`）
 
-1. `npm --prefix web test` 全部通过（含新增 `terminal-pool.test.mjs`），覆盖：
-   - `TERMINAL_POOL_CAPACITY === 6`；
-   - 连续打开 6 个会话全数保留且 `mounted` 保持插入顺序；打开已有会话不重排 `mounted`、仅更新 LRU 顺序；
-   - 打开第 7 个会话时精确淘汰最久未用（LRU）的那个会话并返回被淘汰 ID，其余 5 个原有 `mounted` 相对顺序不变；
-   - 精确按 ID 淘汰（如后台结束/断线淘汰）、批量淘汰非活跃项（`authExpired` 保留活跃项）与空池/未命中边界。
+1. `terminal-pool.test.mjs` 覆盖：`TERMINAL_POOL_CAPACITY === 6`、稳定 `mounted` 与独立 LRU 顺序、命中升 MRU 不重排 `mounted`、第 7 个淘汰第 1 个且不误清未读、`slot.ended` 标记与离场移出、按实例/代次幂等淘汰、及 `authExpired` 批量清退非活跃项；
+2. `terminal-report.test.mjs` 覆盖自动终端查询报告白名单（对齐 `workerapp.go` `isTerminalReportOnly`）：放行 DA/DSR/CPR/DECRQM/OSC 颜色/DCS/APC 自动报告及多报告拼接，拦截普通文本、IME 提交与 SGR/X10 鼠标报告。
 
 ### 6.2 构建与零后端变动基线
 
-2. `server/`、`go.mod`、`go.sum` 与 `tests/limet-reconnect-browser-test.mjs` 零修改；
-3. `npm --prefix web test`、`npm --prefix web run build`（`vue-tsc -b` + `vite build`）与 `go build -tags limpet_embed -o "$PWD/.runtime/limpet-server-016" ./server` 全部通过。
+3. `server/`、`go.mod`、`go.sum`、`tests/limet-reconnect-browser-test.mjs` 与 `~/.limpet-dev/settings.json` 零修改；
+4. `npm --prefix web test`、`npm --prefix web run build`（`vue-tsc -b` + `vite build`）与 `go build -tags limpet_embed -o "$PWD/.runtime/limpet-server-016" ./server` 全部通过。
 
 ### 6.3 自动化浏览器专项验收（`LIMPET_HOME=~/.limpet-dev`）
 
-4. 使用 `$PWD/.runtime/limpet-server-016` 搭配可控 TCP 中继，在桌面（`1440×900`）与移动（`375×812`，`hasTouch: true`）视口下验证：
-   - **秒切与零重连**：创建会话 A、B；在 A 中输入标记并确认执行；切至 B 后再切回 A（经侧栏、快速切换及移动「返回会话列表」再点进），抓包统计 `/api/ws/term/{id}` 建连次数严格为每会话 `1` 次（切回 `0` 次重连）；且在 A 切走期间向 A 写入的新输出，切回 A 后立即完整可见；
-   - **移动端列表回退无遮挡**：移动视口打开会话并「返回会话列表」后，会话列表占满视口且所有交互按钮可点击，不被隐藏终端层拦截或挤压；
-   - **浏览器前进/后退（`popstate`）**：依次打开列表 → A → B → 浏览器后退回列表 → 前进回 B，页面与池中活跃会话一致，无空白屏或失联；
-   - **LRU=6 淘汰语义**：连续打开 7 个会话（1→2→3→4→5→6→7），验证前 6 个均不重连、打开第 7 个时仅关闭并销毁第 1 个会话的 WebSocket（池内保持 6 个）；若在打开第 7 个前先切回访问过第 1 个（使其升为 MRU），则第 7 个淘汰第 2 个而非第 1 个；
-   - **滚动位置保持**：在长输出会话 A 中上翻历史（离开底部）→ 切至 B → 切回 A，验证 A 仍停留在原上翻位置；贴底会话切走期间持续产生新输出，切回后自动处于最新底部；
-   - **后台静默与无 Resize 风暴**：在 A 活跃时开启 B 后切回 A，于桌面端连续拖拽侧栏改变宽度（如 `288px -> 420px`），断言拖拽中 A、B 均发 `0` 帧非零 `resize`，松手后仅 A 发 `1` 帧、后台 B 仍发 `0` 帧；切回 B 时 B 仅对账发 `1` 帧（若 B 当前与之前尺寸未变则发 `0` 帧）；
-   - **单 WebGL 上下文配额**：在启用 WebGL 的浏览器环境下依次打开多个保活会话，验证同一时刻全页处于活跃状态的 WebGL2 上下文数量 `<= 1`（或失活实例无未释放 WebGL2 canvas），切回旧会话后仍正常渲染且可继续输入；
-   - **多实例 DOM 隔离**：池中有多个保活会话时，全页无重复 DOM `id`；A 打开 `quick-switch` / `terminal-tools` 后直接从侧栏切到 B，A 的 popover 自动关闭且 B 选区工具栏与 `Escape` 键正常工作；
-   - **后台断线与终态收敛**：
-     - 后台会话 B 发生连接切断（中继断线）或无声超时后，B 立即被移出池（不触发后台 `/api/term` 核对或退避重连风暴），再次点开 B 才正常重连接入；
-     - 后台会话 B 在服务端被关闭 / `exit` 后，立即释放槽位（此后即使再开第 6 个新会话也不误淘汰其他存活会话）；
-     - 活跃会话 A 在前台 `exit` 保持显示「会话已结束」，切走或返回列表后立即从池中移出；
-     - 活跃会话处于 `authExpired` 时，后台池中其他非活跃会话立即释放，当前活跃会话仍保留「登录已失效」与「刷新页面」（兼容 `S4`）；
-   - **后台偏好同步**：切到 B 后修改全局 `scrollback`、切回 A 验证 A 自动应用新 `scrollback`；同理验证后台修改字号/锁宽后切回 A 的同步对账。
+5. 使用 `$PWD/.runtime/limpet-server-016` 搭配可控 TCP 中继，在桌面（`1440×900`）与移动（`375×812`，`hasTouch: true`）下以 `main[data-terminal-active="true"][data-session-id="..."]` 定位活跃终端，按 UUID 分别统计 WS 尝试/升级/关闭帧，区分全局 `/api/term` 轮询与终端断线核对，验证以下全部行为：
+   - **秒切、零重连与后台实时输出**：桌面侧栏/快速切换、移动「返回会话列表」再点进，均零新增 WS 连接且后台期间写入的输出切回立即可见；
+   - **舞台几何与命中**：在 `64rem` 两侧与移动列表态用 `getBoundingClientRect()`、`elementFromPoint()`、实际点击与 Tab 校验布局和命中无遮挡；分别以 layout viewport 缩高和 `visualViewport.height/offsetTop` 模拟验证 header、输入条、`.terminal-frame` 与锁宽 `.terminal-pan` 无回归（标注实机软键盘仍需真机复核）；
+   - **历史导航与 Spec 012 联动**：验证 `popstate` 命中池中会话零重连、LRU 未命中走一次新接入、指向后台已结束会话收敛终态无残槽；覆盖未读数、重命名与深/浅色主题后台同步；
+   - **LRU=6 淘汰语义**：连续打开 7 个会话淘汰第 1 个并关闭其 WS；访问第 1 个后再开第 7 个改淘汰第 2 个；
+   - **可见内容滚动保持**：在桌面 DOM、桌面 WebGL、移动粗指针与锁宽下分别记录顶部可见行标记、`viewportY/baseY`、外层纵横偏移与 rail 偏移；覆盖上翻历史停留原处、贴底随后台新输出保持最新底部、分数 DPR、同尺寸往返与尺寸变化；
+   - **后台输入封锁与隔离**：在 A 上按住鼠标拖动、或桌面 IME 延迟提交未完成时切至 B，按 UUID 抓帧确认隐藏会话 A 零用户鼠标/文本写入 PTY、仍可正常回 `pong` 与自动查询报告，且 B 的鼠标、键盘、选区工具栏与 `Escape` 正常；验证后台 `ready` 晚到不抢当前会话焦点，全页零重复 DOM `id`，且失活自动关闭 popover；
+   - **后台握手超时、在途核对与终态竞态**：分别卡住 WS 升级与 `ready`（只发 `ping` 不发 `ready`）验证后台 60s 截止淘汰；延迟前台 `checkSession()` 后切走，跨过旧重试窗口观察无后续核对与拨号；分别延后 `session_ended` 与 WS `1000` 覆盖两种到达顺序及中间离场，确认活跃态尾部输出完整、离场立即移除；活跃 A + 后台 B 重跑 `S4`（B 零新增终端请求、A 完成 `/api/term` 核对并展示「刷新页面」，后续历史切换不留后台槽）；
+   - **Spec 015 协同与延后首报**：后台拖拽侧栏 `0` 帧 `resize`、前台松手 `1` 帧、后台 `ready` 首次激活延后首报 `1` 帧、已申报同尺寸 `0` 帧、锁宽 `0` 非零帧（`0×0` 另计）；
+   - **WebGL 上下文实证**：页面初始化 hook `HTMLCanvasElement.prototype.getContext` 追踪所有成功创建的 GL 对象（含脱离 DOM 的 canvas），验证切会话与重连后旧对象 `isContextLost() === true`、同页非 lost 终端 WebGL2 上下文 `<= 1`，以及强制丢失或禁用扩展后可安全回退 DOM 并正常显示与输入；
+   - **偏好对账与只读保护**：在共享 `~/.limpet-dev` 中通过浏览器 fixture 拦截 `GET/PUT /api/settings` 模拟延迟回包，覆盖回包时 A 在后台与已切回两种情形，以及同时改 `lockWidth` + `scrollback` 仅触发 `1` 次重建（不污染 `~/.limpet-dev/settings.json` 与其他在线开发 worker；若需实测真实 `PUT` 落盘与 worker 广播，在独立临时 `LIMPET_HOME` 单跑并清理）。
 
 ### 6.4 既有回归与清理
 
-5. 清理专项验收会话并普通 `kill` 停服后，传入 `SERVER_BIN="$PWD/.runtime/limpet-server-016"` **原样运行** `tests/limet-reconnect-browser-test.mjs`（`S1–S10`）全部通过；
-6. 普通 `kill` 停测服并清理临时测试脚本与 `.runtime/limpet-server-016`（不触碰正式 `~/.limpet` 与历史 `.runtime/handoff-20261126-2007-limpet-post-spec007.md`）。
+6. 清理专项测试会话并普通 `kill` 停服后，传入 `SERVER_BIN="$PWD/.runtime/limpet-server-016"` **原样运行** `tests/limet-reconnect-browser-test.mjs`（`S1–S10`）全部通过；
+7. 普通 `kill` 收尾并清理临时测试脚本与 `.runtime/limpet-server-016`（不触碰正式 `~/.limpet` 与历史 `.runtime/handoff-20261126-2007-limpet-post-spec007.md`）。
