@@ -750,7 +750,8 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   const selection = current.canvas = terminalCanvasSelection(terminal, frame, screen, showCanvasOverlay)
   const touch = current.touch = terminalTouchGesture(terminal, frame, screen, selection, {
     coarse: coarsePointer,
-    ready: () => connection === current && status.value === 'connected' && !fatalError.value,
+    ready: () => connection === current && !fatalError.value &&
+      status.value !== 'connecting' && status.value !== 'reconnecting',
     beginPinch(distance) {
       pinching = { distance, size: fontSize.value, pastDeadZone: false }
       clearTimeout(pinchLabelTimer)
