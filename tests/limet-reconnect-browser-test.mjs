@@ -339,7 +339,7 @@ try {
   has('列表能识别 Access 重定向并提供刷新按钮', await page.getByRole('button', { name: '刷新页面' }).isVisible())
   mode = 'normal'
   await page.getByRole('button', { name: '刷新页面' }).click()
-  await page.getByRole('button', { name: new RegExp(testName('重连-S1')) }).waitFor({ state: 'visible' })
+  await page.locator(`li[data-session-id="${s1}"] .session-entry`).waitFor({ state: 'visible' })
   has('重新登录后刷新能恢复列表', true)
 
   // ---- S5 ----
@@ -508,14 +508,26 @@ try {
   page = desktop
   const s10 = await createSession('关闭中会话')
   await page.goto(ORIGIN)
-  const row = page.locator('li').filter({ hasText: testName('关闭中会话') })
+  const sidebar = page.getByRole('complementary', { name: '会话列表' })
+  const row = sidebar.locator(`li[data-session-id="${s10}"]`)
+  const entry = row.locator('.session-entry')
+  const menu = sidebar.locator('.action-popover:popover-open')
+  const more = (name) => row.getByRole('button', { name: `会话操作：${name}`, exact: true })
   await row.waitFor({ state: 'visible' })
-  await page.getByRole('complementary', { name: '会话列表' }).getByRole('button', { name: '新建', exact: true }).click()
+  await sidebar.getByRole('button', { name: '新建会话', exact: true }).click()
   has('创建输入框提示留空自动生成', await page.getByPlaceholder('会话名（留空自动生成）').isVisible())
   await page.getByRole('button', { name: '取消' }).click()
-  await row.locator('[title="重命名"]').click()
-  has('重命名输入框提示输入新的会话名', await page.getByPlaceholder('输入新的会话名').isVisible())
-  await page.getByRole('button', { name: '取消' }).click()
+  await row.hover()
+  await more(testName('关闭中会话')).click()
+  await menu.getByRole('button', { name: '重命名', exact: true }).click()
+  const rename = page.getByRole('dialog', { name: '重命名会话' })
+  const renameInput = rename.getByPlaceholder('输入新的会话名')
+  has('重命名输入框提示输入新的会话名', await renameInput.isVisible())
+  const renamed = testName('已重命名关闭中会话')
+  await renameInput.fill(renamed)
+  await rename.getByRole('button', { name: '确定', exact: true }).click()
+  await entry.getByText(renamed, { exact: true }).waitFor()
+  has('共享菜单重命名同步到会话行', true)
 
   const closeURL = `${ORIGIN}/api/term/${s10}/close`
   let releaseClose
@@ -526,16 +538,18 @@ try {
   }, { times: 1 })
   const closing = page.waitForRequest(closeURL, { timeout: 8000 })
   try {
-    await row.locator('[title="关闭"]').click()
+    await row.hover()
+    await more(renamed).click()
+    await menu.getByRole('button', { name: '关闭会话', exact: true }).click()
     const dialog = page.getByRole('dialog', { name: '关闭会话' })
     has('关闭确认初始焦点在取消按钮', await dialog.getByRole('button', { name: '取消' }).evaluate((el) => el === document.activeElement))
     await dialog.getByRole('button', { name: '确认关闭' }).click()
     await closing
-    has('关闭期间禁用对应会话的打开、重命名与关闭按钮',
-      await row.getByRole('button', { name: new RegExp(testName('关闭中会话')) }).isDisabled() &&
-      await row.getByRole('button', { name: '重命名' }).isDisabled() &&
-      await row.locator('[title="关闭"]').isDisabled() &&
-      await page.getByRole('button', { name: new RegExp(testName('重连-S9')) }).isEnabled())
+    const otherRow = sidebar.locator(`li[data-session-id="${s9}"]`)
+    has('关闭期间仅禁用对应会话的打开与操作入口',
+      await entry.isDisabled() && await more(renamed).isDisabled() &&
+      await otherRow.locator('.session-entry').isEnabled() &&
+      await otherRow.getByRole('button', { name: `会话操作：${testName('重连-S9')}`, exact: true }).isEnabled())
   } finally {
     releaseClose()
   }
