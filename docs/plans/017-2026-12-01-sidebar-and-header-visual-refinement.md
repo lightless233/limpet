@@ -23,14 +23,14 @@
   - **工作区行、会话行与三通道正交绘制**：
     - 移除展开态 `cwdTip`（保持 `railTip` 完整）；
     - 工作区行整行圆角 hover 高亮，左侧单折叠箭头 + 标题；细指针展开无数字、折叠右端轻显数字并在 hover/聚焦/菜单打开时原地切为 `···`（粗指针常驻可见且与数字不重叠）；
-    - 会话行移除行内「重命名」「关闭」双按钮，细指针静默态回收操作列宽度、hover/聚焦/菜单打开时右端浮现 `···`（粗指针常规流常驻可见，`closing` 禁用入口与 `···`）；
+    - 会话行移除行内「重命名」「关闭」双按钮，细指针静默态回收操作列宽度（未显示时 `opacity: 0; pointer-events: none` 不截走整行点击或起拖，保留 Tab 可达）、hover/聚焦/菜单打开时右端浮现 `···`（粗指针常规流常驻可见，`closing` 禁用入口与 `···`）；
     - **三通道分离**：左指示条独占 `::before`（覆盖未选中+有状态、选中+有状态、选中+无状态三种组合，绝不叠双左条）、排序插入线独占 `box-shadow`、扫光/呼吸独占 `.row-effect`；
   - **单一共享 `popover="auto"` 控制器与会话详情 `<dialog>`**：
-    - 单个 `<div ref="actionMenu" popover="auto">` 承载工作区菜单（完整路径 `group.key || '~'` + 复制 + 预设新建）与会话菜单（重命名、会话详情、分隔线、红色高亮「关闭会话」，浅色文字色 `#b91c1c` 达 `>= 4.5:1`），去掉 `aria-haspopup="menu"`，使用原生按钮组与 Tab；
-    - 以单一脚本处理器管理「同目标关闭（`pointerdown` 防 light-dismiss 先关后 `click` 误重开）/ 换目标直接切换」、`toggle` 同步状态与 `aria-expanded`、视口夹逼与翻转、焦点归还，并在滚动/排序激活/切 `isRail`/侧栏有效宽度变化/目标失效或 `closing` 时自动关闭；菜单动作先取稳定 ID/key 再关浮层执行；
+    - 单个 `<div :id="actionMenuId" ref="actionMenu" popover="auto">` 承载工作区菜单（完整路径 `group.key || '~'` + 复制 + 预设新建）与会话菜单（重命名、会话详情、分隔线、红色高亮「关闭会话」，浅色配深红文字与微染危险 hover/active 底色保证全态 `>= 4.5:1`），去掉 `aria-haspopup="menu"`，使用原生按钮组与 Tab；
+    - 所有 `···` 按钮以 `:popovertarget="actionMenuId"` 原生关联该浮层（避免换目标时被 light-dismiss 先关），`@click` 内 `preventDefault()` 由单一脚本处理器独占「同目标关闭 / 换目标原地切换」；`toggle` 事件按实际 `:popover-open` 状态同步目标与 `aria-expanded`；处理视口夹逼翻转、键盘打开进浮层首项与关闭焦点归还，并在滚动/排序激活/切 `isRail`/侧栏有效宽度变化/`authExpired`/移动端列表隐藏/所属组折叠/目标失效或 `closing` 时走同一关闭入口；菜单动作先取稳定 ID/key 再关浮层执行；
     - 复用 `<dialog ref="dialog">` 新增独立只读 `mode: 'details'` 分支（不落入 `create`/`rename` 表单输入框与提交），保留最后有效会话快照并在会话结束后显示「已结束」；复制助手在当前打开的 `<dialog>` 或 `popover` 容器内执行 `execCommand('copy')` 兜底，检查真实返回值并在 `finally` 清理与恢复焦点，成功才显示「已复制」；
   - **桌面直拖与移动端手柄分离**：
-    - 桌面细指针（`pointerType !== 'touch'`，主指针非 `coarse` 隐藏 `.drag-handle`）支持按住普通工作区行与非 `closing` 会话行直拖（`···` 不触发）：单手势 `window` 监测 `>= 6px` 垂直位移后激活并 `setPointerCapture`，统一 `cleanup()` 覆盖松手/`pointercancel`/`lostpointercapture`/`Escape`/`blur`/源行失效/卸载；仅在激活拖拽后拦截紧随单次指针 `click`（下一 `pointerdown` 或 `setTimeout(0)` 自动失效，不拦键盘激活）；提交前复核源行有效；
+    - 桌面细指针（`pointerType !== 'touch'`，主指针非 `coarse` 隐藏 `.drag-handle`）支持按住普通工作区行与非 `closing` 会话行直拖（`···` 不触发）：单手势 `window` 监测 `>= 6px` 垂直位移后激活并 `setPointerCapture`，统一 `cleanup()` 覆盖松手/`pointercancel`/`lostpointercapture`/`Escape`/`blur`/源行失效/卸载；点击抑制标记保留至本次匹配的指针 `click` 消费或下一次真实 `pointerdown`（若配 `setTimeout(0)` 仅从匹配的 `pointerup` 起计时，绝不从 `Escape` 取消时起计时，且不拦键盘激活）；提交前复核源行有效；
     - 主指针粗指针（`@media (pointer: coarse)`）在工作区行（非临时组）与会话行**统一最左侧**保留轻量 `⋮⋮` 手柄（`touch-action: none` 仅限于手柄，`closing` 禁用）。
 - **完成标准**：`npm --prefix web test` 与 `npm --prefix web run build` 全绿。
 
@@ -56,12 +56,12 @@
 - **验收要点**：
   - 确认 `server/`、`go.mod`、`go.sum`、`~/.limpet-dev/settings.json` 与 `~/.limpet-dev/order.json` 零修改；
   - `npm --prefix web test`、`npm --prefix web run build` 与 `go build -tags limpet_embed -o "$PWD/.runtime/limpet-server-017" ./server` 全部通过；
-  - 专项 Playwright 使用 `$PWD/.runtime/limpet-server-017` 覆盖 Spec 017 §6.2 全部条款（含三段结构与 `220px`/`288px`/`375px` 双主题零溢出、收起按钮静默与悬停/聚焦浮现、工作区整行高亮与折叠数字/悬停 `···` 原地切换、共享菜单同目标切换/换目标直切/自动关闭/焦点与终端 `Escape` 协同、三通道绘制验证左条与排序线共存、会话详情结束快照与复制、**在排序子用例中拦截 `GET/PUT /api/order` 且用两个非 `/tmp` 普通组**验证桌面直拖与 `Escape` 取消不误触/不吞下次点击、移动粗指针统一左置手柄与可见 `···`、桌面顶栏无返回且纯面包屑、窄屏保留返回与 `quick-switch` 跨断点自动关闭、以及 `56px` 图标轨回归）；
+  - 专项 Playwright 使用 `$PWD/.runtime/limpet-server-017` 覆盖 Spec 017 §6.2 全部条款（含三段结构与 `220px`/`288px`/`375px` 双主题零溢出、收起按钮静默与悬停/聚焦浮现、工作区整行高亮与折叠数字/悬停 `···` 原地切换、共享菜单同目标切换/换目标原地直切/自动关闭/焦点与终端 `Escape` 协同、三通道绘制验证左条与排序线共存、会话详情结束快照与复制、**在排序子用例中拦截 `GET/PUT /api/order` 且用两个非 `/tmp` 普通组**验证桌面直拖与按住鼠标时按 `Escape` 取消再松手不误触/不吞下次点击、移动粗指针统一左置手柄与可见 `···`、桌面顶栏无返回且纯面包屑、窄屏保留返回与 `quick-switch` 跨断点自动关闭、以及 `56px` 图标轨回归）；
   - 更新 `tests/limet-reconnect-browser-test.mjs` `S10`（`aside` 内精确「新建会话」、区分行入口与 `···` 触发器、共享菜单内完成重命名/关闭并校验关闭中禁用双入口），清理专项会话并普通 `kill` 停服后，传 `SERVER_BIN="$PWD/.runtime/limpet-server-017"` 跑通 `S1–S10`；
   - 普通 `kill` 收尾，清理临时脚本与 `.runtime/limpet-server-017`（保留正式 `~/.limpet` 与历史 handoff），按 `AGENTS.md` 自动 commit（不 push）。
 
 ## 跨单元关键不变量
 
 1. **视觉与绘制通道全局正交**：展开态与 `56px` 图标轨上下对称；会话行左指示条（`::before`）、排序插入线（`box-shadow`）、状态动效（`.row-effect`）三通道完全分离互不覆盖。
-2. **共享 Top Layer 统一守卫**：侧栏单共享 `popover="auto"` 与终端全局 `Escape`/聚焦/选区工具栏共用非 tooltip `:popover-open` 守卫，同目标切换不重开、换目标直切、异常状态自动收口。
-3. **直拖与点击正交、桌面与触屏清晰分层**：桌面细指针经单手势 `6px` 阈值与可自动失效的单次指针 `click` 抑制实现直拖；主指针粗指针经统一左置手柄隔离原生滚屏（不为触屏笔记本污染桌面静默态）。
+2. **共享 Top Layer 统一守卫**：侧栏单共享 `popover="auto"` 通过 `popovertarget` + 脚本独占控制实现同目标关闭与换目标不闪断，并与终端全局 `Escape`/聚焦/选区工具栏共用非 tooltip `:popover-open` 守卫，所有入口失效条件统一收口。
+3. **直拖与点击正交、桌面与触屏清晰分层**：桌面细指针经单手势 `6px` 阈值与绑定到本次手势的指针 `click` 抑制实现直拖；主指针粗指针经统一左置手柄隔离原生滚屏（不为触屏笔记本污染桌面静默态）。
