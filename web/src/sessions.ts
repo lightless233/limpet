@@ -135,7 +135,7 @@ export interface ScrollbackResult {
   failed: number
 }
 
-export function useSessions() {
+export function useSessions(onSessionEnded?: (id: string) => void) {
   const rows = ref<SessionItem[]>([])
   const statuses = shallowReactive(new Map<string, SessionStatus>())
   const sessions = computed(() => rows.value.map((row) => ({ ...row, ...statuses.get(row.id) })))
@@ -298,6 +298,7 @@ export function useSessions() {
     statuses.delete(id)
     attention.remove(id)
     pruneEndedVersions()
+    onSessionEnded?.(id)
   }
 
   function syncFocus(id?: string) {

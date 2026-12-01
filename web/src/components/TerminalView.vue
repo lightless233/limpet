@@ -34,7 +34,7 @@ function detectRenderer(): 'dom' | 'webgl' {
 // 帧约定：二进制帧 = 终端 I/O；文本帧 = 控制 JSON（后端→ready/size/ping，前端→resize/pong）。
 // 接入由调用方给定的会话 ID 直接进行（会话已在列表中创建）。
 // 断线自动重连（spec 005）：网络抖动、切网、锁屏恢复、server 重启之后自动接回原会话。
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useId, useTemplateRef, watch } from 'vue'
 import { FitAddon } from '@xterm/addon-fit'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { WebLinksAddon } from '@xterm/addon-web-links'
@@ -44,6 +44,7 @@ import '@xterm/xterm/css/xterm.css'
 import { groupSessions, MAX_SCROLLBACK, type ScrollbackResult, type SessionItem, type SessionOrder } from '../sessions'
 import { visibleStatus, type SessionStatus as SessionStatusFields } from '../attention'
 import { terminalIme } from '../terminal-ime'
+import { isConnectionTimedOut, type TerminalStatus } from '../terminal-pool'
 import {
   INPUT_SENTINEL, MAX_FONT_SIZE, MIN_FONT_SIZE, canCommitComposition, clampFontSize, inputText,
   multilinePaste, navigationInput, pinchFontSize, readStoredFontSize, stickyControl, syncInput,
@@ -57,6 +58,7 @@ import AppIcon from './AppIcon.vue'
 import SessionStatus from './SessionStatus.vue'
 
 const props = defineProps<{
+  active: boolean; ended: boolean
   sessionId: string; sessionName: string; sessions: SessionItem[]
   activeHarness?: SessionStatusFields['harness']
   unread: ReadonlySet<string>
@@ -68,7 +70,7 @@ const props = defineProps<{
   saveScrollback: (lines: number) => Promise<ScrollbackResult>
 }>()
 const emit = defineEmits<{
-  back: []; openSession: [id: string, name: string]
+  back: []; openSession: [id: string, name: string]; evict: []
   refreshSessions: [options?: { silent: boolean }]; sessionAuthExpired: []
 }>()
 // 快速切换弹窗与侧边栏共用一套分组排序：「临时工作区」有会话时才出现且排最底
@@ -79,12 +81,18 @@ function switchStatus(session: SessionItem) {
   return visibleStatus(session.status, props.unread.has(session.id))
 }
 
-// server 每 20s 发一帧 ping；超过这个时限没收到任何消息即判定连接已死（与服务端的 60s 判定对称）。
-const PING_TIMEOUT_MS = 60_000
 const BACKOFF_START_MS = 1000
 const BACKOFF_MAX_MS = 30_000
 const WRITE_HIGH_WATERMARK = 16 * 1024 * 1024
 
+const idPrefix = useId()
+const switchId = idPrefix + '-quick-switch'
+const toolsId = idPrefix + '-terminal-tools'
+const scrollbackId = idPrefix + '-terminal-scrollback'
+const scrollbackHintId = idPrefix + '-scrollback-hint'
+const scrollbackErrorId = idPrefix + '-scrollback-error'
+const draftId = idPrefix + '-terminal-draft'
+const terminalPage = useTemplateRef('terminalPage')
 const terminalFrame = useTemplateRef('terminalFrame')
 const terminalHost = useTemplateRef('terminalHost')
 const rail = useTemplateRef('rail')
@@ -108,13 +116,17 @@ const scrollbackError = ref('')
 const scrollbackFeedback = ref('')
 
 // reconnecting 包含退避等待。ended / authExpired 是终态，不再重连。
-type Status = 'connecting' | 'reconnecting' | 'connected' | 'ended' | 'authExpired' | 'error'
-const status = ref<Status>('connecting')
+const status = ref<TerminalStatus>('connecting')
 type Dimensions = { cols: number; rows: number }
 type Delivery = Uint8Array | Dimensions | 'fit'
+type WebglRenderer = { addon: WebglAddon; gl: WebGL2RenderingContext }
 type Connection = {
   generation: number
   socket: WebSocket
+  startedAt: number
+  lastMsgAt: number
+  ready: boolean
+  lockRequested: boolean
   queue: Delivery[]
   writingBytes: number
   scrollback: number
@@ -123,25 +135,28 @@ type Connection = {
   fit: FitAddon
   fitFrame: number
   fitTimer?: number
+  fitQueued: boolean
   pendingFit: boolean
   reportedSize: Dimensions | null
   mobileFit?: MobileFitBaseline
   screen?: HTMLElement
+  webgl?: WebglRenderer
   touch?: ReturnType<typeof terminalTouchGesture>
   canvas?: CanvasSelection
   followOuter?: (force?: boolean) => void
+  cancelFollow?: () => void
+  syncLockedLayout?: () => void
   stopLayout?: () => void
   stopInput?: () => void
 }
 const encoder = new TextEncoder()
 let connection: Connection | undefined
-const lockPreference = ref(localStorage.getItem('limpet.lock-width') === 'true')
 const supportsLockWidth = ref<boolean | null>(null)
 const lockedWidth = ref(false)
 const coarsePointer = matchMedia('(pointer: coarse)')
 const finePointerAvailable = matchMedia('(any-pointer: fine)')
-const defaultFontSize = matchMedia('(min-width: 768px)').matches ? 13 : 11
-const fontSize = ref(readStoredFontSize(localStorage.getItem('limpet.font-size'), defaultFontSize))
+const defaultFontSize = () => matchMedia('(min-width: 768px)').matches ? 13 : 11
+const fontSize = ref(readStoredFontSize(localStorage.getItem('limpet.font-size'), defaultFontSize()))
 const pinchLabel = ref(false)
 let pinching: { distance: number; size: number; pastDeadZone: boolean } | undefined
 let pinchLabelTimer = 0
@@ -189,7 +204,7 @@ let waitingToReconnect = false
 let reconnectDelay = 0
 let reconnectTimer = 0
 let watchdog = 0
-let lastMsgAt = 0
+let sessionCheck: AbortController | undefined
 let unmounted = false
 
 onMounted(() => {
@@ -210,14 +225,18 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', reconnectNow)
   window.visualViewport?.removeEventListener('resize', syncViewport)
   window.visualViewport?.removeEventListener('scroll', syncViewport)
-  clearTimeout(reconnectTimer)
   clearInterval(watchdog)
   clearTimeout(compositionTimer)
+  sessionCheck?.abort()
   disposeConnection()
 })
 
 function disposeConnection() {
   gen++
+  clearTimeout(reconnectTimer)
+  reconnectTimer = 0
+  waitingToReconnect = false
+  sessionCheck = undefined
   clearTimeout(copyFeedbackTimer)
   copyFeedback.value = ''
   const previous = connection
@@ -230,9 +249,8 @@ function disposeConnection() {
     clearTimeout(previous.fitTimer)
     previous.stopLayout?.()
     previous.stopInput?.()
-    const { socket } = previous
-    socket.onopen = socket.onmessage = socket.onclose = null
-    socket.close()
+    releaseWebgl(previous, previous.webgl?.addon)
+    closeTerminalSocket(previous)
   }
   term.value?.dispose()
   term.value = undefined
@@ -243,16 +261,23 @@ function disposeConnection() {
   }
 }
 
-async function connect(confirmedScrollback?: number) {
-  clearTimeout(reconnectTimer)
-  reconnectTimer = 0
-  waitingToReconnect = false
+function closeTerminalSocket({ socket }: Connection) {
+  socket.onopen = socket.onmessage = socket.onclose = null
+  socket.close()
+}
+
+async function connect() {
+  if (unmounted || !props.active || props.ended) return
+  if (props.authExpired) {
+    if (!connection) status.value = 'authExpired'
+    return
+  }
+  const lockRequested = localStorage.getItem('limpet.lock-width') === 'true'
   disposeConnection()
   status.value = gen === 1 ? 'connecting' : 'reconnecting'
   fatalError.value = ''
   supportsLockWidth.value = null
   lockedWidth.value = false
-  lastMsgAt = 0
 
   const attempt = gen
   const latestScrollback = await props.loadScrollback()
@@ -262,22 +287,28 @@ async function connect(confirmedScrollback?: number) {
     return
   }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const socket = new WebSocket(`${proto}//${location.host}/api/ws/term/${encodeURIComponent(props.sessionId)}`)
+  const startedAt = Date.now()
+  let socket: WebSocket
+  try {
+    socket = new WebSocket(`${proto}//${location.host}/api/ws/term/${encodeURIComponent(props.sessionId)}`)
+  } catch (error) {
+    void finishConnection({ error })
+    return
+  }
   const current: Connection = {
     generation: gen, socket, queue: [], draining: false, resizing: false, fit: new FitAddon(), fitFrame: 0,
-    pendingFit: false, reportedSize: null,
-    writingBytes: 0, scrollback: confirmedScrollback ?? latestScrollback,
+    fitQueued: false, pendingFit: false, reportedSize: null, startedAt, lastMsgAt: startedAt, ready: false, lockRequested,
+    writingBytes: 0, scrollback: latestScrollback,
   }
   connection = current
   socket.binaryType = 'arraybuffer'
   socket.onopen = () => {
     if (connection !== current) return
-    lastMsgAt = Date.now()
-    if (lockPreference.value) socket.send('{"type":"resize","cols":0,"rows":0}')
+    if (current.lockRequested) socket.send('{"type":"resize","cols":0,"rows":0}')
   }
   socket.onmessage = (e) => {
     if (connection !== current) return
-    lastMsgAt = Date.now()
+    current.lastMsgAt = Date.now()
     if (typeof e.data !== 'string') {
       deliver(current, new Uint8Array(e.data as ArrayBuffer))
       return
@@ -288,7 +319,8 @@ async function connect(confirmedScrollback?: number) {
     } catch {
       return
     }
-    if (ctl?.type === 'ready' && !term.value) {
+    if (ctl?.type === 'ready' && !current.ready) {
+      current.ready = true
       openTerminal(current, parseDimensions(ctl))
     } else if (ctl?.type === 'size' && lockedWidth.value) {
       const size = parseDimensions(ctl)
@@ -298,19 +330,32 @@ async function connect(confirmedScrollback?: number) {
     }
   }
   socket.onclose = (e) => {
-    if (connection === current) void onDisconnected(e.code)
+    if (connection === current) void finishConnection({ code: e.code })
   }
 }
 
 // 断线分流：1000 是会话结束；其余（1006 网络断开或握手失败、1011 worker 连接异常、
 // 4001 慢连接被丢弃、4002 心跳超时）先核对会话是否还在，再决定重连还是进入终态。
-async function onDisconnected(code: number) {
+async function finishConnection(outcome: { code: number } | { error: unknown }) {
   if (unmounted) return
+  const ended = 'code' in outcome && outcome.code === 1000
+  if (!props.active) {
+    evictConnection()
+    if (ended) emit('refreshSessions', { silent: true })
+    return
+  }
+  if ('error' in outcome) {
+    disposeConnection()
+    fatalError.value = outcome.error instanceof Error ? outcome.error.message : String(outcome.error)
+    status.value = 'error'
+    return
+  }
+  if (connection) closeTerminalSocket(connection)
   endPinch(false)
   connection?.touch?.cancel()
   connection?.canvas?.clear()
   resetRealtimeInput()
-  if (code === 1000) {
+  if (ended) {
     status.value = 'ended'
     emit('refreshSessions', { silent: true })
     return
@@ -318,23 +363,33 @@ async function onDisconnected(code: number) {
   status.value = 'reconnecting'
   waitingToReconnect = true
   const my = gen
-  const verdict = await checkSession()
-  if (unmounted || my !== gen) return
-  if (verdict === 'gone' || verdict === 'auth') {
+  const check = sessionCheck = new AbortController()
+  const verdict = await checkSession(check.signal)
+  if (unmounted || !props.active || my !== gen) return
+  sessionCheck = undefined
+  if (verdict === 'gone' || props.ended || verdict === 'auth' || props.authExpired) {
     waitingToReconnect = false
-    status.value = verdict === 'gone' ? 'ended' : 'authExpired'
-    if (verdict === 'auth') emit('sessionAuthExpired')
+    status.value = verdict === 'gone' || props.ended ? 'ended' : 'authExpired'
+    if (status.value === 'authExpired') emit('sessionAuthExpired')
     else emit('refreshSessions', { silent: true })
     return
   }
   scheduleReconnect()
 }
 
+function evictConnection() {
+  sessionCheck?.abort()
+  disposeConnection()
+  emit('evict')
+}
+
 // 核对会话是否还在。redirect: 'manual' 是为了认出 Access 登录态失效——
 // 那时请求被重定向到登录页，跟过去只会得到一个跨域错误，分不清原因。
-async function checkSession(): Promise<'alive' | 'gone' | 'auth' | 'unknown'> {
+async function checkSession(signal: AbortSignal): Promise<'alive' | 'gone' | 'auth' | 'unknown'> {
   try {
-    const res = await fetch('/api/term', { redirect: 'manual', cache: 'no-store', signal: AbortSignal.timeout(8000) })
+    const res = await fetch('/api/term', {
+      redirect: 'manual', cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+    })
     if (res.type === 'opaqueredirect') return 'auth'
     if (!res.ok) return 'unknown'
     const list: { id: string }[] = await res.json()
@@ -352,25 +407,36 @@ function scheduleReconnect() {
     void connect()
     return
   }
+  const attempt = gen
   reconnectTimer = window.setTimeout(() => {
     reconnectTimer = 0
-    void connect()
+    if (attempt === gen && props.active && !props.authExpired) void connect()
   }, delay)
 }
 
 // 网络恢复或页面回到前台时，可以跳过尚未完成的核对或退避。
 function reconnectNow() {
-  if (unmounted || document.visibilityState === 'hidden' || !waitingToReconnect) return
+  if (unmounted || !props.active || props.ended || props.authExpired ||
+      document.visibilityState === 'hidden' || !waitingToReconnect) return
   reconnectDelay = Math.max(reconnectDelay, BACKOFF_START_MS)
   void connect()
 }
 
-// 连接无声死亡时浏览器不会触发 close（手机切网的常态）。server 每 20s 发 ping，
-// 60s 没收到任何消息就当作已死：主动关闭并重连。
+watch([() => props.ended, () => props.authExpired], ([ended, expired]) => {
+  if (!reconnectTimer || (!ended && !expired)) return
+  clearTimeout(reconnectTimer)
+  reconnectTimer = 0
+  waitingToReconnect = false
+  status.value = ended ? 'ended' : 'authExpired'
+})
+
+// 握手总时限与 ready 后的无声时限共用断线出口。
 function checkLiveness() {
-  if (!connection || status.value !== 'connected') return
-  if (Date.now() - lastMsgAt <= PING_TIMEOUT_MS) return
-  scheduleReconnect()
+  const current = connection
+  if (!current || current.socket.readyState >= WebSocket.CLOSING ||
+      (props.active && props.authExpired) || !isConnectionTimedOut(status.value, current, Date.now())) return false
+  void finishConnection({ code: 4002 })
+  return true
 }
 
 function parseDimensions(ctl: Dimensions): Dimensions | undefined {
@@ -411,14 +477,18 @@ function drain(current: Connection) {
         if (current.generation !== gen || term.value !== terminal) return
         try {
           if (event === 'fit') {
+            current.fitQueued = false
             if (fitPaused()) current.pendingFit = true
             else {
-              fitLayout(current, terminal)
-              reportResize(current, terminal)
+              if (fitLayout(current, terminal)) {
+                current.pendingFit = false
+                reportResize(current, terminal)
+              }
+              current.followOuter?.(false)
             }
           } else terminal.resize(event.cols, event.rows)
         } catch (error) {
-          failTerminal(error)
+          void finishConnection({ error })
           return
         }
         current.resizing = false
@@ -426,7 +496,7 @@ function drain(current: Connection) {
       })
     }
   } catch (error) {
-    failTerminal(error)
+    void finishConnection({ error })
   } finally {
     current.queue.splice(0, consumed)
     current.draining = false
@@ -439,37 +509,92 @@ function frameContentHeight(frame: HTMLElement) {
 }
 
 function fitLayout(current: Connection, terminal: Terminal, initial = false) {
-  if (!coarsePointer.matches) {
-    fitTerminal(terminal, current.fit)
-    return
-  }
+  if (!coarsePointer.matches) return fitTerminal(terminal, current.fit)
+
   const cellHeight = current.screen!.getBoundingClientRect().height / terminal.rows
-  if (!cellHeight) return
+  if (!cellHeight) return false
   const availableRows = Math.floor(frameContentHeight(terminalFrame.value!) / cellHeight)
   const baseline = { width: terminalHost.value!.clientWidth, fontSize: fontSize.value }
-  if (!initial && !needsMobileFit(current.mobileFit, baseline, availableRows, terminal.rows)) return
+  if (!initial && !needsMobileFit(current.mobileFit, baseline, availableRows, terminal.rows)) return true
   const size = current.fit.proposeDimensions()
-  if (!size || !Number.isFinite(size.cols)) return
+  if (!size || !Number.isFinite(size.cols)) return false
   current.mobileFit = baseline
-  fitTerminal(terminal, current.fit, { cols: size.cols, rows: availableRows })
+  return fitTerminal(terminal, current.fit, { cols: size.cols, rows: availableRows })
 }
 
 function fitTerminal(terminal: Terminal, fit: FitAddon, mobileSize?: Dimensions) {
   const size = mobileSize ?? fit.proposeDimensions()
-  if (!size || !Number.isFinite(size.cols) || !Number.isFinite(size.rows)) return
+  if (!size || !Number.isFinite(size.cols) || !Number.isFinite(size.rows)) return false
   // FitAddon 允许一行，超大浏览器也能测出超过 worker 协议上限的尺寸。
   const cols = Math.min(500, size.cols)
   const rows = Math.min(200, Math.max(2, size.rows))
-  if (cols === terminal.cols && rows === terminal.rows) return
-  if (!mobileSize && parseDimensions(size)) fit.fit()
-  else terminal.resize(cols, rows)
+  if (cols !== terminal.cols || rows !== terminal.rows) {
+    if (!mobileSize && parseDimensions(size)) fit.fit()
+    else terminal.resize(cols, rows)
+  }
+  return true
 }
 
 function reportResize(current: Connection, { cols, rows }: Dimensions) {
-  if (connection === current && !lockedWidth.value && current.socket.readyState === WebSocket.OPEN) {
+  if (connection === current && !fitPaused() && !lockedWidth.value && current.socket.readyState === WebSocket.OPEN) {
     if (current.reportedSize?.cols === cols && current.reportedSize.rows === rows) return
     current.socket.send(JSON.stringify({ type: 'resize', cols, rows }))
     current.reportedSize = { cols, rows }
+  }
+}
+
+function loseWebglContext(gl: WebGL2RenderingContext) {
+  if (!gl.isContextLost()) gl.getExtension('WEBGL_lose_context')?.loseContext()
+}
+
+function releaseWebgl(current: Connection, addon?: WebglAddon) {
+  const renderer = current.webgl
+  if (!renderer || renderer.addon !== addon) return
+  current.webgl = undefined
+  try {
+    renderer.addon.dispose()
+  } finally {
+    loseWebglContext(renderer.gl)
+  }
+}
+
+function attachWebgl(current: Connection, terminal: Terminal) {
+  if (current.webgl || detectRenderer() !== 'webgl') return
+  const screen = current.screen!
+  const before = new Set(screen.querySelectorAll('canvas'))
+  const created = new Map<HTMLCanvasElement, WebGL2RenderingContext>()
+  const prototype = HTMLCanvasElement.prototype
+  const getContext = prototype.getContext
+  let addon: WebglAddon | undefined
+  try {
+    // xterm does not expose its context. Capture only actual WebGL2 requests during synchronous activation.
+    prototype.getContext = function (this: HTMLCanvasElement, type: string, ...options: unknown[]) {
+      const context = Reflect.apply(getContext, this, [type, ...options])
+      if (type === 'webgl2' && context instanceof WebGL2RenderingContext) created.set(this, context)
+      return context
+    }
+    try {
+      addon = new WebglAddon()
+      terminal.loadAddon(addon)
+    } finally {
+      prototype.getContext = getContext
+    }
+    for (const canvas of screen.querySelectorAll('canvas')) {
+      const gl = created.get(canvas)
+      if (before.has(canvas) || !gl) continue
+      addon.onContextLoss(() => releaseWebgl(current, addon))
+      current.webgl = { addon, gl }
+      created.delete(canvas)
+      return
+    }
+    addon.dispose()
+  } catch {
+    addon?.dispose()
+    for (const canvas of screen.querySelectorAll('canvas')) {
+      if (!before.has(canvas)) canvas.remove()
+    }
+  } finally {
+    for (const gl of created.values()) loseWebglContext(gl)
   }
 }
 
@@ -477,10 +602,9 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
   const host = terminalHost.value!
   reconnectDelay = 0
   supportsLockWidth.value = remoteSize !== undefined
-  lockedWidth.value = lockPreference.value && remoteSize !== undefined
-  const paused = fitPaused()
+  lockedWidth.value = current.lockRequested && remoteSize !== undefined
   const terminal = new Terminal({
-    ...(lockedWidth.value || paused ? remoteSize : undefined),
+    ...remoteSize,
     allowProposedApi: true,
     scrollback: current.scrollback === 0 ? MAX_SCROLLBACK : current.scrollback,
     fontFamily: getComputedStyle(host).getPropertyValue('--limpet-mono').trim(),
@@ -507,27 +631,17 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
       commitText: (text) => terminal.input(text),
     })
     current.stopInput = input.dispose
-    if (detectRenderer() === 'webgl') {
-      let addon: WebglAddon | undefined
-      try {
-        const webgl = addon = new WebglAddon()
-        terminal.loadAddon(webgl)
-        webgl.onContextLoss(() => webgl.dispose())
-      } catch {
-        addon?.dispose()
-      }
-    }
     terminal.onData((chunk) => {
       if (connection === current) onData(chunk)
     })
     terminal.onBinary((chunk) => {
-      if (connection !== current) return
+      if (connection !== current || !props.active) return
       const bytes = new Uint8Array(chunk.length)
       for (let i = 0; i < chunk.length; i++) bytes[i] = chunk.charCodeAt(i) & 0xff
       sendInput(bytes)
     })
     terminal.attachCustomKeyEventHandler((event) => {
-      if (!input.handle(event, props.activeHarness)) return false
+      if (!props.active || !input.handle(event, props.activeHarness)) return false
       if (event.type !== 'keydown' || event.altKey || event.isComposing || event.ctrlKey === event.metaKey) return true
       const key = event.key.toLowerCase()
       // 拦截 xterm 的按键编码，保留浏览器 paste 事件的默认动作。
@@ -537,36 +651,27 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
       if (navigator.clipboard) {
         event.preventDefault()
         void navigator.clipboard.writeText(text).catch(() => {
-          if (term.value === terminal && terminal.getSelection() === text) document.execCommand('copy')
+          if (props.active && term.value === terminal && terminal.getSelection() === text) document.execCommand('copy')
         })
       }
       // Clipboard API 不可用时，让浏览器的 copy 事件交给 xterm 处理。
       return false
     })
     if (!lockedWidth.value) {
-      if (!paused || !remoteSize) fitLayout(current, terminal, true)
-      if (paused) current.pendingFit = true
-      else reportResize(current, terminal)
-      terminal.onResize((size) => reportResize(current, size))
+      // Older workers omit the grid size. Initialize the local grid before replay.
+      if (!remoteSize) fitLayout(current, terminal, true)
+      current.pendingFit = true
     }
     observeLayout(current, terminal, host, textarea)
     status.value = 'connected'
     drain(current)
   } catch (error) {
-    failTerminal(error)
+    void finishConnection({ error })
     return
   }
   if (connection !== current) return
   emit('refreshSessions', { silent: true })
-  void nextTick(() => {
-    const focus = document.activeElement
-    if (connection === current && status.value === 'connected' && !coarsePointer.matches &&
-        focus !== realtimeInput.value && focus !== composerInput.value &&
-        !focus?.closest('dialog[open], .terminal-popover, button[popovertarget], .sidebar-resizer') &&
-        !document.querySelector('.terminal-popover:popover-open')) {
-      terminal.focus()
-    }
-  })
+  void reconcileActive()
 }
 
 async function refreshTerminalTools(event: ToggleEvent) {
@@ -612,9 +717,6 @@ async function submitScrollback() {
     if (result.failed > 0) details.push(`${result.failed} 个会话未同步`)
     scrollbackFeedback.value = details.length ? `已保存（${details.join('、')}）` : '已保存'
     connection?.canvas?.clear()
-    if (connection && connection.scrollback !== result.scrollback && status.value !== 'ended') {
-      void connect(result.scrollback)
-    }
   } catch (error) {
     scrollbackError.value = error instanceof Error ? error.message : String(error)
   } finally {
@@ -639,6 +741,7 @@ function sendInput(bytes: Uint8Array): boolean {
 }
 
 function sendUserInput(bytes: Uint8Array): boolean {
+  if (!props.active) return false
   const sent = sendInput(bytes)
   if (sent) {
     connection?.canvas?.clear()
@@ -648,6 +751,7 @@ function sendUserInput(bytes: Uint8Array): boolean {
 }
 
 function onData(chunk: string) {
+  if (!props.active && (!chunk.startsWith('\x1b') || chunk.startsWith('\x1b[M') || chunk.startsWith('\x1b[<'))) return
   if (ctrlSticky.value && chunk.length === 1) {
     let code = chunk.charCodeAt(0)
     if (code >= 97 && code <= 122) code -= 32
@@ -658,15 +762,6 @@ function onData(chunk: string) {
   }
   // 自动查询回包是多字节序列，直接发送，不消耗下一个字母的 Ctrl。
   sendInput(encoder.encode(chunk))
-}
-
-function failTerminal(error: unknown) {
-  waitingToReconnect = false
-  clearTimeout(reconnectTimer)
-  reconnectTimer = 0
-  disposeConnection()
-  fatalError.value = error instanceof Error ? error.message : String(error)
-  status.value = 'error'
 }
 
 // 移动按键栏：以终端输入形式发送常用按键（charter 验收 3）。
@@ -707,23 +802,99 @@ function keepDesktopRealtimeFocus(event: PointerEvent) {
 }
 
 function syncViewport() {
+  if (!props.active) return
   const viewport = window.visualViewport
   const visualOnlyResize = viewport && Math.abs(viewport.scale - 1) < 0.01 && viewport.height < window.innerHeight - 1
   viewportHeight.value = visualOnlyResize ? viewport.height : undefined
   viewportTop.value = visualOnlyResize ? viewport.offsetTop : 0
-  void nextTick(() => connection?.canvas?.refresh())
-  // Android 的 layout viewport 也会随键盘缩小，移动端以 frame 的实际尺寸为准。
-  if (connection && !coarsePointer.matches) scheduleFit(connection)
+  const current = connection
+  void nextTick(() => {
+    if (props.active && connection === current) current?.canvas?.refresh()
+  })
 }
 
+function deactivate() {
+  const root = terminalPage.value
+  for (const popover of root?.querySelectorAll<HTMLElement>('.terminal-popover:popover-open') ?? []) {
+    popover.hidePopover()
+  }
+  const focus = document.activeElement
+  if (focus instanceof HTMLElement && root?.contains(focus)) focus.blur()
+  endPinch(false)
+  clearTimeout(copyFeedbackTimer)
+  copyFeedback.value = ''
+  ctrlSticky.value = false
+  resetRealtimeInput()
+  const current = connection
+  current?.touch?.cancel()
+  current?.canvas?.clear()
+  term.value?.clearSelection()
+  if (props.ended || status.value === 'ended' || status.value === 'error' ||
+      status.value === 'authExpired' || status.value === 'reconnecting') {
+    evictConnection()
+    return
+  }
+  if (!current) return
+  current.cancelFollow?.()
+  if (current.fitFrame || current.fitTimer !== undefined) current.pendingFit = true
+  cancelAnimationFrame(current.fitFrame)
+  clearTimeout(current.fitTimer)
+  current.fitFrame = 0
+  current.fitTimer = undefined
+  releaseWebgl(current, current.webgl?.addon)
+}
+
+async function reconcileActive() {
+  if (!props.active || props.ended || props.authExpired ||
+      status.value === 'ended' || status.value === 'authExpired' || status.value === 'error') return
+  if (checkLiveness()) return
+  const targetScrollback = props.scrollback
+  const targetLockWidth = localStorage.getItem('limpet.lock-width') === 'true'
+  const targetFontSize = readStoredFontSize(localStorage.getItem('limpet.font-size'), defaultFontSize())
+  const current = connection
+  const terminal = term.value
+  if (current && status.value === 'connected' &&
+      (current.scrollback !== targetScrollback ||
+        (supportsLockWidth.value && lockedWidth.value !== targetLockWidth))) {
+    void connect()
+    return
+  }
+  if (fontSize.value !== targetFontSize) {
+    applyFontSize(targetFontSize)
+    if (current) current.pendingFit = true
+  }
+  syncViewport()
+  if (!current || !terminal || status.value !== 'connected') return
+  await nextTick()
+  if (!props.active || props.ended || props.authExpired || connection !== current || status.value !== 'connected') return
+  attachWebgl(current, terminal)
+  if (lockedWidth.value) {
+    current.syncLockedLayout?.()
+  } else if (!fitPaused() && (current.pendingFit || current.reportedSize === null)) {
+    scheduleFit(current, true)
+  } else {
+    current.followOuter?.(false)
+  }
+  const focus = document.activeElement
+  if (!coarsePointer.matches && focus !== realtimeInput.value && focus !== composerInput.value &&
+      !focus?.closest('dialog[open], .terminal-popover, button[popovertarget], .sidebar-resizer') &&
+      !document.querySelector('.terminal-popover:popover-open')) {
+    terminal.focus()
+  }
+}
+
+watch(() => props.active, (active) => {
+  if (!active) deactivate()
+}, { flush: 'sync' })
+watch([() => props.active, () => props.scrollback], () => void reconcileActive(), { flush: 'post' })
+
 function fitPaused() {
-  return Boolean(pinching) || props.sidebarResizing
+  return Boolean(pinching) || props.sidebarResizing || !props.active
 }
 
 function flushPendingFit(immediate: boolean) {
   const current = connection
   if (fitPaused() || !current?.pendingFit || lockedWidth.value || !term.value) return
-  current.pendingFit = false
   scheduleFit(current, immediate)
 }
 
@@ -735,15 +906,22 @@ function scheduleFit(current: Connection, immediate = false) {
     current.pendingFit = true
     return
   }
+  if (current.fitQueued) return
+  const run = () => {
+    if (connection !== current) return
+    if (fitPaused()) current.pendingFit = true
+    else {
+      current.fitQueued = true
+      deliver(current, 'fit')
+    }
+  }
   if (coarsePointer.matches) {
     clearTimeout(current.fitTimer)
     current.fitTimer = undefined
     if (!immediate) {
       current.fitTimer = window.setTimeout(() => {
         current.fitTimer = undefined
-        if (connection !== current) return
-        if (fitPaused()) current.pendingFit = true
-        else deliver(current, 'fit')
+        run()
       }, 175)
       return
     }
@@ -751,9 +929,7 @@ function scheduleFit(current: Connection, immediate = false) {
   if (current.fitFrame) return
   current.fitFrame = requestAnimationFrame(() => {
     current.fitFrame = 0
-    if (connection !== current) return
-    if (fitPaused()) current.pendingFit = true
-    else deliver(current, 'fit')
+    run()
   })
 }
 
@@ -770,7 +946,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   const selection = current.canvas = terminalCanvasSelection(terminal, frame, screen, showCanvasOverlay)
   const touch = current.touch = terminalTouchGesture(terminal, frame, screen, canvasOverlay.value!, selection, {
     coarse: coarsePointer,
-    ready: () => connection === current && !fatalError.value &&
+    ready: () => props.active && connection === current && !fatalError.value &&
       status.value !== 'connecting' && status.value !== 'reconnecting',
     beginPinch(distance) {
       pinching = { distance, size: fontSize.value, pastDeadZone: false }
@@ -787,11 +963,14 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   terminal.onResize(touch.cancel)
   frame.addEventListener('wheel', touch.cancel, { capture: true, passive: true, signal: listeners.signal })
 
+  function cancelFollow() {
+    cancelAnimationFrame(followFrame)
+    followFrame = 0
+  }
   function followOuter(force = false) {
-    if (touch.dragging) return
+    if (!props.active || touch.dragging) return
     if (force) {
-      cancelAnimationFrame(followFrame)
-      followFrame = 0
+      cancelFollow()
       following = true
     }
     if (!locked && !coarsePointer.matches) return
@@ -813,8 +992,9 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     frame.scrollTop = followedTop
   }
   current.followOuter = followOuter
+  current.cancelFollow = cancelFollow
   const parsed = !locked ? terminal.onWriteParsed(() => {
-    if (!coarsePointer.matches || !following || followFrame) return
+    if (!props.active || !coarsePointer.matches || !following || followFrame) return
     followFrame = requestAnimationFrame(() => {
       followFrame = 0
       followOuter()
@@ -846,21 +1026,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     event.stopPropagation()
   }, { capture: true, signal })
 
-  const observer = new ResizeObserver((entries) => {
-    if (connection !== current) return
-    touch.layoutChanged()
-    selection.refresh()
-    if (!locked) {
-      if (coarsePointer.matches) {
-        lastHeight = frame.clientHeight
-        followOuter()
-        scheduleFit(current)
-      } else if (entries.some((entry) => entry.target === frame)) {
-        scheduleFit(current)
-      }
-      return
-    }
-
+  function syncLockedLayout() {
     const width = screen.getBoundingClientRect().width + verticalBar.getBoundingClientRect().width
     if (width !== lastWidth) {
       lastWidth = width
@@ -876,13 +1042,35 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     if (horizontalRange.value !== range) {
       horizontalRange.value = range
       void nextTick(() => {
-        if (connection === current) syncRail()
+        if (props.active && connection === current) syncRail()
       })
+    } else {
+      syncRail()
+    }
+  }
+  if (locked) current.syncLockedLayout = syncLockedLayout
+  const observer = new ResizeObserver((entries) => {
+    if (connection !== current) return
+    if (!props.active) {
+      if (!locked) current.pendingFit = true
+      return
+    }
+    touch.layoutChanged()
+    selection.refresh()
+    if (locked) {
+      syncLockedLayout()
+    } else if (coarsePointer.matches) {
+      lastHeight = frame.clientHeight
+      followOuter()
+      scheduleFit(current)
+    } else if (entries.some((entry) => entry.target === frame)) {
+      scheduleFit(current)
     }
   })
   observer.observe(frame)
   observer.observe(screen)
   frame.addEventListener('scroll', () => {
+    if (!props.active) return
     if (frame.clientHeight === lastHeight) {
       const atBottom = frame.scrollHeight - frame.clientHeight - frame.scrollTop <= 1
       following = atBottom || (!locked && frame.scrollTop >= followedTop - 1)
@@ -898,7 +1086,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   frame.addEventListener('gesturechange', preventGesture, { passive: false, signal })
 
   current.stopLayout = () => {
-    cancelAnimationFrame(followFrame)
+    cancelFollow()
     parsed?.dispose()
     touch.dispose()
     selection.dispose()
@@ -914,6 +1102,7 @@ function syncRail() {
 }
 
 function panTerminal() {
+  if (!props.active) return
   const frame = terminalFrame.value
   const bar = rail.value
   if (frame && bar && frame.scrollLeft !== bar.scrollLeft) frame.scrollLeft = bar.scrollLeft
@@ -927,9 +1116,8 @@ function scrollToBottom() {
 
 function toggleLockWidth() {
   if (!supportsLockWidth.value || status.value !== 'connected') return
-  lockPreference.value = !lockedWidth.value
-  localStorage.setItem('limpet.lock-width', String(lockPreference.value))
-  void connect()
+  localStorage.setItem('limpet.lock-width', String(!lockedWidth.value))
+  void reconcileActive()
 }
 
 function applyFontSize(size: number) {
@@ -940,7 +1128,7 @@ function applyFontSize(size: number) {
 }
 
 function setFontSize(size?: number) {
-  applyFontSize(size === undefined ? defaultFontSize : clampFontSize(size))
+  applyFontSize(size === undefined ? defaultFontSize() : clampFontSize(size))
   if (size === undefined) localStorage.removeItem('limpet.font-size')
   else localStorage.setItem('limpet.font-size', String(fontSize.value))
   if (connection) scheduleFit(connection, true)
@@ -968,6 +1156,7 @@ function toggleComposer() {
   resetRealtimeInput()
   composerOpen.value = !composerOpen.value
   void nextTick(() => {
+    if (!props.active) return
     if (composerOpen.value) composerInput.value?.focus({ preventScroll: true })
     else if (!coarsePointer.matches) term.value?.focus()
   })
@@ -998,7 +1187,7 @@ let composition: RealtimeComposition | undefined
 let compositionTimer = 0
 
 function realtimeActive() {
-  return status.value === 'connected' && !composerOpen.value
+  return props.active && status.value === 'connected' && !composerOpen.value
 }
 
 function writeRealtimeMirror() {
@@ -1233,7 +1422,7 @@ function clearOnEscape(event: KeyboardEvent) {
 }
 
 function selectionEscape(event: KeyboardEvent) {
-  if (event.target !== realtimeInput.value && clearOnEscape(event)) event.stopPropagation()
+  if (props.active && event.target !== realtimeInput.value && clearOnEscape(event)) event.stopPropagation()
 }
 
 function selectWholeLines() {
@@ -1295,7 +1484,7 @@ async function copyCanvasSelection() {
 }
 
 function refreshQuickSwitch(e: ToggleEvent) {
-  if (e.newState === 'open') emit('refreshSessions', { silent: true })
+  if (props.active && e.newState === 'open') emit('refreshSessions', { silent: true })
 }
 
 const statusText = {
@@ -1313,13 +1502,15 @@ function reloadPage() {
 </script>
 
 <template>
-  <main class="terminal-page flex min-h-0 min-w-0 flex-col bg-[var(--limpet-canvas)]"
+  <main ref="terminalPage" class="terminal-page flex min-h-0 min-w-0 flex-col bg-[var(--limpet-canvas)]"
+    :data-terminal-active="String(active)" :data-session-id="sessionId"
+    :inert="!active" :aria-hidden="!active || undefined"
     :style="{ height: viewportHeight === undefined ? '100%' : viewportHeight + 'px', marginTop: viewportTop + 'px' }">
     <header class="terminal-header flex shrink-0 items-center gap-1 border-b border-[var(--limpet-line)] bg-[var(--limpet-surface)] text-sm">
       <button class="control shrink-0" aria-label="返回会话列表" title="返回会话列表" @click="emit('back')">
         <AppIcon name="back" />
       </button>
-      <button class="control min-w-0 me-auto justify-start bg-transparent text-left hover:bg-[var(--limpet-pressed)] active:bg-[var(--limpet-pressed)]" popovertarget="quick-switch"
+      <button class="control min-w-0 me-auto justify-start bg-transparent text-left hover:bg-[var(--limpet-pressed)] active:bg-[var(--limpet-pressed)]" :popovertarget="switchId"
         aria-label="切换会话" :title="sessionName">
         <span class="min-w-0 truncate font-semibold">{{ sessionName }}</span><AppIcon name="down" class="shrink-0" />
       </button>
@@ -1334,12 +1525,12 @@ function reloadPage() {
         :disabled="status !== 'connected' || !supportsLockWidth" @click="toggleLockWidth">
         <AppIcon name="lock" />
       </button>
-      <button class="control shrink-0" aria-label="终端工具" title="终端工具" popovertarget="terminal-tools">
+      <button class="control shrink-0" aria-label="终端工具" title="终端工具" :popovertarget="toolsId">
         <AppIcon name="more" />
       </button>
     </header>
 
-    <nav id="quick-switch" class="terminal-popover terminal-switcher" aria-label="快速切换会话" popover
+    <nav :id="switchId" class="terminal-popover terminal-switcher" aria-label="快速切换会话" popover
       @toggle="refreshQuickSwitch">
       <p v-if="authExpired" role="status" class="text-sm text-[var(--limpet-danger)]">登录已失效</p>
       <template v-else>
@@ -1371,7 +1562,7 @@ function reloadPage() {
       </button>
     </nav>
 
-    <div id="terminal-tools" class="terminal-popover terminal-tools" aria-label="终端工具" popover
+    <div :id="toolsId" class="terminal-popover terminal-tools" aria-label="终端工具" popover
       @toggle="refreshTerminalTools">
       <div class="flex items-center gap-1 text-sm">
         <button class="control" aria-label="减小字号" title="减小字号" :disabled="fontSize <= MIN_FONT_SIZE" @click="setFontSize(fontSize - 1)">
@@ -1397,22 +1588,22 @@ function reloadPage() {
       </div>
       <form class="terminal-scrollback mt-2 grid gap-1 border-t border-[var(--limpet-line)] pt-2" novalidate
         @submit.prevent="submitScrollback">
-        <label for="terminal-scrollback" class="text-sm">回滚行数</label>
+        <label :for="scrollbackId" class="text-sm">回滚行数</label>
         <div class="flex min-w-0 gap-2">
-          <input id="terminal-scrollback" ref="scrollbackInput" type="number" inputmode="numeric" min="0"
+          <input :id="scrollbackId" ref="scrollbackInput" type="number" inputmode="numeric" min="0"
             :max="MAX_SCROLLBACK" step="1" required
             class="min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-2 text-base tabular-nums"
             :value="scrollbackDraft" :aria-invalid="scrollbackInvalid"
-            :aria-describedby="scrollbackInvalid ? 'scrollback-hint scrollback-error' : 'scrollback-hint'"
+            :aria-describedby="scrollbackInvalid ? scrollbackHintId + ' ' + scrollbackErrorId : scrollbackHintId"
             @input="editScrollback" />
           <button class="control shrink-0" type="submit" :disabled="scrollbackSaving || authExpired">应用</button>
         </div>
-        <p id="scrollback-hint" class="min-w-0 text-xs wrap-anywhere"
+        <p :id="scrollbackHintId" class="min-w-0 text-xs wrap-anywhere"
           :class="scrollback === 0 || (scrollbackDraft !== '' && Number(scrollbackDraft) === 0)
             ? 'text-[var(--limpet-warn)]' : 'text-[var(--limpet-muted)]'">
           0 表示近似无限（浏览器上限 100 万行）；设为无限且历史过多时，可能导致内存升高、重连变慢或页面卡顿
         </p>
-        <p v-if="scrollbackError" id="scrollback-error" role="alert" class="text-xs wrap-anywhere text-[var(--limpet-danger)]">
+        <p v-if="scrollbackError" :id="scrollbackErrorId" role="alert" class="text-xs wrap-anywhere text-[var(--limpet-danger)]">
           {{ scrollbackError }}
         </p>
         <p v-if="scrollbackFeedback" role="status" class="text-xs wrap-anywhere text-[var(--limpet-muted)]">
@@ -1446,8 +1637,8 @@ function reloadPage() {
       <form v-if="composerOpen" autocomplete="off"
         class="terminal-footer flex shrink-0 items-end gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] py-1"
         @submit.prevent="sendDraft(true)">
-        <label for="terminal-draft" class="sr-only">终端输入</label>
-        <textarea id="terminal-draft" ref="composerInput" v-model="draft" rows="2"
+        <label :for="draftId" class="sr-only">终端输入</label>
+        <textarea :id="draftId" ref="composerInput" v-model="draft" rows="2"
           class="terminal-draft min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-control)] px-2 py-1.5"
           autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" @keydown.enter="composerEnter"></textarea>
         <button type="button" class="control shrink-0 text-sm" :disabled="status !== 'connected' || !draft" @click="sendDraft(false)">仅发字</button>

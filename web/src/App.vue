@@ -1,25 +1,28 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, useId, useTemplateRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, useId, useTemplateRef, watch } from 'vue'
 import { tabAttention } from './attention'
 import AppIcon from './components/AppIcon.vue'
 import SessionList from './components/SessionList.vue'
 import TerminalView from './components/TerminalView.vue'
 import { useSessions } from './sessions'
+import { TerminalPool } from './terminal-pool'
 import {
   clampSidebarWidth, commitSidebarDrag, DEFAULT_WIDTH, MAX_EXPANDED_WIDTH, MIN_EXPANDED_WIDTH,
   parseSidebarLayout, previewSidebarDrag, RAIL_WIDTH, serializeSidebarLayout, SIDEBAR_LAYOUT_KEY,
   type SidebarLayout,
 } from './sidebar-layout'
 
-const store = useSessions()
-const list = useTemplateRef('list')
 const activeId = ref<string>()
-const initialName = ref('')
-const activeName = computed(() => store.sessions.value.find((s) => s.id === activeId.value)?.name ?? initialName.value)
+const pool = reactive(new TerminalPool())
+const store = useSessions((id) => pool.end(id, activeId.value))
+const list = useTemplateRef('list')
 let stopAutoRefresh: (() => void) | undefined
 const renderAttention = tabAttention(document)
 watch(() => store.unread.value.size, renderAttention, { immediate: true })
 watch(activeId, store.syncFocus, { flush: 'sync' })
+watch(store.authExpired, (expired) => {
+  if (expired) pool.retainActive(activeId.value)
+}, { flush: 'sync' })
 
 const sidebarId = useId()
 const desktopMedia = matchMedia('(min-width: 64rem)')
@@ -140,12 +143,19 @@ function resizeSidebarByKey(e: KeyboardEvent) {
   if (!pointer) saveSidebarLayout(next)
 }
 
+function activateSession(id?: string, name?: string) {
+  const previous = activeId.value
+  if (previous && previous !== id) pool.leave(previous)
+  if (id) pool.activate(id, name)
+  activeId.value = id
+  if (store.authExpired.value) pool.retainActive(id)
+}
+
 function open(id: string, name: string) {
   const entering = !activeId.value
   const switching = activeId.value !== undefined && activeId.value !== id
-  activeId.value = id
+  activateSession(id, name)
   store.markSeen(id)
-  initialName.value = name
   // PWA/浏览器的返回手势依赖历史栈：进终端压一条记录；终端间切换原地替换，
   // 保证无论切过几个会话，一次返回都直接回到会话列表。不改 URL 路径。
   if (entering) history.pushState({ limpetSession: id, limpetName: name }, '')
@@ -158,19 +168,14 @@ function back() {
     history.back()
     return
   }
-  activeId.value = undefined
+  activateSession()
   void store.refresh({ silent: true })
 }
 
 function onPopState(e: PopStateEvent) {
   const state = e.state as { limpetSession?: string; limpetName?: string } | null
-  if (state?.limpetSession) {
-    activeId.value = state.limpetSession
-    initialName.value = state.limpetName ?? ''
-    return
-  }
-  activeId.value = undefined
-  void store.refresh({ silent: true })
+  activateSession(state?.limpetSession, state?.limpetName)
+  if (!state?.limpetSession) void store.refresh({ silent: true })
 }
 
 onMounted(() => {
@@ -209,37 +214,42 @@ onBeforeUnmount(() => {
       @toggle-sidebar="desktop && !pointer && saveSidebarLayout({ ...committed, collapsed: !committed.collapsed })"
       @open="open"
     />
-    <TerminalView
-      v-if="activeId"
-      :key="activeId"
-      :session-id="activeId"
-      :session-name="activeName"
-      :active-harness="store.harnessFor(activeId)"
-      :sessions="store.sessions.value"
-      :unread="store.unread.value"
-      :sessions-loading="store.loading.value"
-      :sessions-refreshing="store.refreshing.value"
-      :sessions-error="store.loadError.value"
-      :auth-expired="store.authExpired.value"
-      :scrollback="store.scrollback.value"
-      :sidebar-resizing="sidebarResizing"
-      :order="store.order.value"
-      :load-scrollback="store.loadScrollback"
-      :save-scrollback="store.saveScrollback"
-      @refresh-sessions="store.refresh"
-      @session-auth-expired="store.authExpired.value = true"
-      @open-session="open"
-      @back="back"
-    />
-    <main v-else class="hidden min-h-0 min-w-0 place-items-center lg:grid">
-      <div class="grid justify-items-center gap-4 text-sm text-[var(--limpet-muted)]">
-        <AppIcon name="terminal" />
-        <p>选择会话以打开终端</p>
-        <button v-if="!store.authExpired.value" class="control" @click="list?.openCreate()">
-          <AppIcon name="add" /> 新建会话
-        </button>
-      </div>
-    </main>
+    <div class="terminal-stage" :data-list-view="!activeId || undefined">
+      <TerminalView
+        v-for="slot in pool.mounted"
+        :key="slot.id"
+        :active="slot.id === activeId"
+        :ended="slot.ended"
+        :session-id="slot.id"
+        :session-name="store.sessions.value.find((session) => session.id === slot.id)?.name ?? slot.initialName"
+        :active-harness="store.harnessFor(slot.id)"
+        :sessions="store.sessions.value"
+        :unread="store.unread.value"
+        :sessions-loading="store.loading.value"
+        :sessions-refreshing="store.refreshing.value"
+        :sessions-error="store.loadError.value"
+        :auth-expired="store.authExpired.value"
+        :scrollback="store.scrollback.value"
+        :sidebar-resizing="sidebarResizing"
+        :order="store.order.value"
+        :load-scrollback="store.loadScrollback"
+        :save-scrollback="store.saveScrollback"
+        @refresh-sessions="store.refresh"
+        @session-auth-expired="store.authExpired.value = true"
+        @evict="pool.remove(slot.id)"
+        @open-session="open"
+        @back="back"
+      />
+      <main v-if="!activeId" class="hidden h-full place-items-center lg:grid">
+        <div class="grid justify-items-center gap-4 text-sm text-[var(--limpet-muted)]">
+          <AppIcon name="terminal" />
+          <p>选择会话以打开终端</p>
+          <button v-if="!store.authExpired.value" class="control" @click="list?.openCreate()">
+            <AppIcon name="add" /> 新建会话
+          </button>
+        </div>
+      </main>
+    </div>
     <div class="sidebar-resizer hidden lg:block" role="separator" aria-orientation="vertical" tabindex="0"
       aria-label="调整侧边栏宽度" :aria-controls="sidebarId" :aria-valuemin="RAIL_WIDTH"
       :aria-valuemax="MAX_EXPANDED_WIDTH" :aria-valuenow="sidebarWidth"
