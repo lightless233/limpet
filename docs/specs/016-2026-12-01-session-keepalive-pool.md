@@ -1,7 +1,7 @@
 # Spec 016：前端 6 会话 LRU 保活池（Session Keepalive Pool）
 
 - 日期：2026-12-01
-- 状态：定稿（可实施）
+- 状态：已实施并上线验收通过（`aa902b7`）
 - 关联与范围：
   - 纯前端实现（`web/`）；**零后端改动**：不修改 `server/`、`go.mod`、`go.sum` 及任何 HTTP / WebSocket 协议，不改变侧边栏 `session.attached` 绿点语义；
   - 不修改既有 `tests/limet-reconnect-browser-test.mjs`，不更改共享开发 home `~/.limpet-dev/settings.json`；
