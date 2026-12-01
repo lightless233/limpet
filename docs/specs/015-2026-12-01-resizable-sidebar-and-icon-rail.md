@@ -1,7 +1,7 @@
 # Spec 015：PC Web 侧边栏自由调宽与收起图标轨（Icon Rail）
 
 - 日期：2026-12-01
-- 状态：待复核（已收口 Round-1 GPT 审计）
+- 状态：定稿（可实施）
 - 关联与范围：
   - 仅针对桌面双栏布局（与 Tailwind `lg:` 统一为 `>= 64rem`）；移动端与窄屏（`< 64rem`）单栏列表 ↔ 终端切换交互保持完全不变；
   - 零后端改动：不修改 `server/`、`go.mod`、`go.sum` 及任何 HTTP / WebSocket 协议，偏好仅存浏览器 `localStorage`；
@@ -39,7 +39,7 @@
   - **`dragPreview: { width: number; collapsed: boolean } | null`**（仅在主动拖拽期间存在；有效显示状态恒为 `dragPreview ?? committed`）。
 - **提交与取消规则**：
   - 仅在有效 `pointerup`（匹配起拖 `pointerId` 且已进入拖拽态）提交一次：更新 `committed` 并写入 `localStorage`；若 `dragPreview.collapsed === true`，提交时保留原 `committed.width` 不覆盖，确保后续一键展开恢复拖前展开宽度；
-  - 以下任一情况立即执行 `cancelDrag()`（清空 `dragPreview = null`、归零 `sidebarResizing = false`、移除临时监听，**绝不**写回 `localStorage`）：
+  - 以下任一情况立即执行 `cancelDrag()`（清空待判定起手指针与 `dragPreview = null`、按需 `releasePointerCapture` 释放尚未解除的指针捕获、归零 `sidebarResizing = false`、移除临时监听，**绝不**写回 `localStorage`；即使指针位移尚未越过 `3px` 阈值也一并清理）：
     1. 拖拽期间按 `Escape`；
     2. 触发 `pointercancel` 或意外 `lostpointercapture`（正常 `pointerup` 释放 capture 后不得二次触发）；
     3. 视口退出 `>= 64rem` 桌面断点；
@@ -83,7 +83,7 @@
   1. `scheduleFit()` 入口及已排队的 `requestAnimationFrame` / 粗指针定时器回调；
   2. FIFO 写入屏障 `terminal.write('', callback)` 内部即将执行 `fitLayout()` 之前；
   3. 新连接 `openTerminal()` 收到 `ready` 时（若此时 `fitPaused` 为真，仍注册 `terminal.onResize(...)` 与 `observeLayout(...)`，但将首次 `fitLayout()` 与首次 `reportResize()` 挂起，避免拖拽中上报中间尺寸）；
-- **统一释放**：仅当 `fitPaused` 变为 `false`（即 `sidebarResizing` 与 `pinching` 均结束后）且存在挂起、当前连接有效、非锁宽时，以最终 DOM 尺寸合并执行一次 fit；若是挂起的 `openTerminal` 首次同步，即便新尺寸与初始尺寸相等也补发一次当前尺寸（确保后端同步客户端视口），普通挂起则按 `fitLayout()` 仅在行列变化时发 1 帧；
+- **统一释放**：由 `watch(() => props.sidebarResizing)` 与既有 `endPinch()` 共同调用同一释放入口；仅当 `fitPaused` 变为 `false`（即 `sidebarResizing` 与 `pinching` 均结束后）且存在挂起、当前连接有效、非锁宽时，以最终 DOM 尺寸合并执行一次 `fitLayout()`；若是挂起的 `openTerminal` 首次同步且 `fitLayout()` 因尺寸未变未触发 `onResize`，显式补发一次当前尺寸（确保后端同步客户端视口），普通挂起或锁宽场景在尺寸未变化时不发非零 `resize` 帧；
 - **锁宽与焦点守卫**：
   - 锁宽模式（`lockedWidth === true`）的 `onopen` 握手帧 `{"type":"resize","cols":0,"rows":0}` 与本地 `horizontalRange`/`syncRail()` 同步不受暂停影响；
   - `openTerminal()` 结束时的自动 `terminal.focus()` 仅额外避让 `.sidebar-resizer`（避免重连抢走正在操作分隔条的键盘焦点），**保留**点击侧栏会话后自动聚焦终端的既有流畅体验。
@@ -105,7 +105,7 @@
 
 ### 4.1 纵向三段结构与 `56px` 空间预算
 
-- 图标轨滚动容器采用 `scrollbar-width: none`（配合 `::-webkit-scrollbar { display: none }`），避免 Windows/Linux 传统 `16px` 滚动条挤占 `56px` 宽度导致按钮溢出或偏心；所有角标严格绘制在 `40×40px` 按钮盒模型内部（不使用外伸负偏移）。
+- 图标轨滚动容器采用 `scrollbar-width: none`（配合 `::-webkit-scrollbar { display: none }`），避免 Windows/Linux 传统 `16px` 滚动条挤占 `56px` 宽度导致按钮溢出或偏心；所有角标严格绘制在 `40×40px` 按钮盒模型内部（不使用外伸负偏移）；桌面端默认 `safe-area-inset-left` 为 `0`，如需兼容非零左侧安全区只需在图标轨列宽计入 `env(safe-area-inset-left)`（`calc(56px + env(safe-area-inset-left))`）。
 1. **顶部固定区**（下边界分隔线）：
    - **展开侧边栏**按钮（`panelOpen` 图标，`aria-label="展开侧边栏"`，`title="展开侧边栏"`）；
    - **新建会话**按钮（`add` 图标，`aria-label="新建会话"`，`title="新建会话"`，`authExpired` 时隐藏；点击直接调用 `openCreate()`，不强制展开侧栏）。
@@ -115,9 +115,9 @@
    - **工作区分组**：
      - 沿用现有 `workspaces` 顺序，跳过空且未折叠组（如空「临时工作区」不留孤立分隔线）；
      - 相邻可见组之间渲染轻细水平分隔线；
-     - **已折叠非空工作区（`collapsed.has(group.key)` 且 `group.items.length > 0`）**：渲染 1 个 `40×40px` 文件夹按钮（`folder` 图标 + 内置右下角数量角标；组内关注状态通过既有 `rowStatus(s)` 聚合，按 `error > blocked > working > done` 优先级显示右上角微状态点，已读 `done` 不误亮），点击原地展开该组；
+     - **已折叠非空工作区（`collapsed.has(group.key)` 且 `group.items.length > 0`）**：渲染 1 个 `40×40px` 文件夹按钮（具备含完整工作区名与会话数的 `aria-label`、`folder` 图标 + 内置右下角数量角标；组内关注状态通过既有 `rowStatus(s)` 聚合，按 `error > blocked > working > done` 优先级显示右上角微状态点，已读 `done` 不误亮），点击原地展开该组；
    - **会话图标块**（未折叠组内每个会话）：
-     - `40×40px` 圆角按钮，绑定 `:disabled="closing.has(s.id)"`（沿用 `S10` 关闭中禁用语义）与 `:aria-current="activeId === s.id ? 'true' : undefined"`；
+     - `40×40px` 圆角按钮，具备含完整会话名与可见状态的 `aria-label`，绑定 `:disabled="closing.has(s.id)"`（沿用 `S10` 关闭中禁用语义）与 `:aria-current="activeId === s.id ? 'true' : undefined"`；
      - **工具色系**：复用 `command-badge` 深/浅双主题色系（`codex` 紫、`agy` 琥珀、`zsh/bash/sh/fish` 蓝、其余灰）作低饱和底色与边框；
      - **中心紧凑首标（Monogram）**：纯函数确定性生成（不维护庞大手工 Unicode 表）：
        - 跳过首部空白与标点；空串兜底 `?`；
@@ -132,8 +132,8 @@
 
 ### 4.2 图标轨右侧悬停详情浮卡
 
-- 使用原生 `popover="hint"` + `role="tooltip"`，与展开态 `cwdTip` 互斥并共用一套稳健的显示/延时关闭生命周期：
-  - **跨间隙可移入（WCAG 1.4.13）**：触发器 `pointerleave` / `blur` 使用约 `120ms` 延迟关闭（与现有 `cwdTip` 一致），指针移入浮卡时取消关闭定时器，离开浮卡后再延迟关闭；
+- 使用原生 `popover="hint"` + `role="tooltip"`，由鼠标悬停（`pointerType === 'mouse'`）或键盘聚焦（`:focus-visible`）触发，与展开态 `cwdTip` 互斥并共用一套稳健的显示/延时关闭生命周期：
+  - **跨间隙可移入与焦点保持（WCAG 1.4.13）**：触发器 `pointerleave` / `blur` 使用约 `120ms` 延迟关闭（与现有 `cwdTip` 一致）；若触发器仍处于键盘聚焦可见状态（`:focus-visible`）仅鼠标移出不误关，指针移入浮卡时取消关闭定时器，直至鼠标移出与失焦皆成立后再延迟关闭；
   - **显式立即收口**：按 `Escape`（应用显式监听关闭，兼容不支持 `popover="hint"` 退化为 `manual` 的浏览器，关闭后须待新的悬停/聚焦再触发）、列表滚动、点击打开会话/新建/展开组、切换 `isRail`、打开模态框或开始拖拽分隔条时，同步取消待显示定时器并立即隐藏；
   - **可见性校验与边界约束**：显示前检查触发元素 `isConnected` 且 `rect.width > 0 && rect.height > 0`；锚定在目标右侧 `left = rect.right + 8`，垂直夹逼在视口 `[8, innerHeight - height - 8]`，设 `max-width: min(20rem, calc(100vw - 72px))` 与 `max-height: calc(100dvh - 16px); overflow: auto`，长会话名/长路径不溢出视口；
   - **内容**：会话块显示完整名、状态文案（复用 `SessionStatus` `:compact="true"` 或 `使用中`/`空闲`）、所属工作区名、命令标签与创建时间；折叠工作区块显示工作区名、会话数与完整路径。
@@ -166,7 +166,7 @@
    - **零 PTY 非零 Resize 风暴**：在已连接真实 PTY 终端上抓包 WebSocket，15+ 步连续拖拽分隔条跨显著列宽变化（如 `288px -> 420px`）后松手，断言拖拽中发出的非零 `{"type":"resize",...}` 帧数为 **`0`**、松手后收到 **`1`** 帧匹配最终尺寸；覆盖锁宽模式拖拽（不发非零 `resize`，仅更新横滚条，且不误算握手 `resize(0,0)`）与拖拽期间重连换代；一键收起/展开立即更新终端列数；
    - **图标轨、浮卡与联动**：`56px` 滚动状态下零横向溢出；验证首标、双主题工具色系、选中环与 Spec 012 状态条不互盖、关闭中会话按钮禁用（`closing`）；鼠标悬停图标块右侧弹出详情浮卡，指针跨 `8px` 间隙移入浮卡不消失，`Escape`/滚动/切态立即关闭；点击会话直切不展开侧栏、点击已折叠文件夹原地展开、点击 `+` 打开新建弹窗；验证 `.terminal-switcher` 在 `56/288/400px` 下紧贴侧栏右缘对齐，以及 `container-type: inline-size` 下 4 类 Top Layer 浮层（`dialog`、`presetMenu`、`cwdTip`、`railTip`）无裁切错位；
    - **窄屏回退与 `authExpired`**：收起为 `56px` 后缩至 `375×812` 恢复全宽展开且无分隔条，拉回 `1440×900` 恢复 `56px`；验证图标轨 `authExpired` 态下仍可见可点「刷新页面」按钮。
-5. **既有回归串行全绿**：停止专项测试 server、清理本轮测试会话并释放 `server.lock` 后，传入 `SERVER_BIN="$PWD/.runtime/limpet-server-015"` **原样运行** `tests/limet-reconnect-browser-test.mjs`（S1–S10）全部通过；最后用普通 `kill` 收尾并清理临时脚本与 `.runtime/limpet-server-015`（不动正式 `~/.limpet` 与历史 handoff 文件）。
+5. **既有回归串行全绿**：先经 API 关闭本轮测试会话并确认清理完成，再普通 `kill` 停止专项测试 server 释放 `server.lock` 与端口，然后传入 `SERVER_BIN="$PWD/.runtime/limpet-server-015"` **原样运行** `tests/limet-reconnect-browser-test.mjs`（S1–S10）全部通过；最后用普通 `kill` 收尾并清理临时脚本与 `.runtime/limpet-server-015`（不动正式 `~/.limpet` 与历史 handoff 文件）。
 
 ### 6.4 人工观感与手感验收（自动化通过后由用户确认）
 
