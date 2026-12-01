@@ -207,6 +207,7 @@
 .terminal-selection {
   position: absolute;
   inset: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  z-index: 1;
   background: var(--limpet-canvas);
   color: var(--limpet-text);
 }
@@ -215,7 +216,7 @@
   overflow: auto;
   overflow-anchor: none;
   overscroll-behavior: contain;
-  padding-bottom: 0.5rem;
+  padding-bottom: max(2rem, calc(env(safe-area-inset-bottom) + 1rem));
 }
 
 .terminal-selection-text {

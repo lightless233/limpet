@@ -1253,7 +1253,6 @@ async function toggleSelection() {
   terminal.blur()
   realtimeInput.value?.blur()
   composerInput.value?.blur()
-  composerOpen.value = false
   resetRealtimeInput()
   if (status.value === 'reconnecting') selectionOverlappedReconnect = true
   const view = { snapshot, window: initialSelectionWindow(snapshot) }
@@ -1419,22 +1418,26 @@ function reloadPage() {
       </p>
     </div>
 
-    <div v-if="fatalError" class="min-h-0 flex-1 overflow-auto p-4 text-sm text-[var(--limpet-danger)]">
-      {{ fatalError }}
-    </div>
-    <div v-else class="terminal-viewport relative flex min-h-0 min-w-0 flex-1 flex-col"
-      :class="{ 'terminal-locked': lockedWidth, 'terminal-selecting': selectionOpen }">
-      <div class="flex min-h-0 min-w-0 flex-1 flex-col" :inert="selectionOpen || status === 'connecting' || status === 'reconnecting'"
-        :aria-hidden="selectionOpen ? 'true' : undefined">
-        <div ref="terminalFrame" class="terminal-frame min-h-0 min-w-0 flex-1">
-          <div ref="terminalHost" class="terminal-host"></div>
-        </div>
-        <div v-show="lockedWidth && horizontalRange" ref="rail" class="terminal-pan shrink-0"
-          role="region" tabindex="0" aria-label="横向滚动终端" @scroll.passive="panTerminal">
-          <div :style="{ width: 'calc(100% + ' + horizontalRange + 'px)' }"></div>
-        </div>
-        <output v-if="pinchLabel" class="terminal-pinch-size">{{ fontSize }} px</output>
+    <!-- 选择层覆盖当前输入栏并保留其占位，避免切换时改变终端尺寸。 -->
+    <div class="terminal-body relative flex min-h-0 min-w-0 flex-1 flex-col">
+      <div v-if="fatalError" class="min-h-0 flex-1 overflow-auto p-4 text-sm text-[var(--limpet-danger)]">
+        {{ fatalError }}
       </div>
+      <div v-else class="terminal-viewport relative isolate flex min-h-0 min-w-0 flex-1 flex-col"
+        :class="{ 'terminal-locked': lockedWidth, 'terminal-selecting': selectionOpen }">
+        <div class="flex min-h-0 min-w-0 flex-1 flex-col" :inert="selectionOpen || status === 'connecting' || status === 'reconnecting'"
+          :aria-hidden="selectionOpen ? 'true' : undefined">
+          <div ref="terminalFrame" class="terminal-frame min-h-0 min-w-0 flex-1">
+            <div ref="terminalHost" class="terminal-host"></div>
+          </div>
+          <div v-show="lockedWidth && horizontalRange" ref="rail" class="terminal-pan shrink-0"
+            role="region" tabindex="0" aria-label="横向滚动终端" @scroll.passive="panTerminal">
+            <div :style="{ width: 'calc(100% + ' + horizontalRange + 'px)' }"></div>
+          </div>
+          <output v-if="pinchLabel" class="terminal-pinch-size">{{ fontSize }} px</output>
+        </div>
+      </div>
+
       <section v-if="selection" class="terminal-selection flex min-h-0 flex-col" aria-label="终端文本选择">
         <div class="terminal-selection-chrome flex shrink-0 items-center justify-between border-b border-[var(--limpet-line)] px-2 text-sm">
           <span>选择文本</span>
@@ -1457,51 +1460,53 @@ function reloadPage() {
           <p v-else class="py-2 text-sm text-[var(--limpet-muted)]">暂无终端文本</p>
         </div>
       </section>
-    </div>
 
-    <form v-if="composerOpen" autocomplete="off"
-      class="terminal-footer flex shrink-0 items-end gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] py-1"
-      @submit.prevent="sendDraft(true)">
-      <label for="terminal-draft" class="sr-only">终端输入</label>
-      <textarea id="terminal-draft" ref="composerInput" v-model="draft" rows="2"
-        class="terminal-draft min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-control)] px-2 py-1.5"
-        autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" @keydown.enter="composerEnter"></textarea>
-      <button type="button" class="control shrink-0 text-sm" :disabled="status !== 'connected' || !draft" @click="sendDraft(false)">仅发字</button>
-      <button type="submit" class="control control-primary shrink-0 text-sm" :disabled="status !== 'connected'">发送</button>
-    </form>
-
-    <div class="terminal-footer terminal-keys min-w-0 shrink-0 flex-col gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] pt-1">
-      <div class="terminal-key-row flex min-w-0 items-stretch gap-1">
-        <div class="flex min-w-0 flex-1 items-start gap-1 overflow-x-auto overscroll-x-contain"
-          aria-label="终端快捷键" :inert="selectionOpen">
-          <button v-for="k in KEY_DEFS" :key="k.label" class="control shrink-0 text-sm" :disabled="selectionOpen"
-            @pointerdown="k.bytes === '\r' ? keepDesktopRealtimeFocus($event) : keepRealtimeFocus($event)"
-            @click="sendKey(k.bytes)">{{ k.label }}</button>
-          <button class="control shrink-0 text-sm" title="粘性 Ctrl：点亮后下一个字母以 Ctrl 组合发送"
-            :aria-pressed="ctrlSticky" :disabled="selectionOpen" @pointerdown="keepRealtimeFocus" @click="toggleCtrl">Ctrl</button>
-        </div>
-        <div class="flex shrink-0 items-start gap-1 border-l border-[var(--limpet-line)] pl-1">
-          <button class="control" aria-label="选择文本" title="选择文本" :aria-pressed="selectionOpen"
-            :disabled="!selectionOpen && (!term || !!fatalError)" @click="toggleSelection">
-            <AppIcon name="selection" />
-          </button>
-          <button class="control" aria-label="输入条" title="输入条" :aria-expanded="composerOpen" @click="toggleComposer">
-            <AppIcon name="composer" />
-          </button>
-        </div>
-      </div>
-      <form v-if="!composerOpen && !selectionOpen" class="flex min-w-0 gap-1" autocomplete="off" @submit.prevent="submitRealtime">
-        <input ref="realtimeInput" type="search" name="limpet-terminal-input" aria-label="实时输入" placeholder="实时输入"
-          class="terminal-realtime min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-control)] px-2"
-          autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" :disabled="status !== 'connected'"
-          @focus="realtimeFocus" @click="restoreSentinelCaret" @blur="realtimeBlur"
-          @keydown="realtimeKey" @beforeinput="realtimeBeforeInput"
-          @input="realtimeEdit" @compositionstart="startComposition" @compositionend="endComposition" @paste="realtimePaste" />
-        <button type="submit" class="control shrink-0" aria-label="发送回车" title="发送回车"
-          :disabled="status !== 'connected'" @pointerdown="keepDesktopRealtimeFocus">
-          <AppIcon name="enter" />
-        </button>
+      <form v-if="composerOpen" autocomplete="off"
+        class="terminal-footer flex shrink-0 items-end gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] py-1"
+        :class="{ invisible: selectionOpen }" :inert="selectionOpen"
+        :aria-hidden="selectionOpen ? 'true' : undefined" @submit.prevent="sendDraft(true)">
+        <label for="terminal-draft" class="sr-only">终端输入</label>
+        <textarea id="terminal-draft" ref="composerInput" v-model="draft" rows="2"
+          class="terminal-draft min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-control)] px-2 py-1.5"
+          autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" @keydown.enter="composerEnter"></textarea>
+        <button type="button" class="control shrink-0 text-sm" :disabled="status !== 'connected' || !draft" @click="sendDraft(false)">仅发字</button>
+        <button type="submit" class="control control-primary shrink-0 text-sm" :disabled="status !== 'connected'">发送</button>
       </form>
+
+      <div class="terminal-footer terminal-keys min-w-0 shrink-0 flex-col gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] pt-1"
+        :class="{ invisible: selectionOpen }" :inert="selectionOpen" :aria-hidden="selectionOpen ? 'true' : undefined">
+        <div class="terminal-key-row flex min-w-0 items-stretch gap-1">
+          <div class="flex min-w-0 flex-1 items-start gap-1 overflow-x-auto overscroll-x-contain"
+            aria-label="终端快捷键">
+            <button v-for="k in KEY_DEFS" :key="k.label" class="control shrink-0 text-sm" :disabled="selectionOpen"
+              @pointerdown="k.bytes === '\r' ? keepDesktopRealtimeFocus($event) : keepRealtimeFocus($event)"
+              @click="sendKey(k.bytes)">{{ k.label }}</button>
+            <button class="control shrink-0 text-sm" title="粘性 Ctrl：点亮后下一个字母以 Ctrl 组合发送"
+              :aria-pressed="ctrlSticky" :disabled="selectionOpen" @pointerdown="keepRealtimeFocus" @click="toggleCtrl">Ctrl</button>
+          </div>
+          <div class="flex shrink-0 items-start gap-1 border-l border-[var(--limpet-line)] pl-1">
+            <button class="control" aria-label="选择文本" title="选择文本" :aria-pressed="selectionOpen"
+              :disabled="!selectionOpen && (!term || !!fatalError)" @click="toggleSelection">
+              <AppIcon name="selection" />
+            </button>
+            <button class="control" aria-label="输入条" title="输入条" :aria-expanded="composerOpen" @click="toggleComposer">
+              <AppIcon name="composer" />
+            </button>
+          </div>
+        </div>
+        <form v-if="!composerOpen" class="flex min-w-0 gap-1" autocomplete="off" @submit.prevent="submitRealtime">
+          <input ref="realtimeInput" type="search" name="limpet-terminal-input" aria-label="实时输入" placeholder="实时输入"
+            class="terminal-realtime min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-control)] px-2"
+            autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" :disabled="status !== 'connected'"
+            @focus="realtimeFocus" @click="restoreSentinelCaret" @blur="realtimeBlur"
+            @keydown="realtimeKey" @beforeinput="realtimeBeforeInput"
+            @input="realtimeEdit" @compositionstart="startComposition" @compositionend="endComposition" @paste="realtimePaste" />
+          <button type="submit" class="control shrink-0" aria-label="发送回车" title="发送回车"
+            :disabled="status !== 'connected'" @pointerdown="keepDesktopRealtimeFocus">
+            <AppIcon name="enter" />
+          </button>
+        </form>
+      </div>
     </div>
   </main>
 </template>

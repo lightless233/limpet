@@ -973,6 +973,12 @@ function fmtTime(iso: string) {
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 
+.session-list > header,
+.session-groups {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .session-row { transition: background-color 120ms ease; }
 .session-row:hover { background: var(--limpet-hover-soft); }
 .session-row-active,
