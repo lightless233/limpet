@@ -689,6 +689,10 @@ function keepRealtimeFocus(event: PointerEvent) {
   if (event.isPrimary && event.button === 0 && document.activeElement === realtimeInput.value) event.preventDefault()
 }
 
+function keepDesktopRealtimeFocus(event: PointerEvent) {
+  if (!coarsePointer.matches) keepRealtimeFocus(event)
+}
+
 function syncViewport() {
   const viewport = window.visualViewport
   const visualOnlyResize = viewport && Math.abs(viewport.scale - 1) < 0.01 && viewport.height < window.innerHeight - 1
@@ -1020,7 +1024,7 @@ function writeRealtimeMirror() {
   sentinel = !synced && document.activeElement === input && realtimeActive()
   const value = sentinel ? INPUT_SENTINEL : synced
   if (input.value !== value) input.value = value
-  if (sentinel) input.setSelectionRange(1, 1)
+  if (sentinel && (input.selectionStart !== 1 || input.selectionEnd !== 1)) input.setSelectionRange(1, 1)
 }
 
 function restoreSentinelCaret() {
@@ -1161,6 +1165,7 @@ function sendRealtimeControl(bytes: string, syncTail = false): boolean {
     return false
   }
   const sent = sendUserInput(encoder.encode(bytes))
+  if (sent && bytes === '\r' && coarsePointer.matches) input?.blur()
   resetRealtimeInput()
   return sent
 }
@@ -1447,7 +1452,8 @@ function reloadPage() {
       <div class="flex min-w-0 items-stretch gap-1">
         <div class="flex min-w-0 flex-1 items-start gap-1 overflow-x-auto overscroll-x-contain" aria-label="终端快捷键">
           <button v-for="k in KEY_DEFS" :key="k.label" class="control shrink-0 text-sm" :disabled="selectionOpen"
-            @pointerdown="keepRealtimeFocus" @click="sendKey(k.bytes)">{{ k.label }}</button>
+            @pointerdown="k.bytes === '\r' ? keepDesktopRealtimeFocus($event) : keepRealtimeFocus($event)"
+            @click="sendKey(k.bytes)">{{ k.label }}</button>
           <button class="control shrink-0 text-sm" title="粘性 Ctrl：点亮后下一个字母以 Ctrl 组合发送"
             :aria-pressed="ctrlSticky" :disabled="selectionOpen" @pointerdown="keepRealtimeFocus" @click="toggleCtrl">Ctrl</button>
         </div>
@@ -1469,7 +1475,7 @@ function reloadPage() {
           @keydown="realtimeKey" @beforeinput="realtimeBeforeInput"
           @input="realtimeEdit" @compositionstart="startComposition" @compositionend="endComposition" @paste="realtimePaste" />
         <button type="submit" class="control shrink-0" aria-label="发送回车" title="发送回车"
-          :disabled="status !== 'connected'" @pointerdown="keepRealtimeFocus">
+          :disabled="status !== 'connected'" @pointerdown="keepDesktopRealtimeFocus">
           <AppIcon name="enter" />
         </button>
       </form>
