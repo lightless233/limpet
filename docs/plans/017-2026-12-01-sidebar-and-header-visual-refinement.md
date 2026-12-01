@@ -2,45 +2,49 @@
 
 - 对应 Spec：[Spec 017](../specs/017-2026-12-01-sidebar-and-header-visual-refinement.md)
 - 日期：2026-12-01
-- 范围：纯前端（`web/`）及 `tests/limet-reconnect-browser-test.mjs`（仅同步 `S10` 契约）；零后端改动（`server/`、`go.mod`、`go.sum` 不变），不动 `~/.limpet-dev/settings.json`。
+- 范围：纯前端（`web/`）及 `tests/limet-reconnect-browser-test.mjs`（仅同步 `S10` 契约）；零后端改动（`server/`、`go.mod`、`go.sum` 不变），不动 `~/.limpet-dev/settings.json` 与 `~/.limpet-dev/order.json`。
 
 ## 工程单元与集成顺序
 
-按 `单元 1 → 单元 2 → 单元 3` 顺序推进：单元 1 完成图标补充与 `SessionList.vue` 的三段式结构、统一 `···` 共享菜单、会话详情弹窗及桌面直拖/移动手柄分离；单元 2 完成 `TerminalView.vue` 与 `style.css` 的终端顶栏精修（桌面隐藏返回、纯面包屑标题与幽灵工具按钮）；单元 3 同步更新 `S10`、构建内嵌二进制并串行完成 Playwright 专项验收与 `S1–S10` 全量回归。
+按 `单元 1 → 单元 2 → 单元 3` 顺序推进：单元 1 完成图标补充与 `SessionList.vue` 的三段式结构、三通道正交绘制、共享 `···` 菜单控制器、会话详情只读弹窗及桌面直拖/移动手柄分离；单元 2 完成 `TerminalView.vue` 与 `style.css` 的终端顶栏分层精修、跨断点 `quick-switch` 收口及全局非 tooltip popover 守卫统一；单元 3 同步更新 `S10`、构建内嵌二进制并串行完成 Playwright 专项验收与 `S1–S10` 全量回归。
 
 ---
 
-### 单元 1：侧边栏三段式重构、共享 `···` 菜单、会话详情与桌面直拖排序
+### 单元 1：侧边栏三段式重构、三通道绘制、共享 `···` 菜单与直拖排序
 
-- **目标**：在 `AppIcon.vue` 与 `SessionList.vue` 中落地「静默阅读、悬停出操作、展开与图标轨对称」的统一侧栏体验，消除高亮截断、手柄分裂与 `cwdTip` 遮挡。
-- **涉及模块**：`web/src/components/AppIcon.vue`、`web/src/components/SessionList.vue`。
+- **目标**：在 `AppIcon.vue`、`SessionList.vue` 与 `App.vue`（仅当侧栏有效宽度需联动关闭菜单时）中落地统一侧栏体验，彻底解决高亮截断、手柄分裂、状态/选中/排序线绘制冲突、`cwdTip` 遮挡与共享 popover 切换竞态。
+- **涉及模块**：`web/src/components/AppIcon.vue`、`web/src/components/SessionList.vue`、`web/src/App.vue`（按需传 `sidebarWidth` 或通过有效布局监听收口菜单）。
 - **核心边界与要求**：
   - **图标补充（`AppIcon.vue`）**：新增 `copy` 与 `info` 两个 18×18 SVG 路径（`viewBox="0 0 24 24"`）；
-  - **三段式结构（`SessionList.vue`）**：
-    - 顶栏仅保留 `heading "Limpet"` 与桌面收起按钮（`panelClose`，细指针默认 `opacity: 0`、悬停侧栏或 `:focus-visible` 为 `1`；粗指针保持低对比可见）；移除旧 `@container` 隐藏品牌与新建文案的补丁；
+  - **三段式结构与幽灵按钮（`SessionList.vue`）**：
+    - 顶栏仅保留 `heading "Limpet"` 与桌面收起按钮（`panelClose`，细指针默认 `opacity: 0`、悬停侧栏或 `:focus`/`:focus-visible` 为 `1`，粗指针常驻低对比可见）；移除旧 `@container` 隐藏品牌与新建文案的补丁，保留有用窄栏紧凑排版与粗指针状态降级；
     - 顶栏下方独立渲染通栏拆分主按钮「`+ 新建会话 | ▾`」（`!authExpired` 时显示）；
-    - 底部固定 `<footer class="sidebar-footer">` 渲染无底色幽灵「刷新」与「浅色/深色」按钮（`!authExpired` 时显示，与 `56px` 图标轨底栏位置对称）；
-  - **工作区行与会话行统一交互**：
-    - 移除展开态 `cwdTip` 元素与相关逻辑（保持图标轨 `railTip` 完整不受影响）；
-    - 工作区行整行统一圆角 hover 高亮，左侧仅保留单个旋转折叠箭头 + 工作区名；静默态仅折叠时右端轻显数量，hover/聚焦/菜单打开时原地切换为 `···`（粗指针常驻可见）；
-    - 会话行移除行内「重命名」「关闭」双按钮，选中态左侧改为 `::before` 上下内缩圆角短竖条；hover/聚焦/菜单打开时右端浮现 `···`（粗指针常驻可见，`closing` 时禁用行入口与 `···`）；
-    - 使用**单个共享 `<div popover="auto">` 浮层**承载工作区菜单（完整路径 + 一键复制 + `Shell`/`Codex`/`Agy` 预设新建）与会话菜单（重命名、会话详情、分隔线、红色高亮「关闭会话」），统一处理相对触发按钮的视口夹逼定位、同按钮切换关闭、滚动/`Escape`/拖拽/切态/目标结束自动关闭；
-    - 复用既有 `<dialog ref="dialog">` 新增 `mode: 'details'` 渲染「会话详情」（名称、状态、完整路径+复制、命令、创建时间、会话 ID+复制）；复制辅助函数支持在 `<dialog>` 内将兜底 textarea 挂入对应容器内执行 `execCommand('copy')`；
+    - 底部固定 `<footer class="sidebar-footer">` 渲染无底色幽灵「刷新」与「浅色/深色」按钮（`!authExpired` 时显示，与 `56px` 图标轨底栏对称）；幽灵样式不覆盖无层 `display` 且显式保留 hover/active 反馈；
+  - **工作区行、会话行与三通道正交绘制**：
+    - 移除展开态 `cwdTip`（保持 `railTip` 完整）；
+    - 工作区行整行圆角 hover 高亮，左侧单折叠箭头 + 标题；细指针展开无数字、折叠右端轻显数字并在 hover/聚焦/菜单打开时原地切为 `···`（粗指针常驻可见且与数字不重叠）；
+    - 会话行移除行内「重命名」「关闭」双按钮，细指针静默态回收操作列宽度、hover/聚焦/菜单打开时右端浮现 `···`（粗指针常规流常驻可见，`closing` 禁用入口与 `···`）；
+    - **三通道分离**：左指示条独占 `::before`（覆盖未选中+有状态、选中+有状态、选中+无状态三种组合，绝不叠双左条）、排序插入线独占 `box-shadow`、扫光/呼吸独占 `.row-effect`；
+  - **单一共享 `popover="auto"` 控制器与会话详情 `<dialog>`**：
+    - 单个 `<div ref="actionMenu" popover="auto">` 承载工作区菜单（完整路径 `group.key || '~'` + 复制 + 预设新建）与会话菜单（重命名、会话详情、分隔线、红色高亮「关闭会话」，浅色文字色 `#b91c1c` 达 `>= 4.5:1`），去掉 `aria-haspopup="menu"`，使用原生按钮组与 Tab；
+    - 以单一脚本处理器管理「同目标关闭（`pointerdown` 防 light-dismiss 先关后 `click` 误重开）/ 换目标直接切换」、`toggle` 同步状态与 `aria-expanded`、视口夹逼与翻转、焦点归还，并在滚动/排序激活/切 `isRail`/侧栏有效宽度变化/目标失效或 `closing` 时自动关闭；菜单动作先取稳定 ID/key 再关浮层执行；
+    - 复用 `<dialog ref="dialog">` 新增独立只读 `mode: 'details'` 分支（不落入 `create`/`rename` 表单输入框与提交），保留最后有效会话快照并在会话结束后显示「已结束」；复制助手在当前打开的 `<dialog>` 或 `popover` 容器内执行 `execCommand('copy')` 兜底，检查真实返回值并在 `finally` 清理与恢复焦点，成功才显示「已复制」；
   - **桌面直拖与移动端手柄分离**：
-    - 桌面细指针（`pointerType !== 'touch'`）隐藏 `⋮⋮` 手柄，支持直接按住普通工作区行或非 `closing` 会话行拖动：先在 `window` 监测垂直位移越过 `6px` 才进入拖拽态并 `setPointerCapture`，且在拖拽结束后拦截紧随的单次 `click` 事件（普通单击零影响；点 `···` 不触发拖拽；`Escape`/`pointercancel`/卸载安全取消）；
-    - 粗指针（`@media (pointer: coarse)`）在工作区行（非临时组）与会话行**统一最左侧**保留轻量 `⋮⋮` 拖动手柄（`touch-action: none` 仅限于手柄）。
+    - 桌面细指针（`pointerType !== 'touch'`，主指针非 `coarse` 隐藏 `.drag-handle`）支持按住普通工作区行与非 `closing` 会话行直拖（`···` 不触发）：单手势 `window` 监测 `>= 6px` 垂直位移后激活并 `setPointerCapture`，统一 `cleanup()` 覆盖松手/`pointercancel`/`lostpointercapture`/`Escape`/`blur`/源行失效/卸载；仅在激活拖拽后拦截紧随单次指针 `click`（下一 `pointerdown` 或 `setTimeout(0)` 自动失效，不拦键盘激活）；提交前复核源行有效；
+    - 主指针粗指针（`@media (pointer: coarse)`）在工作区行（非临时组）与会话行**统一最左侧**保留轻量 `⋮⋮` 手柄（`touch-action: none` 仅限于手柄，`closing` 禁用）。
 - **完成标准**：`npm --prefix web test` 与 `npm --prefix web run build` 全绿。
 
 ---
 
-### 单元 2：终端顶栏桌面/窄屏分层精修
+### 单元 2：终端顶栏精修、跨断点 `quick-switch` 收口与全局 popover 守卫统一
 
-- **目标**：隐藏桌面宽屏下多余的返回按钮，桌面标题升级为「工作区 / 会话名」纯展示面包屑，并将右侧工具按钮统一为无底色幽灵样式。
+- **目标**：隐藏桌面宽屏多余返回按钮、桌面标题改为纯面包屑、顶栏工具按钮幽灵化，并统一终端层对所有非 tooltip `popover` 的 `Escape`/聚焦/选区工具栏守卫。
 - **涉及模块**：`web/src/components/TerminalView.vue`、`web/src/style.css`。
 - **核心边界与要求**：
-  - 「返回会话列表 `←`」按钮增加 `lg:hidden`，仅 `< 64rem` 窄屏/移动端显示；
-  - 复用 `TerminalView.vue` 内既有 `workspaces`（`groupSessions(props.sessions, props.order)`）派生当前会话的消歧工作区标题：`>= 64rem` 渲染纯展示「`工作区 / 会话名`」（不带下拉箭头与按钮底色），`< 64rem` 保持既有可点击切换按钮与 `quick-switch` 弹窗；
-  - 顶栏「滚到底部」「锁定原宽」「终端工具」按钮默认无底色幽灵态，hover/active 亮起柔和底色，「锁定原宽」`aria-pressed="true"` 保留 `--limpet-accent` 高亮；「重新连接」「刷新页面」保持清晰按钮外观（兼容 `S4`）。
+  - 「返回会话列表 `←`」增加 `lg:hidden`（仅 `< 64rem` 显示）；
+  - 复用 `TerminalView.vue` 既有 `workspaces` 派生消歧工作区标题：`>= 64rem` 纯展示双段可截断「`工作区 / 会话名`」（无下拉箭头与按钮底框），`< 64rem` 保留可点击切换按钮与 `quick-switch`；视口跨入 `>= 64rem` 时自动关闭已打开的 `quick-switch` popover；
+  - 顶栏「滚到底部」「锁定原宽」「终端工具」改为无底色幽灵态（保留 `aria-pressed="true"` 亮色与 hover/active 反馈，「重新连接」「刷新页面」保持按钮外观）；
+  - 将 `TerminalView.vue` 的 `selectionEscape`、桌面 `reconcileActive` 自动聚焦与 `style.css` 的 `.terminal-canvas-toolbar` 隐藏守卫统一扩展为 `[popover]:not([role="tooltip"]):popover-open`（与 `dialog[open]` 并列），防止侧栏 `···` 菜单被终端抢 `Escape` 或抢焦点。
 - **完成标准**：`npm --prefix web test` 与 `npm --prefix web run build` 全绿。
 
 ---
@@ -50,14 +54,14 @@
 - **目标**：同步更新 `S10` 交互断言，以固定输出路径编译内嵌测试二进制，在 `LIMPET_HOME=~/.limpet-dev` 下串行完成 Spec 017 §6.2 专项验收与 `S1–S10` 回归。
 - **涉及模块**：`tests/limet-reconnect-browser-test.mjs`（仅 `S10`）。
 - **验收要点**：
-  - 确认 `server/`、`go.mod`、`go.sum` 与 `~/.limpet-dev/settings.json` 零修改；
+  - 确认 `server/`、`go.mod`、`go.sum`、`~/.limpet-dev/settings.json` 与 `~/.limpet-dev/order.json` 零修改；
   - `npm --prefix web test`、`npm --prefix web run build` 与 `go build -tags limpet_embed -o "$PWD/.runtime/limpet-server-017" ./server` 全部通过；
-  - 专项 Playwright 覆盖 Spec 017 §6.2 全部条款（三段结构、`220px`/`288px` 与双主题零溢出、收起按钮静默隐藏与悬停/聚焦浮现、工作区整行高亮与折叠数字/悬停 `···` 原地切换、无 `cwdTip` 遮挡、工作区与会话共享 `···` 菜单及复制/重命名/详情/红字关闭确认、桌面直拖排序不误触点击、移动粗指针统一左置手柄与可见 `···`、桌面顶栏无返回箭头且纯面包屑展示、窄屏保留返回与快速切换、以及 `56px` 图标轨 `railTip` 零回归）；
-  - 清理专项测试会话并普通 `kill` 停服后，传 `SERVER_BIN="$PWD/.runtime/limpet-server-017"` 运行更新后的 `tests/limet-reconnect-browser-test.mjs`（`S1–S10`）全绿；
+  - 专项 Playwright 使用 `$PWD/.runtime/limpet-server-017` 覆盖 Spec 017 §6.2 全部条款（含三段结构与 `220px`/`288px`/`375px` 双主题零溢出、收起按钮静默与悬停/聚焦浮现、工作区整行高亮与折叠数字/悬停 `···` 原地切换、共享菜单同目标切换/换目标直切/自动关闭/焦点与终端 `Escape` 协同、三通道绘制验证左条与排序线共存、会话详情结束快照与复制、**在排序子用例中拦截 `GET/PUT /api/order` 且用两个非 `/tmp` 普通组**验证桌面直拖与 `Escape` 取消不误触/不吞下次点击、移动粗指针统一左置手柄与可见 `···`、桌面顶栏无返回且纯面包屑、窄屏保留返回与 `quick-switch` 跨断点自动关闭、以及 `56px` 图标轨回归）；
+  - 更新 `tests/limet-reconnect-browser-test.mjs` `S10`（`aside` 内精确「新建会话」、区分行入口与 `···` 触发器、共享菜单内完成重命名/关闭并校验关闭中禁用双入口），清理专项会话并普通 `kill` 停服后，传 `SERVER_BIN="$PWD/.runtime/limpet-server-017"` 跑通 `S1–S10`；
   - 普通 `kill` 收尾，清理临时脚本与 `.runtime/limpet-server-017`（保留正式 `~/.limpet` 与历史 handoff），按 `AGENTS.md` 自动 commit（不 push）。
 
 ## 跨单元关键不变量
 
-1. **视觉语法全局统一**：展开态与 `56px` 图标轨上下功能区 100% 对称；工作区行与会话行共用整行圆角 hover + 右端单 `···` 浮现 + 单共享 `popover="auto"` 菜单，消除零散常驻按钮。
-2. **直拖与点击严格正交**：桌面直拖经 `6px` 阈值与单次 post-drag `click` 拦截隔离点击；粗指针触屏经统一左置手柄隔离原生滚屏，互不干扰。
-3. **跨断点与既有契约零回归**：桌面宽屏（`>= 64rem`）与窄屏（`< 64rem`）均对齐 `64rem` 断点；Spec 012 状态、Spec 015 图标轨与调宽、Spec 016 6 会话保活池及更新后的 `S1–S10` 全部零回归。
+1. **视觉与绘制通道全局正交**：展开态与 `56px` 图标轨上下对称；会话行左指示条（`::before`）、排序插入线（`box-shadow`）、状态动效（`.row-effect`）三通道完全分离互不覆盖。
+2. **共享 Top Layer 统一守卫**：侧栏单共享 `popover="auto"` 与终端全局 `Escape`/聚焦/选区工具栏共用非 tooltip `:popover-open` 守卫，同目标切换不重开、换目标直切、异常状态自动收口。
+3. **直拖与点击正交、桌面与触屏清晰分层**：桌面细指针经单手势 `6px` 阈值与可自动失效的单次指针 `click` 抑制实现直拖；主指针粗指针经统一左置手柄隔离原生滚屏（不为触屏笔记本污染桌面静默态）。
