@@ -45,7 +45,7 @@ import { groupSessions, MAX_SCROLLBACK, type ScrollbackResult, type SessionItem,
 import { visibleStatus, type SessionStatus as SessionStatusFields } from '../attention'
 import { terminalIme } from '../terminal-ime'
 import {
-  INPUT_SENTINEL, MAX_FONT_SIZE, MIN_FONT_SIZE, canCommitComposition, canStartPinch, clampFontSize, inputText,
+  INPUT_SENTINEL, MAX_FONT_SIZE, MIN_FONT_SIZE, canCommitComposition, clampFontSize, inputText,
   multilinePaste, navigationInput, pinchFontSize, readStoredFontSize, stickyControl, syncInput,
 } from '../mobile-input'
 import {
@@ -53,6 +53,7 @@ import {
   selectionWindowText, snapshotSelection,
   type ContextGesture, type SelectionSnapshot, type SelectionWindow,
 } from '../terminal-selection'
+import { terminalCanvasSelection, type CanvasSelection } from '../terminal-canvas-selection'
 import { terminalTouchGesture } from '../terminal-touch-gesture'
 import { activeContentScrollTop, needsMobileFit, type MobileFitBaseline } from '../terminal-viewport'
 import { resolvedTheme, setThemeMode, themeMode, type ResolvedTheme, type ThemeMode } from '../theme'
@@ -124,7 +125,8 @@ type Connection = {
   fitTimer?: number
   mobileFit?: MobileFitBaseline
   screen?: HTMLElement
-  stopTouchScroll?: () => void
+  touch?: ReturnType<typeof terminalTouchGesture>
+  canvas?: CanvasSelection
   followOuter?: (force?: boolean) => void
   stopLayout?: () => void
   stopInput?: () => void
@@ -139,7 +141,7 @@ const finePointerAvailable = matchMedia('(any-pointer: fine)')
 const defaultFontSize = matchMedia('(min-width: 768px)').matches ? 13 : 11
 const fontSize = ref(readStoredFontSize(localStorage.getItem('limpet.font-size'), defaultFontSize))
 const pinchLabel = ref(false)
-let pinching: { ids: [number, number]; distance: number; size: number; pastDeadZone: boolean } | undefined
+let pinching: { distance: number; size: number; pastDeadZone: boolean } | undefined
 let pendingFitAfterPinch = false
 let pinchLabelTimer = 0
 const viewportHeight = ref<number>()
@@ -305,6 +307,8 @@ async function connect(confirmedScrollback?: number) {
 async function onDisconnected(code: number) {
   if (unmounted) return
   endPinch(false)
+  connection?.touch?.cancel()
+  connection?.canvas?.clear()
   resetRealtimeInput()
   if (code === 1000) {
     status.value = 'ended'
@@ -746,12 +750,27 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   let followFrame = 0
   let lastHeight = -1
   let lastWidth = -1
-  const touchScroll = terminalTouchGesture(terminal, frame, screen)
-  current.stopTouchScroll = touchScroll.stop
-  terminal.onResize(touchScroll.stop)
-  frame.addEventListener('wheel', touchScroll.stop, { capture: true, passive: true, signal: listeners.signal })
+  const selection = current.canvas = terminalCanvasSelection(terminal, frame, screen, () => {})
+  const touch = current.touch = terminalTouchGesture(terminal, frame, screen, selection, {
+    coarse: coarsePointer,
+    ready: () => connection === current && status.value === 'connected' && !fatalError.value,
+    beginPinch(distance) {
+      pinching = { distance, size: fontSize.value, pastDeadZone: false }
+      clearTimeout(pinchLabelTimer)
+      pinchLabel.value = true
+    },
+    movePinch(distance) {
+      const pinch = pinching!
+      pinch.pastDeadZone ||= Math.abs(distance - pinch.distance) >= 8
+      applyFontSize(pinchFontSize(pinch.size, pinch.distance, distance, pinch.pastDeadZone))
+    },
+    endPinch,
+  })
+  terminal.onResize(touch.cancel)
+  frame.addEventListener('wheel', touch.cancel, { capture: true, passive: true, signal: listeners.signal })
 
   function followOuter(force = false) {
+    if (touch.dragging) return
     if (force) {
       cancelAnimationFrame(followFrame)
       followFrame = 0
@@ -811,7 +830,8 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
 
   const observer = new ResizeObserver((entries) => {
     if (connection !== current) return
-    touchScroll.stop()
+    touch.layoutChanged()
+    selection.refresh()
     if (!locked) {
       if (coarsePointer.matches) {
         lastHeight = frame.clientHeight
@@ -850,65 +870,9 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
       following = atBottom || (!locked && frame.scrollTop >= followedTop - 1)
     }
     if (locked) syncRail()
+    selection.refresh()
   }, { passive: true, signal })
 
-  let pinchLocked = false
-  function frameTouches(event: TouchEvent) {
-    // targetTouches 以派发目标为界。两指可能落在 frame 内的不同 xterm 子元素上。
-    if (event.targetTouches.length === event.touches.length) return Array.from(event.targetTouches)
-    return Array.from(event.touches).filter((point) => frame.contains(point.target as Node))
-  }
-  const distance = (a: Touch, b: Touch) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)
-  frame.addEventListener('touchstart', (event) => {
-    const local = frameTouches(event)
-    if (local.length === 1) pinchLocked = false
-    const point = local.length === 1 && event.touches.length === 1 ? local[0] : undefined
-    touchScroll.start(point, event.timeStamp)
-    if (!event.cancelable || event.touches.length !== 2 || local.length !== 2) return
-    const first = local[0]!
-    const second = local[1]!
-    const startDist = distance(first, second)
-    if (!canStartPinch(startDist)) return
-    pinchLocked = true
-    pinching = { ids: [first.identifier, second.identifier], distance: startDist, size: fontSize.value, pastDeadZone: false }
-    clearTimeout(pinchLabelTimer)
-    pinchLabel.value = true
-  }, { passive: true, signal })
-  document.addEventListener('touchstart', (event) => {
-    if (pinching && event.touches.length > 2) endPinch()
-  }, { passive: true, signal })
-  frame.addEventListener('touchmove', (event) => {
-    const pinch = pinching
-    if (pinch) {
-      if (!event.cancelable) {
-        endPinch()
-        return
-      }
-      const local = frameTouches(event)
-      const first = local.find((point) => point.identifier === pinch.ids[0])
-      const second = local.find((point) => point.identifier === pinch.ids[1])
-      if (!first || !second || event.touches.length !== 2) {
-        endPinch()
-        return
-      }
-      event.preventDefault()
-      const currentDist = distance(first, second)
-      pinch.pastDeadZone ||= Math.abs(currentDist - pinch.distance) >= 8
-      applyFontSize(pinchFontSize(pinch.size, pinch.distance, currentDist, pinch.pastDeadZone))
-      return
-    }
-    const point = !pinchLocked && event.touches.length === 1 ? event.touches[0] : undefined
-    if (point) touchScroll.move(point, event)
-  }, { passive: false, signal })
-  function endTouch(event: TouchEvent) {
-    touchScroll.end(event.timeStamp, event.type === 'touchcancel')
-    const local = frameTouches(event)
-    if (pinching && (event.type === 'touchcancel' ||
-        !pinching.ids.every((id) => local.some((point) => point.identifier === id)))) endPinch()
-    if (!local.length) pinchLocked = false
-  }
-  frame.addEventListener('touchend', endTouch, { passive: true, signal })
-  frame.addEventListener('touchcancel', endTouch, { passive: true, signal })
   function preventGesture(event: Event) {
     if (event.cancelable) event.preventDefault()
   }
@@ -918,7 +882,8 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   current.stopLayout = () => {
     cancelAnimationFrame(followFrame)
     parsed?.dispose()
-    touchScroll.dispose()
+    touch.dispose()
+    selection.dispose()
     observer.disconnect()
     listeners.abort()
   }
@@ -937,7 +902,7 @@ function panTerminal() {
 }
 
 function scrollToBottom() {
-  connection?.stopTouchScroll?.()
+  connection?.touch?.stopMotion()
   if (selectionOpen.value && selectionScroll.value) {
     selectionScroll.value.scrollTop = selectionScroll.value.scrollHeight
     return
@@ -956,7 +921,7 @@ function toggleLockWidth() {
 
 function applyFontSize(size: number) {
   if (fontSize.value === size) return
-  connection?.stopTouchScroll?.()
+  connection?.touch?.stopMotion()
   fontSize.value = size
   if (term.value) term.value.options.fontSize = size
 }
@@ -1242,7 +1207,7 @@ function closeSelection() {
 }
 
 async function toggleSelection() {
-  connection?.stopTouchScroll?.()
+  connection?.touch?.stopMotion()
   if (selectionOpen.value) {
     closeSelection()
     return

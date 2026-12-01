@@ -298,3 +298,7 @@
     min-height: 100%;
   }
 }
+
+@media (pointer: coarse) {
+  .terminal-frame { touch-action: pan-x; }
+}
