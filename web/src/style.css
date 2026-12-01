@@ -165,6 +165,19 @@
   user-select: none;
 }
 
+.terminal-header-ghost {
+  background: transparent;
+  color: var(--limpet-muted);
+}
+.terminal-header-ghost:where(:not(:disabled):hover) {
+  background: var(--limpet-hover);
+  color: var(--limpet-text);
+}
+.terminal-header-ghost:where(:not(:disabled):active) {
+  background: var(--limpet-pressed);
+  color: var(--limpet-text);
+}
+
 .terminal-status { margin-inline-end: 0.5rem; color: var(--limpet-muted); }
 .terminal-status[data-status="connected"], .terminal-lock[aria-pressed="true"],
 .terminal-keys [aria-pressed="true"] { color: var(--limpet-accent); }
@@ -301,7 +314,7 @@
 
 .terminal-canvas-toolbar .control { pointer-events: auto; white-space: nowrap; }
 .terminal-canvas-toolbar[hidden] { display: none; }
-:root:has(dialog[open], .terminal-popover:popover-open) .terminal-canvas-toolbar { visibility: hidden; }
+:root:has(dialog[open], [popover]:not([role="tooltip"]):popover-open) .terminal-canvas-toolbar { visibility: hidden; }
 
 .terminal-copy-feedback {
   position: absolute;

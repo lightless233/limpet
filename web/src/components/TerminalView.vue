@@ -76,6 +76,7 @@ const emit = defineEmits<{
 // 快速切换弹窗与侧边栏共用一套分组排序：「临时工作区」有会话时才出现且排最底
 // （不传 includeEmptyTemp，空分组不占位）。
 const workspaces = computed(() => groupSessions(props.sessions, props.order))
+const workspaceTitle = computed(() => workspaces.value.find((group) => group.items.some((session) => session.id === props.sessionId))?.title)
 
 function switchStatus(session: SessionItem) {
   return visibleStatus(session.status, props.unread.has(session.id))
@@ -84,9 +85,12 @@ function switchStatus(session: SessionItem) {
 const BACKOFF_START_MS = 1000
 const BACKOFF_MAX_MS = 30_000
 const WRITE_HIGH_WATERMARK = 16 * 1024 * 1024
+const OPEN_OVERLAY = 'dialog[open], [popover]:not([role="tooltip"]):popover-open'
 
 const idPrefix = useId()
 const switchId = idPrefix + '-quick-switch'
+const quickSwitch = useTemplateRef<HTMLElement>('quickSwitch')
+const desktopMedia = matchMedia('(min-width: 64rem)')
 const toolsId = idPrefix + '-terminal-tools'
 const scrollbackId = idPrefix + '-terminal-scrollback'
 const scrollbackHintId = idPrefix + '-scrollback-hint'
@@ -209,6 +213,7 @@ let unmounted = false
 
 onMounted(() => {
   window.addEventListener('online', reconnectNow)
+  desktopMedia.addEventListener('change', closeDesktopQuickSwitch)
   document.addEventListener('keydown', selectionEscape, true)
   document.addEventListener('visibilitychange', reconnectNow)
   window.visualViewport?.addEventListener('resize', syncViewport)
@@ -221,6 +226,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   unmounted = true
   window.removeEventListener('online', reconnectNow)
+  desktopMedia.removeEventListener('change', closeDesktopQuickSwitch)
   document.removeEventListener('keydown', selectionEscape, true)
   document.removeEventListener('visibilitychange', reconnectNow)
   window.visualViewport?.removeEventListener('resize', syncViewport)
@@ -878,8 +884,7 @@ async function reconcileActive() {
   }
   const focus = document.activeElement
   if (!coarsePointer.matches && focus !== realtimeInput.value && focus !== composerInput.value &&
-      !focus?.closest('dialog[open], .terminal-popover, button[popovertarget], .sidebar-resizer') &&
-      !document.querySelector('.terminal-popover:popover-open')) {
+      !focus?.closest('button[popovertarget], .sidebar-resizer') && !document.querySelector(OPEN_OVERLAY)) {
     terminal.focus()
   }
 }
@@ -1416,7 +1421,7 @@ function showCanvasOverlay(overlay?: SelectionOverlay) {
 function clearOnEscape(event: KeyboardEvent) {
   const canvas = connection?.canvas
   if (event.key !== 'Escape' || event.defaultPrevented || !canvas?.active ||
-      document.querySelector('dialog[open], .terminal-popover:popover-open')) return false
+      document.querySelector(OPEN_OVERLAY)) return false
   event.preventDefault()
   canvas.clear()
   return true
@@ -1488,6 +1493,10 @@ function refreshQuickSwitch(e: ToggleEvent) {
   if (props.active && e.newState === 'open') emit('refreshSessions', { silent: true })
 }
 
+function closeDesktopQuickSwitch(event: MediaQueryListEvent) {
+  if (event.matches && quickSwitch.value?.matches(':popover-open')) quickSwitch.value.hidePopover()
+}
+
 const statusText = {
   connecting: '接入中',
   reconnecting: '重连中',
@@ -1508,30 +1517,37 @@ function reloadPage() {
     :inert="!active" :aria-hidden="!active || undefined"
     :style="{ height: viewportHeight === undefined ? '100%' : viewportHeight + 'px', marginTop: viewportTop + 'px' }">
     <header class="terminal-header flex shrink-0 items-center gap-1 border-b border-[var(--limpet-line)] bg-[var(--limpet-surface)] text-sm">
-      <button class="control shrink-0" aria-label="返回会话列表" title="返回会话列表" @click="emit('back')">
+      <button class="control shrink-0 lg:hidden" aria-label="返回会话列表" title="返回会话列表" @click="emit('back')">
         <AppIcon name="back" />
       </button>
-      <button class="control min-w-0 me-auto justify-start bg-transparent text-left hover:bg-[var(--limpet-pressed)] active:bg-[var(--limpet-pressed)]" :popovertarget="switchId"
+      <div class="terminal-breadcrumb me-auto hidden min-w-0 items-center gap-2 px-2 lg:flex">
+        <template v-if="workspaceTitle">
+          <bdi class="min-w-0 truncate text-[var(--limpet-muted)]" :title="workspaceTitle" dir="ltr">{{ workspaceTitle }}</bdi>
+          <span class="shrink-0 text-[var(--limpet-muted)]" aria-hidden="true">/</span>
+        </template>
+        <bdi class="min-w-0 truncate font-semibold" :title="sessionName">{{ sessionName }}</bdi>
+      </div>
+      <button class="control min-w-0 me-auto justify-start bg-transparent text-left hover:bg-[var(--limpet-pressed)] active:bg-[var(--limpet-pressed)] lg:hidden" :popovertarget="switchId"
         aria-label="切换会话" :title="sessionName">
         <span class="min-w-0 truncate font-semibold">{{ sessionName }}</span><AppIcon name="down" class="shrink-0" />
       </button>
       <span class="terminal-status shrink-0 text-xs" :data-status="status" role="status">{{ statusText[status] }}</span>
       <button v-if="status === 'error'" class="control shrink-0 text-xs" @click="connect()">重新连接</button>
       <button v-else-if="status === 'authExpired'" class="control shrink-0 text-xs" @click="reloadPage">刷新页面</button>
-      <button class="control shrink-0" aria-label="滚到底部" title="滚到底部" :disabled="!term" @click="scrollToBottom">
+      <button class="control terminal-header-ghost shrink-0" aria-label="滚到底部" title="滚到底部" :disabled="!term" @click="scrollToBottom">
         <AppIcon name="bottom" />
       </button>
-      <button class="control terminal-lock shrink-0" :aria-pressed="lockedWidth" aria-label="锁定原宽"
+      <button class="control terminal-header-ghost terminal-lock shrink-0" :aria-pressed="lockedWidth" aria-label="锁定原宽"
         :title="supportsLockWidth === false ? '旧版 worker 不支持锁定原宽' : '锁定原宽'"
         :disabled="status !== 'connected' || !supportsLockWidth" @click="toggleLockWidth">
         <AppIcon name="lock" />
       </button>
-      <button class="control shrink-0" aria-label="终端工具" title="终端工具" :popovertarget="toolsId">
+      <button class="control terminal-header-ghost shrink-0" aria-label="终端工具" title="终端工具" :popovertarget="toolsId">
         <AppIcon name="more" />
       </button>
     </header>
 
-    <nav :id="switchId" class="terminal-popover terminal-switcher" aria-label="快速切换会话" popover
+    <nav :id="switchId" ref="quickSwitch" class="terminal-popover terminal-switcher" aria-label="快速切换会话" popover
       @toggle="refreshQuickSwitch">
       <p v-if="authExpired" role="status" class="text-sm text-[var(--limpet-danger)]">登录已失效</p>
       <template v-else>
