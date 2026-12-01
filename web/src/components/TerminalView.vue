@@ -733,6 +733,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   const listeners = new AbortController()
   let following = true
   let followedTop = 0
+  let followFrame = 0
   let lastHeight = -1
   let lastWidth = -1
   const touchScroll = terminalTouchGesture(terminal, frame, screen)
@@ -741,22 +742,37 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   frame.addEventListener('wheel', touchScroll.stop, { capture: true, passive: true, signal: listeners.signal })
 
   function followOuter(force = false) {
-    if (force) following = true
+    if (force) {
+      cancelAnimationFrame(followFrame)
+      followFrame = 0
+      following = true
+    }
+    if (!locked && !coarsePointer.matches) return
+    const max = frame.scrollHeight - frame.clientHeight
+    if (max <= 1) {
+      following = true
+      followedTop = 0
+      return
+    }
     if (!following) return
     if (locked) {
-      frame.scrollTop = frame.scrollHeight
-    } else if (coarsePointer.matches) {
-      const buffer = terminal.buffer.active
-      if (!force && buffer.viewportY !== buffer.baseY) return
-      const max = frame.scrollHeight - frame.clientHeight
-      if (max <= 1) return
-      const cellHeight = screen.getBoundingClientRect().height / terminal.rows
-      frame.scrollTop = activeContentScrollTop(buffer, terminal.rows, cellHeight, frameContentHeight(frame), max)
-      followedTop = frame.scrollTop
+      frame.scrollTop = max
+      return
     }
+    const buffer = terminal.buffer.active
+    if (!force && buffer.viewportY !== buffer.baseY) return
+    const cellHeight = screen.getBoundingClientRect().height / terminal.rows
+    followedTop = activeContentScrollTop(buffer, terminal.rows, cellHeight, frameContentHeight(frame), max)
+    frame.scrollTop = followedTop
   }
   current.followOuter = followOuter
-  if (!locked) terminal.onWriteParsed(() => followOuter())
+  const parsed = !locked ? terminal.onWriteParsed(() => {
+    if (!coarsePointer.matches || !following || followFrame) return
+    followFrame = requestAnimationFrame(() => {
+      followFrame = 0
+      followOuter()
+    })
+  }) : undefined
 
   const verticalBar = host.querySelector<HTMLElement>('.xterm-scrollable-element > .scrollbar.vertical')!
   const { signal } = listeners
@@ -821,7 +837,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   frame.addEventListener('scroll', () => {
     if (frame.clientHeight === lastHeight) {
       const atBottom = frame.scrollHeight - frame.clientHeight - frame.scrollTop <= 1
-      following = atBottom || (!locked && Math.abs(frame.scrollTop - followedTop) <= 1)
+      following = atBottom || (!locked && frame.scrollTop >= followedTop - 1)
     }
     if (locked) syncRail()
   }, { passive: true, signal })
@@ -890,6 +906,8 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   frame.addEventListener('gesturechange', preventGesture, { passive: false, signal })
 
   current.stopLayout = () => {
+    cancelAnimationFrame(followFrame)
+    parsed?.dispose()
     touchScroll.dispose()
     observer.disconnect()
     listeners.abort()

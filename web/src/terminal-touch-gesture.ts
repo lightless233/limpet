@@ -1,14 +1,13 @@
 import type { Terminal } from '@xterm/xterm'
 import {
-  decayVelocity, moveHistory, moveOuterScroll, releaseVelocity, sampleMotion, type MotionSample,
+  decayVelocity, releaseVelocity, sampleMotion, stepVerticalScroll, type MotionSample,
 } from './terminal-touch-scroll'
+
+type ScrollGeometry = { cellHeight: number; outerTop: number; outerMax: number }
 
 export function terminalTouchGesture(terminal: Terminal, frame: HTMLElement, screen: HTMLElement) {
   const scrollArea = screen.parentElement!
-  let drag: {
-    x: number; y: number; cellHeight: number; outerTop: number; outerMax: number
-    vertical?: boolean; samples: MotionSample[]
-  } | undefined
+  let drag: (ScrollGeometry & { x: number; y: number; vertical?: boolean; samples: MotionSample[] }) | undefined
   let remaining = 0
   let renderPending = false
   let animation = 0
@@ -39,24 +38,31 @@ export function terminalTouchGesture(terminal: Terminal, frame: HTMLElement, scr
     if (!point || terminal.modes.mouseTrackingMode !== 'none') return
     const cellHeight = screen.getBoundingClientRect().height / terminal.rows
     if (!cellHeight) return
+    const overflow = frame.scrollHeight - frame.clientHeight
     drag = {
       x: point.clientX, y: point.clientY, cellHeight,
-      outerTop: frame.scrollTop, outerMax: frame.scrollHeight - frame.clientHeight,
+      outerTop: overflow > 1 ? frame.scrollTop : 0, outerMax: overflow > 1 ? overflow : 0,
       samples: [{ time, position: 0 }],
     }
   }
 
-  function history(delta: number, cellHeight: number) {
+  function stepVertical(scroll: ScrollGeometry, delta: number) {
+    const { outerTop, outerMax, cellHeight } = scroll
     const { viewportY, baseY } = terminal.buffer.active
-    const step = moveHistory(remaining, delta, cellHeight, viewportY, baseY)
+    const step = stepVerticalScroll({ outerTop, outerMax, viewportY, baseY, cellHeight, offset: remaining }, delta)
+    if (step.outerTop !== outerTop) {
+      scroll.outerTop = step.outerTop
+      frame.scrollTop = step.outerTop
+    }
+    const offsetChanged = remaining !== step.offset
     remaining = step.offset
     if (step.lines) {
       // 整行滚动由 xterm 在渲染帧提交，同时更新像素余量，避免闪跳一整行。
       renderPending = true
       terminal.scrollLines(step.lines)
     }
-    if (!renderPending || step.atBoundary) showOffset(remaining)
-    return step.atBoundary
+    if (offsetChanged && (!renderPending || step.atBoundary)) showOffset(remaining)
+    return step
   }
 
   function move(point: Touch, event: TouchEvent) {
@@ -69,29 +75,15 @@ export function terminalTouchGesture(terminal: Terminal, frame: HTMLElement, scr
     if (drag.vertical === undefined) {
       const dx = Math.abs(point.clientX - drag.x)
       if (!dy && !dx) return
-      drag.vertical = Math.abs(dy) > dx && (drag.outerMax > 1 || terminal.buffer.active.baseY > 0)
+      drag.vertical = Math.abs(dy) > dx && (drag.outerMax > 0 || terminal.buffer.active.baseY > 0)
     }
     if (!drag.vertical) return
     // 原生滚动一旦接管便不会交回 touchmove，外层和历史需要共享同一段手势。
     event.preventDefault()
     drag.y = point.clientY
-    const outer = moveOuterScroll(drag.outerTop, drag.outerMax > 1 ? drag.outerMax : 0, dy)
-    if (outer.top !== drag.outerTop) {
-      drag.outerTop = outer.top
-      frame.scrollTop = outer.top
-      remaining = 0
-      if (!renderPending) showOffset(0)
-    }
-    if (outer.remaining) {
-      const atBoundary = history(outer.remaining, drag.cellHeight)
-      if (!atBoundary) {
-        sampleMotion(drag.samples, event.timeStamp, outer.remaining)
-        return
-      }
-    } else if (!dy) {
-      return
-    }
-    drag.samples = [{ time: event.timeStamp, position: 0 }]
+    const step = stepVertical(drag, dy)
+    if (step.atBoundary) drag.samples = [{ time: event.timeStamp, position: 0 }]
+    else if (step.moved) sampleMotion(drag.samples, event.timeStamp, dy)
   }
 
   function end(time: number, cancelled: boolean) {
@@ -102,13 +94,12 @@ export function terminalTouchGesture(terminal: Terminal, frame: HTMLElement, scr
     const ended = drag
     drag = undefined
     if (!ended?.vertical) return
-    const cellHeight = ended.cellHeight
     let speed = releaseVelocity(ended.samples, time)
     let last = time
     let settleAt = time
     let settleOffset = remaining
 
-    function animate(now: number) {
+    const animate = (now: number) => {
       if (terminal.modes.mouseTrackingMode !== 'none') {
         stop()
         return
@@ -116,7 +107,7 @@ export function terminalTouchGesture(terminal: Terminal, frame: HTMLElement, scr
       if (speed) {
         const step = decayVelocity(speed, Math.max(0, now - last))
         last = now
-        if (history(step.delta, cellHeight)) {
+        if (stepVertical(ended, step.delta).atBoundary) {
           stop()
           return
         }

@@ -31,9 +31,10 @@ export function decayVelocity(speed: number, elapsed: number) {
   return { delta: (speed - next) / DAMPING, speed: Math.abs(next) >= STOP_SPEED ? next : 0 }
 }
 
-export function moveOuterScroll(top: number, max: number, delta: number) {
-  const nextTop = Math.max(0, Math.min(top + delta, max))
-  return { top: nextTop, remaining: delta - (nextTop - top) }
+function moveOuterScroll(top: number, max: number, delta: number) {
+  const target = top + delta
+  const nextTop = Math.max(0, Math.min(target, max))
+  return { top: nextTop, remaining: target - nextTop }
 }
 
 export function moveHistory(remaining: number, delta: number, cellHeight: number, viewportY: number, baseY: number) {
@@ -42,4 +43,33 @@ export function moveHistory(remaining: number, delta: number, cellHeight: number
   const lines = nextRow - viewportY
   const atBoundary = (offset < 0 && nextRow === 0) || (offset > 0 && nextRow === baseY)
   return { lines, offset: atBoundary ? 0 : offset - lines * cellHeight, atBoundary }
+}
+
+type VerticalScroll = {
+  outerTop: number; outerMax: number; viewportY: number; baseY: number; cellHeight: number; offset: number
+}
+
+export function stepVerticalScroll(scroll: VerticalScroll, delta: number) {
+  const { outerTop, outerMax, viewportY, baseY, cellHeight, offset } = scroll
+  const direction = Math.sign(delta)
+  // 反向时先走完上一段的像素余量，再跨到另一层。
+  const pullback = delta * offset < 0 ? direction * Math.min(Math.abs(delta), Math.abs(offset)) : 0
+  const travel = delta - pullback
+  const outer = direction < 0
+    ? moveOuterScroll(outerTop, outerMax, travel)
+    : { top: outerTop, remaining: travel }
+  const historyOffset = offset + pullback
+  const history = moveHistory(historyOffset, outer.remaining, cellHeight, viewportY, baseY)
+  const nextRow = viewportY + history.lines
+  // 朝当前屏滚动时，先把历史滚回 baseY，再把该帧剩下的像素交给外层。
+  const nextTop = direction > 0 && history.atBoundary
+    ? moveOuterScroll(outer.top, outerMax, historyOffset + outer.remaining - history.lines * cellHeight).top
+    : outer.top
+  const atBoundary = history.offset === 0 && (direction < 0
+    ? nextTop <= 0 && nextRow === 0
+    : direction > 0 && nextTop >= outerMax && nextRow === baseY)
+  return {
+    outerTop: nextTop, lines: history.lines, offset: history.offset, atBoundary,
+    moved: nextTop !== outerTop || history.lines !== 0 || history.offset !== offset,
+  }
 }
