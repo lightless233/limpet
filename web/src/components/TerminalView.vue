@@ -49,7 +49,8 @@ import {
   multilinePaste, navigationInput, pinchFontSize, readStoredFontSize, stickyControl, syncInput,
 } from '../mobile-input'
 import {
-  expandSelectionWindow, initialSelectionWindow, isTouchContextMenu, remainingSelectionRows, selectionWindowText, snapshotSelection,
+  clippedSelectionText, expandSelectionWindow, initialSelectionWindow, isTouchContextMenu, remainingSelectionRows,
+  selectionWindowText, snapshotSelection,
   type ContextGesture, type SelectionSnapshot, type SelectionWindow,
 } from '../terminal-selection'
 import { terminalTouchGesture } from '../terminal-touch-gesture'
@@ -93,6 +94,7 @@ const horizontalRange = ref(0)
 const composerInput = useTemplateRef('composerInput')
 const realtimeInput = useTemplateRef('realtimeInput')
 const selectionScroll = useTemplateRef('selectionScroll')
+const selectionPre = useTemplateRef<HTMLPreElement>('selectionPre')
 const viewportAnchor = useTemplateRef<HTMLSpanElement>('viewportAnchor')
 const term = shallowRef<Terminal>()
 const fatalError = ref('')
@@ -1210,6 +1212,11 @@ function realtimeKey(event: KeyboardEvent) {
 
 const selection = shallowRef<{ snapshot: SelectionSnapshot; window: SelectionWindow }>()
 const selectionOpen = computed(() => selection.value !== undefined)
+watch(selectionOpen, (open, _, onCleanup) => {
+  if (!open) return
+  document.addEventListener('copy', copySelection)
+  onCleanup(() => document.removeEventListener('copy', copySelection))
+})
 const selectionText = computed(() => {
   const view = selection.value
   return view ? selectionWindowText(view.snapshot, view.window) : { before: '', fromAnchor: '' }
@@ -1218,6 +1225,17 @@ const selectionRemaining = computed(() => {
   const view = selection.value
   return view ? remainingSelectionRows(view.snapshot, view.window) : { before: 0, after: 0 }
 })
+
+function copySelection(event: ClipboardEvent) {
+  const pre = selectionPre.value
+  if (!pre || !event.clipboardData) return
+  const selected = document.getSelection()
+  if (!selected?.rangeCount) return
+  const text = clippedSelectionText(pre, selected.getRangeAt(0))
+  if (text === undefined) return
+  event.clipboardData.setData('text/plain', text)
+  event.preventDefault()
+}
 
 function closeSelection() {
   selection.value = undefined
@@ -1405,7 +1423,7 @@ function reloadPage() {
       {{ fatalError }}
     </div>
     <div v-else class="terminal-viewport relative flex min-h-0 min-w-0 flex-1 flex-col"
-      :class="{ 'terminal-locked': lockedWidth }">
+      :class="{ 'terminal-locked': lockedWidth, 'terminal-selecting': selectionOpen }">
       <div class="flex min-h-0 min-w-0 flex-1 flex-col" :inert="selectionOpen || status === 'connecting' || status === 'reconnecting'"
         :aria-hidden="selectionOpen ? 'true' : undefined">
         <div ref="terminalFrame" class="terminal-frame min-h-0 min-w-0 flex-1">
@@ -1431,7 +1449,7 @@ function reloadPage() {
               </button>
               <span v-else class="block py-1">{{ selection.snapshot.truncatedBefore ? '已到本次快照边界' : '已到最早保留行' }}</span>
             </div>
-            <pre class="terminal-selection-text" :style="{ fontSize: fontSize + 'px' }">{{ selectionText.before }}<span ref="viewportAnchor"></span>{{ selectionText.fromAnchor }}</pre>
+            <pre ref="selectionPre" class="terminal-selection-text" :style="{ fontSize: fontSize + 'px' }">{{ selectionText.before }}<span ref="viewportAnchor"></span>{{ selectionText.fromAnchor }}</pre>
             <div v-if="selectionRemaining.after" class="terminal-selection-chrome py-1 text-xs">
               <button class="control" @click="loadSelection('after')">加载更新（{{ selectionRemaining.after }} 行）</button>
             </div>
@@ -1453,8 +1471,9 @@ function reloadPage() {
     </form>
 
     <div class="terminal-footer terminal-keys min-w-0 shrink-0 flex-col gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] pt-1">
-      <div class="flex min-w-0 items-stretch gap-1">
-        <div class="flex min-w-0 flex-1 items-start gap-1 overflow-x-auto overscroll-x-contain" aria-label="终端快捷键">
+      <div class="terminal-key-row flex min-w-0 items-stretch gap-1">
+        <div class="flex min-w-0 flex-1 items-start gap-1 overflow-x-auto overscroll-x-contain"
+          aria-label="终端快捷键" :inert="selectionOpen">
           <button v-for="k in KEY_DEFS" :key="k.label" class="control shrink-0 text-sm" :disabled="selectionOpen"
             @pointerdown="k.bytes === '\r' ? keepDesktopRealtimeFocus($event) : keepRealtimeFocus($event)"
             @click="sendKey(k.bytes)">{{ k.label }}</button>

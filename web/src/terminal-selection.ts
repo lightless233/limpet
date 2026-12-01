@@ -110,6 +110,18 @@ export function selectionWindowText({ lines, anchorIndex }: SelectionSnapshot, {
   }
 }
 
+export function clippedSelectionText(pre: HTMLPreElement, range: Range): string | undefined {
+  if (range.collapsed) return
+  const startsInside = pre.contains(range.startContainer)
+  const endsInside = pre.contains(range.endContainer)
+  if ((startsInside && endsInside) || !range.intersectsNode(pre)) return
+
+  const clipped = range.cloneRange()
+  if (!startsInside) clipped.setStart(pre, 0)
+  if (!endsInside) clipped.setEnd(pre, pre.childNodes.length)
+  return clipped.toString() || undefined
+}
+
 export type ContextGesture = { source: string; time: number }
 
 export function isTouchContextMenu(

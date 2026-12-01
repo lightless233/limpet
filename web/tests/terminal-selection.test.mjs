@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  expandSelectionWindow, initialSelectionWindow, isTouchContextMenu, remainingSelectionRows, selectionWindowText, snapshotSelection,
+  clippedSelectionText, expandSelectionWindow, initialSelectionWindow, isTouchContextMenu, remainingSelectionRows,
+  selectionWindowText, snapshotSelection,
 } from '../src/terminal-selection.ts'
 
 function buffer(length, viewportY, baseY, text = String, wraps = () => false) {
@@ -101,6 +102,83 @@ test('expanding past the budget still shows an entire long frozen logical line',
   const after = expandSelectionWindow(snapshot, window, 'after')
   assert.equal(snapshot.lines[before.start].start, 100)
   assert.equal(snapshot.lines[after.end - 1].end, snapshot.freezeEnd)
+})
+
+function selectionFixture() {
+  const header = '已连接'
+  const beforeAnchor = '甲乙\n'
+  const afterAnchor = '丙丁'
+  const text = header + beforeAnchor + afterAnchor + 'Ctrl+C'
+  const start = header.length
+  const anchorOffset = start + beforeAnchor.length
+  const end = anchorOffset + afterAnchor.length
+  const top = { start: 0 }
+  const before = { start }
+  const anchor = { start: anchorOffset }
+  const after = { start: anchorOffset }
+  const bottom = { start: end }
+  const root = {}
+  const pre = {
+    childNodes: [before, anchor, after],
+    contains(node) { return node === this || this.childNodes.includes(node) },
+  }
+  const offset = (node, index) => {
+    if (node === pre) return [start, anchorOffset, anchorOffset, end][index]
+    return node === root ? [0, text.length][index] : node.start + index
+  }
+
+  // Node's test runner has no DOM. Model boundary offsets independently of the clipping code.
+  function range(startContainer, startOffset, endContainer, endOffset) {
+    return {
+      startContainer,
+      endContainer,
+      get collapsed() { return this.startContainer === this.endContainer && startOffset === endOffset },
+      intersectsNode(node) {
+        assert.equal(node, pre)
+        return offset(this.startContainer, startOffset) < end && offset(this.endContainer, endOffset) > start
+      },
+      cloneRange() { return range(this.startContainer, startOffset, this.endContainer, endOffset) },
+      setStart(node, index) {
+        this.startContainer = node
+        startOffset = index
+      },
+      setEnd(node, index) {
+        this.endContainer = node
+        endOffset = index
+      },
+      toString() { return text.slice(offset(this.startContainer, startOffset), offset(this.endContainer, endOffset)) },
+    }
+  }
+  return { pre, range, root, top, before, after, bottom }
+}
+
+test('copy leaves a selection within the pre to the browser', () => {
+  const { pre, range, before, after } = selectionFixture()
+  assert.equal(clippedSelectionText(pre, range(before, 1, after, 1)), undefined)
+  assert.equal(clippedSelectionText(pre, range(pre, 0, pre, pre.childNodes.length)), undefined)
+})
+
+test('copy clips either out-of-bounds endpoint without changing the original range', () => {
+  const { pre, range, top, before, after, bottom } = selectionFixture()
+  const fromHeader = range(top, 1, after, 1)
+  assert.equal(clippedSelectionText(pre, fromHeader), '甲乙\n丙')
+  assert.equal(fromHeader.toString(), '连接甲乙\n丙')
+  const toFooter = range(before, 1, bottom, 2)
+  assert.equal(clippedSelectionText(pre, toFooter), '乙\n丙丁')
+  assert.equal(toFooter.toString(), '乙\n丙丁Ct')
+})
+
+test('copy clips a page-wide selection to the complete pre text', () => {
+  const { pre, range, root, top, bottom } = selectionFixture()
+  assert.equal(clippedSelectionText(pre, range(root, 0, root, 1)), '甲乙\n丙丁')
+  assert.equal(clippedSelectionText(pre, range(top, 1, bottom, 2)), '甲乙\n丙丁')
+})
+
+test('copy leaves ranges outside the pre or touching an edge without text to the browser', () => {
+  const { pre, range, top, bottom } = selectionFixture()
+  assert.equal(clippedSelectionText(pre, range(top, 0, top, 2)), undefined)
+  assert.equal(clippedSelectionText(pre, range(bottom, 1, bottom, 4)), undefined)
+  assert.equal(clippedSelectionText(pre, range(top, 0, pre, 0)), undefined)
 })
 
 test('contextmenu respects explicit, non-pointer, recent, then device signals in order', () => {

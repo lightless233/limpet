@@ -78,6 +78,11 @@
     background: var(--limpet-control);
   }
 
+  button.control {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
   .control:is(:hover, :active), .control[aria-pressed="true"] {
     background: var(--limpet-pressed);
   }
@@ -100,6 +105,8 @@
 .terminal-header {
   min-height: 44px;
   padding: calc(env(safe-area-inset-top) + 2px) var(--terminal-gutter-right) 2px var(--terminal-gutter-left);
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .terminal-status { margin-inline-end: 0.5rem; color: var(--limpet-muted); }
@@ -116,6 +123,12 @@
 .terminal-host { width: 100%; height: 100%; font-size-adjust: none; }
 .terminal-host .xterm { user-select: text; }
 .terminal-host .terminal-touch-offset { overflow: clip; }
+
+.terminal-selecting .terminal-host,
+.terminal-selecting .terminal-host .xterm {
+  -webkit-user-select: none;
+  user-select: none;
+}
 
 .terminal-locked .terminal-frame {
   overflow: auto;
@@ -149,6 +162,11 @@
 .terminal-keys {
   display: flex;
   padding-bottom: max(0.25rem, env(safe-area-inset-bottom));
+}
+
+.terminal-key-row {
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .terminal-keys .control {
@@ -197,13 +215,16 @@
   overflow: auto;
   overflow-anchor: none;
   overscroll-behavior: contain;
+  padding-bottom: 0.5rem;
 }
 
 .terminal-selection-text {
   font-family: var(--limpet-mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  -webkit-user-select: text;
   user-select: text;
+  -webkit-touch-callout: default;
 }
 
 .terminal-selection-text::selection, .terminal-selection-text ::selection {
@@ -219,6 +240,7 @@
 
 .terminal-selection-chrome {
   background: var(--limpet-surface);
+  -webkit-user-select: none;
   user-select: none;
 }
 
