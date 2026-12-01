@@ -1160,6 +1160,11 @@ function fmtTime(iso: string) {
 }
 
 @media (min-width: 64rem) and (pointer: fine) {
+  .sidebar-header {
+    padding-inline: 0.5rem;
+    gap: 0.375rem;
+  }
+  .sidebar-header-actions { gap: 0.125rem; }
   .sidebar-header-actions .control {
     min-inline-size: 28px;
     padding-inline: 0.25rem;
@@ -1211,16 +1216,6 @@ function fmtTime(iso: string) {
 }
 .rail-session {
   isolation: isolate;
-}
-.rail-session[aria-current="true"] {
-  background-color: var(--limpet-control);
-  outline: 2px solid var(--limpet-accent);
-  outline-offset: 1px;
-}
-.rail-session[data-session-status] {
-  --rail-status-tint: color-mix(in srgb, var(--limpet-status-color) 14%, transparent);
-  background-image: linear-gradient(var(--rail-status-tint), var(--rail-status-tint));
-  box-shadow: inset 3px 0 var(--limpet-status-color);
 }
 .rail-monogram {
   font: 600 0.8125rem/1 var(--limpet-mono);
@@ -1340,9 +1335,6 @@ function fmtTime(iso: string) {
     padding-inline: 0.5rem;
   }
 }
-@media (min-width: 64rem) and (pointer: coarse) {
-  .drag-handle { min-inline-size: 44px; }
-}
 @media (min-width: 64rem) and (pointer: fine) {
   @container sidebar (max-width: 244px) {
     .session-row-action { min-inline-size: 22px; padding-inline: 2px; }
@@ -1368,43 +1360,57 @@ function fmtTime(iso: string) {
 .command-badge {
   color: #cbd5e1;
   border-color: rgb(148 163 184 / 30%);
-  background: rgb(148 163 184 / 12%);
+  background-color: rgb(148 163 184 / 12%);
 }
 .command-badge:is([data-command="zsh"], [data-command="bash"], [data-command="sh"], [data-command="fish"]) {
   color: #7dd3fc;
-  background: rgb(56 189 248 / 14%);
+  background-color: rgb(56 189 248 / 14%);
   border-color: rgb(56 189 248 / 34%);
 }
 .command-badge[data-command="codex"] {
   color: #c4b5fd;
-  background: rgb(167 139 250 / 16%);
+  background-color: rgb(167 139 250 / 16%);
   border-color: rgb(167 139 250 / 36%);
 }
 .command-badge[data-command="agy"] {
   color: #fcd34d;
-  background: rgb(251 191 36 / 14%);
+  background-color: rgb(251 191 36 / 14%);
   border-color: rgb(251 191 36 / 34%);
 }
 /* 浅色模式：换成较深的饱和文字色配浅色半透明底与边框，避免浅底浅字看不清。 */
-:root[data-theme="light"] .command-badge {
+:where(:root[data-theme="light"]) .command-badge {
   color: #475569;
-  background: rgb(100 116 139 / 14%);
+  background-color: rgb(100 116 139 / 14%);
   border-color: rgb(100 116 139 / 32%);
 }
-:root[data-theme="light"] .command-badge:is([data-command="zsh"], [data-command="bash"], [data-command="sh"], [data-command="fish"]) {
+:where(:root[data-theme="light"]) .command-badge:is([data-command="zsh"], [data-command="bash"], [data-command="sh"], [data-command="fish"]) {
   color: #0369a1;
-  background: rgb(2 132 199 / 12%);
+  background-color: rgb(2 132 199 / 12%);
   border-color: rgb(2 132 199 / 32%);
 }
-:root[data-theme="light"] .command-badge[data-command="codex"] {
+:where(:root[data-theme="light"]) .command-badge[data-command="codex"] {
   color: #6d28d9;
-  background: rgb(124 58 237 / 12%);
+  background-color: rgb(124 58 237 / 12%);
   border-color: rgb(124 58 237 / 30%);
 }
-:root[data-theme="light"] .command-badge[data-command="agy"] {
+:where(:root[data-theme="light"]) .command-badge[data-command="agy"] {
   color: #92400e;
-  background: rgb(180 83 9 / 12%);
+  background-color: rgb(180 83 9 / 12%);
   border-color: rgb(180 83 9 / 30%);
+}
+.rail-session[aria-current="true"] {
+  background-color: var(--limpet-control);
+  outline: 2px solid var(--limpet-accent);
+  outline-offset: 1px;
+}
+.rail-session[data-session-status] {
+  --rail-status-tint: color-mix(in srgb, var(--limpet-status-color) 14%, transparent);
+  background-image: linear-gradient(var(--rail-status-tint), var(--rail-status-tint));
+  box-shadow: inset 3px 0 var(--limpet-status-color);
+}
+.rail-session:not(:disabled):is(:hover, :active) {
+  background-image: linear-gradient(var(--limpet-hover), var(--limpet-hover)),
+    linear-gradient(var(--rail-status-tint, transparent), var(--rail-status-tint, transparent));
 }
 @media (hover: hover) and (pointer: fine) {
   .session-row-action { opacity: 0; }
