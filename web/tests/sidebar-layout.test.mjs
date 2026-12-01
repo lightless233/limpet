@@ -42,7 +42,8 @@ test('stored sidebar preferences round-trip, clamp and recover from invalid valu
 test('session monograms keep display characters and distinguish words and numeric suffixes', () => {
   for (const [name, expected] of [
     ['部署监控', '部'], ['…かな', 'か'], ['한글', '한'], ['ＡＢ', 'Ａ'], ['🚀deploy', '🚀'],
-    ['👩‍💻deploy', '👩‍💻'], [' codex-2 ', 'C2'], ['zsh-1', 'Z1'], ['limpet-dev', 'LD'],
+    ['👩‍💻deploy', '👩‍💻'], ['1️⃣deploy', '1️⃣'], ['#️⃣deploy', '#️⃣'],
+    [' codex-2 ', 'C2'], ['zsh-1', 'Z1'], ['limpet-dev', 'LD'],
     ['--codex/fix', 'CF'], ['limpet', 'Li'], ['café', 'Ca'], ['é', 'É'], ['a', 'A'], ['?!', '?'],
     ['!!', '!'], ['\t ', '?'],
   ]) {

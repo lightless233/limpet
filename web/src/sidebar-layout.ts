@@ -45,10 +45,10 @@ const graphemes = new Intl.Segmenter()
 
 export function sessionMonogram(name: string) {
   const trimmed = name.trim()
-  const label = trimmed.replace(/^[\s\p{P}]+/u, '')
+  const label = trimmed.replace(/^(?:\s|\p{P}(?!\uFE0F?\u20E3))+/u, '')
   const [first] = graphemes.segment(label || trimmed)
   if (!first) return '?'
-  if (!label || /^[\uFF00-\uFFEF]/u.test(first.segment) ||
+  if (!label || /[\uFF00-\uFFEF\u20E3]/u.test(first.segment) ||
       !/^[\p{Script=Latin}0-9]\p{Mark}*$/u.test(first.segment)) return first.segment
 
   const words = label.split(/[-_/.\s]+/).filter(Boolean)

@@ -1,19 +1,21 @@
-<script setup lang="ts">
-import { computed } from 'vue'
+<script lang="ts">
 import type { HarnessStatus } from '../attention'
-import AppIcon from './AppIcon.vue'
-
-const props = defineProps<{ status: HarnessStatus; newCompletion?: number; compact?: boolean }>()
 const blockedLabels = { permission: '待审批', question: '待回复', auth: '待登录' }
-const label = computed(() => {
-  switch (props.status.state) {
-    case 'working': return props.status.progress === undefined ? '工作中' : `工作中 ${props.status.progress}%`
+export function statusLabel(status: HarnessStatus) {
+  switch (status.state) {
+    case 'working': return status.progress === undefined ? '工作中' : `工作中 ${status.progress}%`
     case 'done': return '已完成'
-    case 'blocked': return props.status.kind ? blockedLabels[props.status.kind] : '待确认'
+    case 'blocked': return status.kind ? blockedLabels[status.kind] : '待确认'
     case 'error': return '出错'
     default: return ''
   }
-})
+}
+</script>
+
+<script setup lang="ts">
+import AppIcon from './AppIcon.vue'
+
+defineProps<{ status: HarnessStatus; newCompletion?: number; compact?: boolean }>()
 </script>
 
 <template>
@@ -26,7 +28,7 @@ const label = computed(() => {
         :class="{ 'new-check': newCompletion }" />
       <AppIcon v-else-if="status.state === 'error'" name="alert" class="size-3 shrink-0" />
     </template>
-    {{ label }}
+    <span class="session-status-text">{{ statusLabel(status) }}</span>
   </span>
 </template>
 

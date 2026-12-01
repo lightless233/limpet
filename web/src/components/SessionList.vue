@@ -1,13 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, toRaw, useId, useTemplateRef, watch } from 'vue'
-import { groupSessions, TEMP_WORKSPACE_KEY, workspaceKey, type SessionItem, type SessionOrder, type useSessions } from '../sessions'
+import { groupSessions, TEMP_WORKSPACE_KEY, workspaceKey, type SessionItem, type SessionOrder, type WorkspaceGroup, type useSessions } from '../sessions'
 import { visibleStatus } from '../attention'
+import { aggregateSidebarStatus, sessionMonogram } from '../sidebar-layout'
 import { resolvedTheme, toggleTheme } from '../theme'
 import AppIcon from './AppIcon.vue'
-import SessionStatus from './SessionStatus.vue'
+import SessionStatus, { statusLabel } from './SessionStatus.vue'
 
-const props = defineProps<{ store: ReturnType<typeof useSessions>; activeId?: string }>()
-const emit = defineEmits<{ open: [id: string, name: string] }>()
+const props = defineProps<{
+  store: ReturnType<typeof useSessions>; activeId?: string
+  sidebarId: string; isRail: boolean; sidebarResizing: boolean
+}>()
+const emit = defineEmits<{ open: [id: string, name: string]; toggleSidebar: [] }>()
 const { sessions, loading, refreshing, loadError, authExpired, request, refresh, order, saveOrder, resetOrder,
   endSession, unread, completions } = props.store
 const busy = ref(false)
@@ -16,6 +20,10 @@ const closeError = ref('')
 const createError = ref('')
 const creating = ref(new Set<string>())
 const workspaces = computed(() => groupSessions(sessions.value, order.value, { includeEmptyTemp: true }))
+const railWorkspaces = computed(() => workspaces.value.filter((group) => group.items.length > 0))
+const expandSidebar = useTemplateRef<HTMLButtonElement>('expandSidebar')
+const collapseSidebar = useTemplateRef<HTMLButtonElement>('collapseSidebar')
+const themeToggleLabel = computed(() => resolvedTheme.value === 'dark' ? '切换浅色模式' : '切换深色模式')
 
 function rowStatus(session: SessionItem) {
   return visibleStatus(session.status, unread.value.has(session.id) || completions.has(session.id))
@@ -24,6 +32,35 @@ function rowStatus(session: SessionItem) {
 const orderDirty = computed(() => order.value.workspaces.length > 0 || Object.keys(order.value.sessions).length > 0)
 const restoring = ref(false)
 const orderError = ref('')
+const railError = computed(() => [loadError.value, createError.value, closeError.value, orderError.value].filter(Boolean).join('；'))
+
+async function toggleSidebar() {
+  const wasRail = props.isRail
+  hideTip()
+  emit('toggleSidebar')
+  await nextTick()
+  if (wasRail !== props.isRail) (props.isRail ? expandSidebar.value : collapseSidebar.value)?.focus()
+}
+
+function railSessionStatus(session: SessionItem) {
+  if (session.status && rowStatus(session)) return statusLabel(session.status)
+  return session.attached ? '使用中' : '空闲'
+}
+
+function openRailSession(session: SessionItem) {
+  hideTip()
+  emit('open', session.id, session.name)
+}
+
+async function openRailWorkspace(event: MouseEvent, group: WorkspaceGroup) {
+  const section = (event.currentTarget as HTMLElement).parentElement
+  hideTip()
+  setCollapsed(group.key, false)
+  if (event.detail === 0) {
+    await nextTick()
+    section?.querySelector<HTMLButtonElement>('.rail-session:not(:disabled)')?.focus()
+  }
+}
 
 async function resetToTimeOrder() {
   if (restoring.value) return
@@ -218,7 +255,7 @@ const presetMenu = useTemplateRef<HTMLDivElement>('presetMenu')
 const menuWorkspace = ref<string | null>(null)
 
 function preparePresetMenu(key: string | null) {
-  hideCwdTip()
+  hideTip()
   menuWorkspace.value = key
 }
 
@@ -263,81 +300,96 @@ async function selectPreset(preset: Preset) {
 }
 
 const cwdTip = useTemplateRef<HTMLDivElement>('cwdTip')
-const cwdTipText = ref('')
-const cwdTipPos = ref({ left: 0, top: 0 })
+const railTip = useTemplateRef<HTMLDivElement>('railTip')
+const railTipId = useId()
+type Tip = { kind: 'cwd'; path: string } |
+  { kind: 'workspace'; group: WorkspaceGroup } |
+  { kind: 'session'; group: WorkspaceGroup; session: SessionItem }
+const tip = ref<Tip>()
+let tipRequest: { target: HTMLElement; content: Tip } | undefined
 let showTipTimer = 0
 let hideTipTimer = 0
-let tipSeq = 0
 
-function hideCwdTip() {
-  tipSeq++
+function hideTip() {
+  const el = tip.value?.kind === 'cwd' ? cwdTip.value : railTip.value
+  tipRequest = undefined
   clearTimeout(showTipTimer)
-  clearTimeout(hideTipTimer)
   showTipTimer = 0
+  cancelHideTip()
+  tip.value = undefined
+  if (el?.matches(':popover-open')) el.hidePopover()
+}
+
+function cancelHideTip() {
+  clearTimeout(hideTipTimer)
   hideTipTimer = 0
-  cwdTipText.value = ''
-  const el = cwdTip.value
-  if (el?.matches(':popover-open')) {
-    try { el.hidePopover() } catch {}
+}
+
+function scheduleHideTip(e: Event) {
+  const request = tipRequest
+  if (!request) return
+  const el = request.content.kind === 'cwd' ? cwdTip.value : railTip.value
+  if (e.currentTarget !== request.target && e.currentTarget !== el) return
+  cancelHideTip()
+  if (request.target.matches(':focus-visible') || e.type === 'blur' && request.target.matches(':hover')) return
+  clearTimeout(showTipTimer)
+  showTipTimer = 0
+  hideTipTimer = window.setTimeout(() => {
+    hideTipTimer = 0
+    if (!request.target.matches(':hover, :focus-visible') && !el?.matches(':hover')) hideTip()
+  }, 120)
+}
+
+function showTip(e: PointerEvent | FocusEvent, content: Tip) {
+  const target = e.currentTarget as HTMLElement
+  if (props.sidebarResizing || (e instanceof PointerEvent ? e.pointerType !== 'mouse' : !target.matches(':focus-visible'))) return
+  const el = content.kind === 'cwd' ? cwdTip.value! : railTip.value!
+  if (tipRequest?.target === target && (showTipTimer || el.matches(':popover-open'))) {
+    cancelHideTip()
+    return
   }
-}
-
-function cancelHideCwdTip() {
-  clearTimeout(hideTipTimer)
-  hideTipTimer = 0
-}
-
-function scheduleHideCwdTip() {
-  tipSeq++
-  clearTimeout(showTipTimer)
-  showTipTimer = 0
-  clearTimeout(hideTipTimer)
-  hideTipTimer = window.setTimeout(hideCwdTip, 120)
-}
-
-function showCwdTip(e: PointerEvent, cwd: string) {
-  if (e.pointerType && e.pointerType !== 'mouse') return
-  const target = e.currentTarget as HTMLElement | null
-  if (!target) return
-  cancelHideCwdTip()
-  clearTimeout(showTipTimer)
-  const seq = ++tipSeq
+  hideTip()
+  const request = tipRequest = { target, content }
   showTipTimer = window.setTimeout(async () => {
     showTipTimer = 0
-    if (seq !== tipSeq || !target.isConnected) return
-    cwdTipText.value = cwd
+    if (!target.isConnected) return
+    tip.value = content
     await nextTick()
-    const el = cwdTip.value
-    if (seq !== tipSeq || !el || !target.isConnected) return
+    if (tipRequest !== request || !target.isConnected || !el.isConnected || !el.showPopover) return
     const rect = target.getBoundingClientRect()
-    el.style.visibility = 'hidden'
-    if (!el.matches(':popover-open')) {
-      try { el.showPopover() } catch {
-        el.style.visibility = ''
-        return
-      }
-    }
+    if (!rect.width || !rect.height) return
+    el.showPopover()
     const tipRect = el.getBoundingClientRect()
-    const gap = 6
     const margin = 8
-    let top = rect.bottom + gap
-    if (top + tipRect.height > window.innerHeight - margin && rect.top - tipRect.height - gap >= margin) {
-      top = rect.top - tipRect.height - gap
+    const maxTop = window.innerHeight - tipRect.height - margin
+    if (content.kind === 'cwd') {
+      const gap = 6
+      const below = rect.bottom + gap
+      const above = rect.top - tipRect.height - gap
+      el.style.top = `${below > maxTop && above >= margin ? above : below}px`
+      el.style.left = `${Math.max(margin, Math.min(rect.left, window.innerWidth - tipRect.width - margin))}px`
+    } else {
+      el.style.top = `${Math.max(margin, Math.min(rect.top, maxTop))}px`
+      el.style.left = `${rect.right + 8}px`
     }
-    const left = Math.max(margin, Math.min(rect.left, window.innerWidth - tipRect.width - margin))
-    cwdTipPos.value = { left, top }
-    el.style.visibility = ''
   }, 180)
 }
 
 function onWindowKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') hideCwdTip()
+  if (e.key === 'Escape') hideTip()
 }
 
-onMounted(() => window.addEventListener('keydown', onWindowKeydown))
+function onTipToggle(e: ToggleEvent) {
+  const el = tip.value?.kind === 'cwd' ? cwdTip.value : railTip.value
+  if (tip.value && e.newState === 'closed' && e.currentTarget === el && !el?.matches(':popover-open')) hideTip()
+}
+
+watch(() => props.isRail, () => hideTip())
+watch(() => props.sidebarResizing, (resizing) => { if (resizing) hideTip() })
+onMounted(() => window.addEventListener('keydown', onWindowKeydown, true))
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onWindowKeydown)
-  hideCwdTip()
+  window.removeEventListener('keydown', onWindowKeydown, true)
+  hideTip()
 })
 
 type Action = { mode: 'create'; name: string; cwd: string; preset: Preset } |
@@ -530,7 +582,7 @@ function reloadPage() {
 }
 
 async function openAction(next: Action) {
-  hideCwdTip()
+  hideTip()
   if (busy.value || authExpired.value || ('id' in next && closing.value.has(next.id))) return
   resetDirBrowser()
   action.value = next
@@ -582,7 +634,10 @@ function onDialogClose() {
 }
 
 watch(authExpired, (expired) => {
-  if (expired) dialog.value?.close()
+  if (expired) {
+    hideTip()
+    dialog.value?.close()
+  }
 })
 
 function preventComposingSubmit(e: KeyboardEvent) {
@@ -659,37 +714,103 @@ function fmtTime(iso: string) {
 </script>
 
 <template>
-  <aside aria-label="会话列表" class="session-list min-h-0 min-w-0 flex-col bg-[var(--limpet-surface)] lg:border-r lg:border-[var(--limpet-line)]">
-    <header class="flex min-h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--limpet-line)] px-2.5 py-1">
-      <h1 class="flex shrink-0 items-center gap-1.5 text-base font-semibold tracking-tight">
-        <AppIcon name="terminal" class="text-[var(--limpet-accent)]" /> Limpet
-      </h1>
-      <div v-if="!authExpired" class="flex shrink-0 items-center gap-1">
-        <button class="control" aria-label="刷新列表" title="刷新列表" :disabled="refreshing" @click="refresh()">
+  <aside :id="sidebarId" aria-label="会话列表" :data-sidebar-mode="isRail ? 'rail' : 'expanded'"
+    class="session-list min-h-0 min-w-0 flex-col bg-[var(--limpet-surface)] lg:border-r lg:border-[var(--limpet-line)]">
+    <template v-if="isRail">
+      <header class="rail-tools border-b border-[var(--limpet-line)]">
+        <button ref="expandSidebar" class="control rail-button" aria-label="展开侧边栏" title="展开侧边栏" @click="toggleSidebar">
+          <AppIcon name="panelOpen" />
+        </button>
+        <button v-if="!authExpired" class="control rail-button" aria-label="新建会话" title="新建会话" @click="openCreate()">
+          <AppIcon name="add" />
+        </button>
+      </header>
+      <div class="rail-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain py-2" @scroll.passive="hideTip">
+        <button v-if="authExpired" class="control rail-button text-[var(--limpet-danger)]" aria-label="刷新页面"
+          title="登录已失效，点击刷新页面" @click="reloadPage">
+          <AppIcon name="alert" />
+        </button>
+        <template v-else>
+          <button v-if="railError" class="control rail-button mb-2 text-[var(--limpet-danger)]" aria-label="展开侧边栏查看错误"
+            :title="railError" @click="toggleSidebar">
+            <AppIcon name="alert" />
+          </button>
+          <section v-for="group in railWorkspaces" :key="group.key" :aria-label="group.title" class="rail-group">
+            <button v-if="collapsed.has(group.key)" type="button" class="control rail-button rail-folder"
+              :aria-label="`${group.title}，${group.items.length} 个会话`"
+              :aria-describedby="tip?.kind === 'workspace' && tip.group.key === group.key ? railTipId : undefined"
+              :data-session-status="aggregateSidebarStatus(group.items.map(rowStatus))"
+              @pointerenter="showTip($event, { kind: 'workspace', group })" @pointerleave="scheduleHideTip"
+              @focus="showTip($event, { kind: 'workspace', group })" @blur="scheduleHideTip"
+              @click="openRailWorkspace($event, group)">
+              <AppIcon name="folder" />
+              <span class="rail-count" aria-hidden="true">{{ group.items.length }}</span>
+              <span class="rail-indicator rail-group-status" aria-hidden="true"></span>
+            </button>
+            <template v-else>
+              <button v-for="s in group.items" :key="s.id" type="button" class="control rail-button rail-session command-badge border"
+                :aria-label="`${s.name}，${railSessionStatus(s)}`"
+                :aria-describedby="tip?.kind === 'session' && tip.session.id === s.id ? railTipId : undefined"
+                :aria-current="activeId === s.id ? 'true' : undefined" :disabled="closing.has(s.id)"
+                :data-session-id="s.id" :data-command="s.harness || s.cmd" :data-session-status="rowStatus(s)"
+                @pointerenter="showTip($event, { kind: 'session', group, session: s })" @pointerleave="scheduleHideTip"
+                @focus="showTip($event, { kind: 'session', group, session: s })" @blur="scheduleHideTip"
+                @click="openRailSession(s)">
+                <span v-if="completions.has(s.id)" :key="completions.get(s.id)" class="row-effect completion-sweep" aria-hidden="true"></span>
+                <span v-else-if="s.status?.state === 'working' || s.status?.state === 'blocked'" class="row-effect" aria-hidden="true"></span>
+                <span class="rail-monogram" aria-hidden="true">{{ sessionMonogram(s.name) }}</span>
+                <SessionStatus v-if="s.status && rowStatus(s)" class="rail-indicator" :status="s.status"
+                  :new-completion="completions.get(s.id)" aria-hidden="true" />
+                <span v-else-if="s.attached" class="rail-indicator rail-attached" aria-hidden="true"></span>
+              </button>
+            </template>
+          </section>
+        </template>
+      </div>
+      <footer v-if="!authExpired" class="rail-tools border-t border-[var(--limpet-line)]">
+        <button class="control rail-button" aria-label="刷新列表" title="刷新列表" :disabled="refreshing" @click="refresh()">
           <AppIcon name="refresh" :class="{ 'motion-safe:animate-spin': refreshing }" />
         </button>
-        <button class="control" :aria-label="resolvedTheme === 'dark' ? '切换浅色模式' : '切换深色模式'"
-          :title="resolvedTheme === 'dark' ? '切换浅色模式' : '切换深色模式'" @click="toggleTheme">
+        <button class="control rail-button" :aria-label="themeToggleLabel" :title="themeToggleLabel" @click="toggleTheme">
           <AppIcon :name="resolvedTheme === 'dark' ? 'sun' : 'moon'" />
         </button>
-        <div class="inline-flex gap-px">
-          <button class="control whitespace-nowrap rounded-e-none px-1.5 text-sm" @click="openCreate()">
-            <AppIcon name="add" /> 新建
+      </footer>
+    </template>
+
+    <header v-else class="sidebar-header flex min-h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--limpet-line)] px-2.5 py-1">
+      <h1 class="flex shrink-0 items-center gap-1.5 text-base font-semibold tracking-tight">
+        <AppIcon name="terminal" class="text-[var(--limpet-accent)]" /> <span class="sidebar-brand">Limpet</span>
+      </h1>
+      <div class="sidebar-header-actions flex shrink-0 items-center gap-1">
+        <template v-if="!authExpired">
+          <button class="control" aria-label="刷新列表" title="刷新列表" :disabled="refreshing" @click="refresh()">
+            <AppIcon name="refresh" :class="{ 'motion-safe:animate-spin': refreshing }" />
           </button>
-          <button class="control rounded-s-none px-1.5" aria-label="更多新建选项" :popovertarget="presetMenuId"
-            @click="preparePresetMenu(null)">
-            <AppIcon name="down" />
+          <button class="control" :aria-label="themeToggleLabel" :title="themeToggleLabel" @click="toggleTheme">
+            <AppIcon :name="resolvedTheme === 'dark' ? 'sun' : 'moon'" />
           </button>
-        </div>
+          <div class="inline-flex gap-px">
+            <button class="control whitespace-nowrap rounded-e-none px-1.5 text-sm" title="新建会话" @click="openCreate()">
+              <AppIcon name="add" /> <span class="sidebar-create-label">新建</span>
+            </button>
+            <button class="control rounded-s-none px-1.5" aria-label="更多新建选项" :popovertarget="presetMenuId"
+              @click="preparePresetMenu(null)">
+              <AppIcon name="down" />
+            </button>
+          </div>
+        </template>
+        <button ref="collapseSidebar" class="control hidden lg:inline-flex" aria-label="收起侧边栏" title="收起侧边栏" @click="toggleSidebar">
+          <AppIcon name="panelClose" />
+        </button>
       </div>
     </header>
 
-    <div v-if="authExpired" class="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3">
+    <div v-if="!isRail && authExpired" class="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3">
       <p role="alert" class="text-sm text-[var(--limpet-danger)]">登录已失效</p>
       <button class="control text-sm" @click="reloadPage">刷新页面</button>
     </div>
 
-    <div v-else class="session-groups min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-2 py-2" @scroll.passive="hideCwdTip">
+    <div v-else-if="!isRail" class="session-groups min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-2 py-2" @scroll.passive="hideTip">
       <p v-if="createError" role="alert" class="wrap-anywhere p-2 text-sm text-[var(--limpet-danger)]">{{ createError }}</p>
       <p v-if="closeError" role="alert" class="wrap-anywhere p-2 text-sm text-[var(--limpet-danger)]">{{ closeError }}</p>
       <p v-if="loadError" role="alert" class="p-2 text-sm text-[var(--limpet-danger)]">
@@ -722,7 +843,7 @@ function fmtTime(iso: string) {
               @click="setCollapsed(group.key, !collapsed.has(group.key))">
               <AppIcon :name="collapsed.has(group.key) ? 'folder' : 'folderOpen'" class="size-4 shrink-0 text-[var(--limpet-muted)]" />
               <bdi class="min-w-0 flex-1 truncate" dir="ltr"
-                @pointerenter="showCwdTip($event, group.key || '~')" @pointerleave="scheduleHideCwdTip">{{ group.title }}</bdi>
+                @pointerenter="showTip($event, { kind: 'cwd', path: group.key || '~' })" @pointerleave="scheduleHideTip">{{ group.title }}</bdi>
               <span class="shrink-0 text-xs tabular-nums text-[var(--limpet-muted)]">{{ group.items.length }}</span>
               <AppIcon name="down" class="size-3 shrink-0 text-[var(--limpet-muted)] transition-transform duration-150" :class="{ '-rotate-90': collapsed.has(group.key) }" />
             </button>
@@ -740,7 +861,7 @@ function fmtTime(iso: string) {
             <AppIcon v-else name="add" />
           </button>
         </div>
-        <ul v-show="!collapsed.has(group.key)" :id="workspaceListId + '-' + index" class="grid min-w-0 gap-0.5 pl-2">
+        <ul v-show="!collapsed.has(group.key)" :id="workspaceListId + '-' + index" class="workspace-items grid min-w-0 gap-0.5 pl-2">
           <li v-for="(s, si) in group.items" :key="s.id" :data-session-id="s.id"
             class="session-row flex min-w-0 items-center gap-0.5 rounded-md px-1"
             :data-session-status="rowStatus(s)"
@@ -765,7 +886,7 @@ function fmtTime(iso: string) {
               :disabled="closing.has(s.id)"
               @click="emit('open', s.id, s.name)"
             >
-              <span class="flex min-w-0 items-center gap-2">
+              <span class="session-summary flex min-w-0 items-center gap-2">
                 <span class="size-1.5 shrink-0 rounded-full"
                   :class="rowStatus(s) ? 'bg-[var(--limpet-status-color)]' :
                     s.attached ? 'bg-[var(--limpet-accent)]' : 'bg-[var(--limpet-muted)]'"
@@ -773,7 +894,7 @@ function fmtTime(iso: string) {
                 <span class="min-w-0 flex-1 truncate text-sm font-medium">{{ s.name }}</span>
                 <SessionStatus v-if="s.status && rowStatus(s)" :status="s.status" :new-completion="completions.get(s.id)" />
               </span>
-              <span class="flex min-w-0 items-center gap-1.5 pl-3.5 text-xs text-[var(--limpet-muted)]">
+              <span class="session-meta flex min-w-0 items-center gap-1.5 pl-3.5 text-xs text-[var(--limpet-muted)]">
                 <span v-if="s.harness || s.cmd" :data-command="s.harness || s.cmd" class="command-badge min-w-0 max-w-[6rem] truncate rounded border px-1.5 font-medium [font-family:var(--limpet-mono)]">{{ s.harness || s.cmd }}</span>
                 <time :datetime="s.created" class="shrink-0">{{ fmtTime(s.created) }}</time>
               </span>
@@ -791,7 +912,7 @@ function fmtTime(iso: string) {
       </section>
     </div>
 
-    <div v-if="!authExpired" :id="presetMenuId" ref="presetMenu" popover="auto" class="preset-popover">
+    <div v-if="!isRail && !authExpired" :id="presetMenuId" ref="presetMenu" popover="auto" class="preset-popover">
       <div role="group" aria-label="启动预设" class="grid gap-1">
         <button v-for="preset in presets" :key="preset.id" type="button"
           class="control min-w-0 justify-start px-3 text-left text-sm" @click="selectPreset(preset.id)">
@@ -955,15 +1076,34 @@ function fmtTime(iso: string) {
 
     <div
       ref="cwdTip"
-      :popover="'hint' as any"
+      popover="hint"
       role="tooltip"
       dir="ltr"
       class="cwd-tooltip"
-      :style="{ left: cwdTipPos.left + 'px', top: cwdTipPos.top + 'px' }"
-      @pointerenter="cancelHideCwdTip"
-      @pointerleave="scheduleHideCwdTip"
+      @pointerenter="cancelHideTip"
+      @pointerleave="scheduleHideTip"
+      @toggle="onTipToggle"
     >
-      {{ cwdTipText }}
+      {{ tip?.kind === 'cwd' ? tip.path : '' }}
+    </div>
+    <div :id="railTipId" ref="railTip" popover="hint" role="tooltip" class="rail-tooltip"
+      @pointerenter="cancelHideTip" @pointerleave="scheduleHideTip" @toggle="onTipToggle">
+      <template v-if="tip?.kind === 'session'">
+        <bdi class="block font-medium">{{ tip.session.name }}</bdi>
+        <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[var(--limpet-muted)]">
+          <SessionStatus v-if="tip.session.status && rowStatus(tip.session)" :status="tip.session.status" :compact="true" />
+          <span v-else>{{ railSessionStatus(tip.session) }}</span>
+          <bdi>{{ tip.group.title }}</bdi>
+          <span v-if="tip.session.harness || tip.session.cmd" :data-command="tip.session.harness || tip.session.cmd"
+            class="command-badge rounded border px-1.5 [font-family:var(--limpet-mono)]">{{ tip.session.harness || tip.session.cmd }}</span>
+          <time :datetime="tip.session.created">{{ fmtTime(tip.session.created) }}</time>
+        </div>
+      </template>
+      <template v-else-if="tip?.kind === 'workspace'">
+        <bdi class="font-medium">{{ tip.group.title }}</bdi>
+        <span class="ms-2 text-[var(--limpet-muted)]">{{ tip.group.items.length }} 个会话</span>
+        <bdi dir="ltr" class="block text-[var(--limpet-muted)] [font-family:var(--limpet-mono)]">{{ tip.group.key || '~' }}</bdi>
+      </template>
     </div>
   </aside>
 </template>
@@ -971,12 +1111,143 @@ function fmtTime(iso: string) {
 <style scoped>
 .session-list {
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  container: sidebar / inline-size;
 }
 
 .session-list > header,
-.session-groups {
+.session-groups,
+.rail-scroll {
   -webkit-user-select: none;
   user-select: none;
+}
+
+@media (min-width: 64rem) {
+  @container sidebar (max-width: 270px) {
+    .sidebar-create-label {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+  }
+  @container sidebar (max-width: 244px) {
+    .sidebar-brand {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    .session-groups { padding-inline: 2px; }
+    .workspace-items { padding-inline-start: 0; }
+    .session-row { padding-inline: 0; }
+    .session-entry { padding-inline: 4px; }
+    .session-summary, .session-meta { gap: 4px; }
+    .session-meta { padding-inline-start: 10px; }
+    .session-meta time {
+      min-inline-size: 0;
+      flex-shrink: 1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
+}
+
+@media (min-width: 64rem) and (pointer: fine) {
+  .sidebar-header-actions .control {
+    min-inline-size: 28px;
+    padding-inline: 0.25rem;
+  }
+}
+
+@media (min-width: 64rem) and (pointer: coarse) {
+  .sidebar-header, .sidebar-header-actions { flex-wrap: wrap; }
+  .sidebar-header-actions { min-width: 0; flex-shrink: 1; }
+  @container sidebar (max-width: 244px) {
+    .session-summary :deep(.session-status-label) {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    .session-row { gap: 0; }
+    .session-meta { padding-inline-start: 0; }
+  }
+}
+
+.session-list[data-sidebar-mode="rail"] {
+  padding-inline: var(--limpet-safe-left) 0;
+}
+.rail-tools {
+  display: grid;
+  flex-shrink: 0;
+  gap: 4px;
+  padding-block: 6px;
+}
+.rail-scroll { scrollbar-width: none; }
+.rail-scroll::-webkit-scrollbar { display: none; }
+.rail-group { display: grid; gap: 4px; }
+.rail-group + .rail-group {
+  margin-block-start: 6px;
+  padding-block-start: 6px;
+  border-block-start: 1px solid var(--limpet-divider);
+}
+.rail-button {
+  position: relative;
+  margin-inline: auto;
+  inline-size: 40px;
+  block-size: 40px;
+  min-inline-size: 40px;
+  min-block-size: 40px;
+  padding: 0;
+}
+.rail-session {
+  isolation: isolate;
+}
+.rail-session[aria-current="true"] {
+  background-color: var(--limpet-control);
+  outline: 2px solid var(--limpet-accent);
+  outline-offset: 1px;
+}
+.rail-session[data-session-status] {
+  --rail-status-tint: color-mix(in srgb, var(--limpet-status-color) 14%, transparent);
+  background-image: linear-gradient(var(--rail-status-tint), var(--rail-status-tint));
+  box-shadow: inset 3px 0 var(--limpet-status-color);
+}
+.rail-monogram {
+  font: 600 0.8125rem/1 var(--limpet-mono);
+}
+.rail-indicator, .rail-count { position: absolute; }
+.rail-indicator { inset: 3px 3px auto auto; }
+.rail-indicator :deep(.session-status-text) { display: none; }
+.rail-indicator :deep(svg) { width: 10px; height: 10px; }
+.rail-attached, .rail-group-status {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--limpet-status-color, var(--limpet-accent));
+}
+.rail-folder:not([data-session-status]) .rail-group-status { display: none; }
+.rail-count {
+  inset: auto 2px 2px auto;
+  min-width: 12px;
+  max-width: 36px;
+  overflow: hidden;
+  border-radius: 4px;
+  padding-inline: 2px;
+  background: var(--limpet-pressed);
+  color: var(--limpet-text);
+  font-size: 9px;
+  line-height: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .session-row { transition: background-color 120ms ease; }
@@ -1067,6 +1338,14 @@ function fmtTime(iso: string) {
   .session-row-action {
     min-inline-size: 44px;
     padding-inline: 0.5rem;
+  }
+}
+@media (min-width: 64rem) and (pointer: coarse) {
+  .drag-handle { min-inline-size: 44px; }
+}
+@media (min-width: 64rem) and (pointer: fine) {
+  @container sidebar (max-width: 244px) {
+    .session-row-action { min-inline-size: 22px; padding-inline: 2px; }
   }
 }
 .drag-dragging {
@@ -1161,21 +1440,29 @@ function fmtTime(iso: string) {
     position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
   }
 }
-.cwd-tooltip {
+.cwd-tooltip, .rail-tooltip {
   position: fixed;
   inset: auto;
   margin: 0;
-  max-width: min(28rem, calc(100vw - 16px));
   padding: 0.375rem 0.5rem;
   border: 1px solid var(--limpet-line);
   border-radius: 0.375rem;
   background: var(--limpet-surface);
   color: var(--limpet-text);
-  font-family: var(--limpet-mono);
   font-size: 0.75rem;
   line-height: 1.4;
-  word-break: break-all;
   box-shadow: var(--limpet-shadow);
+}
+.cwd-tooltip {
+  max-width: min(28rem, calc(100vw - 16px));
+  font-family: var(--limpet-mono);
+  word-break: break-all;
+}
+.rail-tooltip {
+  max-width: min(20rem, calc(100vw - 72px));
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+  overflow-wrap: anywhere;
 }
 @media (pointer: coarse) {
   .dir-entry { min-height: 2.75rem; }

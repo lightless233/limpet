@@ -199,11 +199,14 @@ onBeforeUnmount(() => {
     :style="{ '--limpet-sidebar-width': isRail ? `calc(${RAIL_WIDTH}px + var(--limpet-safe-left))` : `${sidebarWidth}px` }"
     :data-sidebar-resizing="sidebarResizing || undefined">
     <SessionList
-      :id="sidebarId"
       ref="list"
       :class="activeId ? 'hidden lg:flex' : 'flex'"
       :store="store"
       :active-id="activeId"
+      :sidebar-id="sidebarId"
+      :is-rail="isRail"
+      :sidebar-resizing="sidebarResizing"
+      @toggle-sidebar="desktop && !pointer && saveSidebarLayout({ ...committed, collapsed: !committed.collapsed })"
       @open="open"
     />
     <TerminalView
