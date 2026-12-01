@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { setImmediate, setTimeout } from 'node:timers/promises'
 import { test } from 'node:test'
 import { tabAttention } from '../src/attention.ts'
-import { harnessInput } from '../src/harness-input.ts'
+import { terminalIme } from '../src/terminal-ime.ts'
 import { useSessions } from '../src/sessions.ts'
 
 const status = (id, statusSeq, state, attentionSeq = 0) => ({
@@ -374,7 +374,11 @@ test('favicon uses newest unread count and restores the SVG type', async () => {
 test('harness Shift+Enter respects modifiers, key event type, and IME flush generations', async () => {
   const textarea = new EventTarget()
   const sent = []
-  const input = harnessInput(textarea, (data) => sent.push(data))
+  const input = terminalIme(new EventTarget(), textarea, {
+    coarsePointer: { matches: false },
+    sendControl: (data) => sent.push(data),
+    commitText: () => assert.fail('Shift+Enter must not commit text'),
+  })
   const key = (options = {}) => ({
     type: 'keydown', key: 'Enter', shiftKey: true, isComposing: false,
     preventDefault() { this.prevented = true },

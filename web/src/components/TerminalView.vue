@@ -43,7 +43,7 @@ import { Terminal, type ITheme } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 import { groupSessions, MAX_SCROLLBACK, type ScrollbackResult, type SessionItem, type SessionOrder } from '../sessions'
 import { visibleStatus, type SessionStatus as SessionStatusFields } from '../attention'
-import { harnessInput } from '../harness-input'
+import { terminalIme } from '../terminal-ime'
 import {
   INPUT_SENTINEL, MAX_FONT_SIZE, MIN_FONT_SIZE, canCommitComposition, canStartPinch, clampFontSize, inputText,
   multilinePaste, navigationInput, pinchFontSize, readStoredFontSize, stickyControl, syncInput,
@@ -492,8 +492,12 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
     terminal.open(host)
     current.screen = host.querySelector<HTMLElement>('.xterm-screen')!
     const textarea = host.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')!
-    const input = harnessInput(textarea, (bytes) => {
-      if (connection === current) sendUserInput(encoder.encode(bytes))
+    const input = terminalIme(host, textarea, {
+      coarsePointer,
+      sendControl: (bytes) => {
+        if (connection === current) sendUserInput(encoder.encode(bytes))
+      },
+      commitText: (text) => terminal.input(text),
     })
     current.stopInput = input.dispose
     if (detectRenderer() === 'webgl') {
