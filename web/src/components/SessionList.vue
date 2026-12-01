@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, toRaw, useId, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, toRaw, useId, useTemplateRef, watch } from 'vue'
 import { groupSessions, TEMP_WORKSPACE_KEY, workspaceKey, type SessionItem, type SessionOrder, type WorkspaceGroup, type useSessions } from '../sessions'
 import { visibleStatus } from '../attention'
 import { aggregateSidebarStatus, sessionMonogram } from '../sidebar-layout'
@@ -21,6 +21,8 @@ const createError = ref('')
 const creating = ref(new Set<string>())
 const workspaces = computed(() => groupSessions(sessions.value, order.value, { includeEmptyTemp: true }))
 const railWorkspaces = computed(() => workspaces.value.filter((group) => group.items.length > 0))
+const sidebar = useTemplateRef<HTMLElement>('sidebar')
+const createButton = useTemplateRef<HTMLButtonElement>('createButton')
 const expandSidebar = useTemplateRef<HTMLButtonElement>('expandSidebar')
 const collapseSidebar = useTemplateRef<HTMLButtonElement>('collapseSidebar')
 const themeToggleLabel = computed(() => resolvedTheme.value === 'dark' ? '切换浅色模式' : '切换深色模式')
@@ -75,9 +77,7 @@ async function resetToTimeOrder() {
   }
 }
 
-// —— 手动排序拖拽（Pointer Events）：仅在专用手柄上响应，touch-action 只禁手柄本身，
-// 列表其余区域保持原生滚动。组内拖拽重排会话、组间拖拽重排普通工作区（「临时工作区」
-// 不参与组间拖拽，永远沉底）。松手后把完整列表写入 order 并 PUT /api/order 多端同步。
+// 细指针直拖行，粗指针仅在手柄上起拖。临时工作区永远沉底，组内会话可以排序。
 interface DragVisual {
   kind: 'session' | 'workspace'
   groupKey: string // 会话拖拽：所属工作区 key；工作区拖拽：''
@@ -87,54 +87,90 @@ interface DragVisual {
 }
 const drag = ref<DragVisual | null>(null)
 let dragCleanup: (() => void) | null = null
+let dragClickPointer: number | undefined
+const coarsePointer = matchMedia('(pointer: coarse)')
+
+function clearDragClick(e: PointerEvent) {
+  if (e.isTrusted) dragClickPointer = undefined
+}
+
+function suppressDragClick(e: PointerEvent) {
+  if (!e.detail || e.pointerId !== dragClickPointer) return
+  dragClickPointer = undefined
+  e.preventDefault()
+  e.stopImmediatePropagation()
+}
+
+function dragSourceValid(source: DragVisual) {
+  if (props.isRail || authExpired.value) return false
+  if (source.kind === 'workspace') return workspaces.value.some((group) => group.key === source.id)
+  return !closing.value.has(source.id) && !collapsed.value.has(source.groupKey) &&
+    workspaces.value.some((group) => group.key === source.groupKey && group.items.some((item) => item.id === source.id))
+}
 
 function startDrag(e: PointerEvent, target: { kind: 'session'; groupKey: string; id: string } | { kind: 'workspace'; key: string }) {
-  if (authExpired.value) return
-  if (e.pointerType === 'mouse' && e.button !== 0) return
-  const handle = e.currentTarget as HTMLElement
-  // reactive 而非 ref+裸对象：拖动过程中的 index/active 变更必须触发指示线重渲染。
+  if (dragCleanup || !e.isPrimary || e.button !== 0) return
+  const row = e.currentTarget as HTMLElement
+  const pressed = e.target as Element
+  if (pressed.closest('.row-menu-trigger')) return
+  if ((coarsePointer.matches || e.pointerType === 'touch') && !pressed.closest('.drag-handle')) return
   const visual = reactive<DragVisual>(target.kind === 'session'
     ? { kind: 'session', groupKey: target.groupKey, id: target.id, index: -1, active: false }
     : { kind: 'workspace', groupKey: '', id: target.key, index: -1, active: false })
+  if (!dragSourceValid(visual)) return
   const listEl = target.kind === 'session'
-    ? handle.closest('ul')
-    : (handle.closest('section.workspace-group')?.parentElement ?? null)
-  let index = -1
+    ? row.closest('ul')
+    : (row.closest('section.workspace-group')?.parentElement ?? null)
   const onMove = (ev: PointerEvent) => {
     if (ev.pointerId !== e.pointerId) return
+    if (!(ev.buttons & 1)) {
+      cleanup()
+      return
+    }
     if (!visual.active) {
       if (Math.abs(ev.clientY - e.clientY) < 6) return
       visual.active = true
-      drag.value = visual
+      dragClickPointer = e.pointerId
+      row.setPointerCapture(e.pointerId)
+      window.addEventListener('keydown', onDragKeydown, true)
+      closeActionMenu()
     }
-    index = computeInsertIndex(listEl, ev.clientY, visual.kind)
-    visual.index = index
+    visual.index = computeInsertIndex(listEl, ev.clientY, visual.kind)
   }
   const cleanup = () => {
-    handle.removeEventListener('pointermove', onMove)
-    handle.removeEventListener('pointerup', onUp)
-    handle.removeEventListener('pointercancel', onCancel)
-    handle.removeEventListener('lostpointercapture', onLost)
-    drag.value = null
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onCancel)
+    window.removeEventListener('blur', cleanup)
+    window.removeEventListener('keydown', onDragKeydown, true)
+    row.removeEventListener('lostpointercapture', onLost)
+    if (row.hasPointerCapture(e.pointerId)) row.releasePointerCapture(e.pointerId)
     dragCleanup = null
+    drag.value = null
   }
-  const finish = (ev: PointerEvent, commit: boolean) => {
+  const onUp = (ev: PointerEvent) => {
     if (ev.pointerId !== e.pointerId) return
     cleanup()
-    if (commit && visual.active && index >= 0) commitDrag(visual, index)
+    if (visual.active && visual.index >= 0 && dragSourceValid(visual)) commitDrag(visual, visual.index)
   }
-  const onUp = (ev: PointerEvent) => finish(ev, true)
-  const onCancel = (ev: PointerEvent) => finish(ev, false)
-  const onLost = () => { if (dragCleanup === cleanup) cleanup() }
-  handle.addEventListener('pointermove', onMove)
-  handle.addEventListener('pointerup', onUp)
-  handle.addEventListener('pointercancel', onCancel)
-  handle.addEventListener('lostpointercapture', onLost)
+  const onCancel = (ev: PointerEvent) => { if (ev.pointerId === e.pointerId) cleanup() }
+  const onLost = (ev: PointerEvent) => { if (ev.target === row) onCancel(ev) }
+  const onDragKeydown = (ev: KeyboardEvent) => {
+    if (ev.key !== 'Escape') return
+    ev.preventDefault()
+    ev.stopImmediatePropagation()
+    cleanup()
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onCancel)
+  window.addEventListener('blur', cleanup)
+  row.addEventListener('lostpointercapture', onLost)
   dragCleanup = cleanup
-  handle.setPointerCapture(e.pointerId)
+  drag.value = visual
 }
 
-onBeforeUnmount(() => dragCleanup?.())
+watch(() => drag.value && !dragSourceValid(drag.value), (invalid) => { if (invalid) dragCleanup?.() })
 
 // computeInsertIndex 按指针 Y 与各行中点比较，返回「插到第几行之前」（等于行数＝插到最后）。
 // 高度为 0 的行（折叠组等）跳过。
@@ -202,7 +238,7 @@ function sessionAfter(groupKey: string, count: number, i: number): boolean {
 
 function isDraggingSession(groupKey: string, id: string): boolean {
   const d = drag.value
-  return d?.kind === 'session' && d.groupKey === groupKey && d.id === id
+  return !!d?.active && d.kind === 'session' && d.groupKey === groupKey && d.id === id
 }
 
 function workspaceBefore(groupKey: string, i: number): boolean {
@@ -218,7 +254,7 @@ function workspaceAfter(groupKey: string, i: number, total: number): boolean {
 
 function isDraggingWorkspace(key: string): boolean {
   const d = drag.value
-  return d?.kind === 'workspace' && d.id === key
+  return !!d?.active && d.kind === 'workspace' && d.id === key
 }
 const collapsedKey = 'limpet.collapsed-workspaces'
 const collapsed = ref(new Set<string>())
@@ -229,8 +265,10 @@ try {
 
 function setCollapsed(key: string, next: boolean) {
   if (collapsed.value.has(key) === next) return
-  if (next) collapsed.value.add(key)
-  else collapsed.value.delete(key)
+  if (next) {
+    collapsed.value.add(key)
+    if (menuTarget.value?.groupKey === key) closeActionMenu()
+  } else collapsed.value.delete(key)
   try {
     localStorage.setItem(collapsedKey, JSON.stringify([...collapsed.value]))
   } catch { /* The current page still keeps its collapse state. */ }
@@ -252,12 +290,102 @@ const workspaceHistory = ref<string[]>([])
 const presetMenuId = useId()
 const workspaceListId = useId()
 const presetMenu = useTemplateRef<HTMLDivElement>('presetMenu')
-const menuWorkspace = ref<string | null>(null)
+const actionMenuId = useId()
+const actionMenu = useTemplateRef<HTMLDivElement>('actionMenu')
+type MenuTarget = { groupKey: string; sessionId?: string; trigger: HTMLButtonElement }
+const menuTarget = shallowRef<MenuTarget>()
+const menuGroup = computed(() => workspaces.value.find((group) => group.key === menuTarget.value?.groupKey))
+const menuSession = computed(() => menuGroup.value?.items.find((session) => session.id === menuTarget.value?.sessionId))
+let returnMenuFocus = false
 
-function preparePresetMenu(key: string | null) {
-  hideTip()
-  menuWorkspace.value = key
+function restoreActionFocus(trigger: HTMLButtonElement) {
+  const destination = [trigger, createButton.value, collapseSidebar.value, expandSidebar.value]
+    .find((button) => button?.isConnected && !button.disabled && button.getClientRects().length)
+  destination?.focus({ preventScroll: true })
 }
+
+function ownsMenuFocus(target: MenuTarget) {
+  return document.activeElement === target.trigger || actionMenu.value?.contains(document.activeElement)
+}
+
+function closeActionMenu(restoreFocus?: boolean) {
+  const target = menuTarget.value
+  if (!target) return
+  const restore = restoreFocus ?? (returnMenuFocus || ownsMenuFocus(target))
+  returnMenuFocus = false
+  menuTarget.value = undefined
+  const el = actionMenu.value
+  if (el?.matches(':popover-open')) el.hidePopover()
+  if (restore) restoreActionFocus(target.trigger)
+}
+
+function onMenuBeforeToggle(event: ToggleEvent) {
+  const target = menuTarget.value
+  if (event.newState === 'closed' && target) returnMenuFocus = !!ownsMenuFocus(target)
+}
+
+function onMenuToggle() {
+  if (!actionMenu.value?.matches(':popover-open')) closeActionMenu()
+}
+
+async function toggleActionMenu(event: MouseEvent, groupKey: string, sessionId?: string) {
+  event.preventDefault()
+  const trigger = event.currentTarget as HTMLButtonElement
+  const el = actionMenu.value!
+  const open = el.matches(':popover-open')
+  if (open && menuTarget.value?.trigger === trigger) {
+    closeActionMenu(true)
+    return
+  }
+  const focusItem = event.detail === 0 || el.contains(document.activeElement)
+  const target = { groupKey, sessionId, trigger }
+  returnMenuFocus = false
+  menuTarget.value = target
+  hideTip()
+  await nextTick()
+  if (menuTarget.value !== target) return
+  if (!el.matches(':popover-open')) el.showPopover({ source: trigger })
+  const anchor = trigger.getBoundingClientRect()
+  const bounds = el.getBoundingClientRect()
+  const margin = 8
+  const gap = 4
+  const below = anchor.bottom + gap
+  const above = anchor.top - bounds.height - gap
+  const maxTop = window.innerHeight - bounds.height - margin
+  const top = below > maxTop && anchor.top > window.innerHeight - anchor.bottom ? above : below
+  el.style.top = `${Math.max(margin, Math.min(top, maxTop))}px`
+  el.style.left = `${Math.max(margin, Math.min(anchor.right - bounds.width, window.innerWidth - bounds.width - margin))}px`
+  if (focusItem) el.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true })
+}
+
+watch(() => {
+  const target = menuTarget.value
+  return target && (props.isRail || authExpired.value || !menuGroup.value ||
+    (target.sessionId ? !menuSession.value || closing.value.has(target.sessionId) || collapsed.value.has(target.groupKey)
+      : creating.value.has(target.groupKey)))
+}, (invalid) => { if (invalid) closeActionMenu() })
+
+let sidebarObserver: ResizeObserver
+onMounted(() => {
+  let width = sidebar.value!.getBoundingClientRect().width
+  sidebarObserver = new ResizeObserver(() => {
+    const next = sidebar.value!.getBoundingClientRect().width
+    if (next === width) return
+    width = next
+    closeActionMenu()
+    if (!width) dragCleanup?.()
+  })
+  sidebarObserver.observe(sidebar.value!)
+  window.addEventListener('pointerdown', clearDragClick, true)
+  window.addEventListener('click', suppressDragClick, true)
+})
+onBeforeUnmount(() => {
+  sidebarObserver.disconnect()
+  closeActionMenu(false)
+  dragCleanup?.()
+  window.removeEventListener('pointerdown', clearDragClick, true)
+  window.removeEventListener('click', suppressDragClick, true)
+})
 
 async function requestCreate(name: string, cwd: string, preset: Preset): Promise<CreatedSession | undefined> {
   const res = await request('/api/term', {
@@ -279,13 +407,13 @@ function openCreated(created: CreatedSession) {
   void refresh({ silent: true })
 }
 
-async function selectPreset(preset: Preset) {
-  const cwd = menuWorkspace.value
-  presetMenu.value?.hidePopover()
-  if (cwd === null) {
+async function selectPreset(preset: Preset, cwd?: string) {
+  if (cwd === undefined) {
+    presetMenu.value?.hidePopover()
     openCreate(preset)
     return
   }
+  closeActionMenu()
   if (creating.value.has(cwd) || authExpired.value) return
   creating.value.add(cwd)
   createError.value = ''
@@ -299,11 +427,9 @@ async function selectPreset(preset: Preset) {
   }
 }
 
-const cwdTip = useTemplateRef<HTMLDivElement>('cwdTip')
 const railTip = useTemplateRef<HTMLDivElement>('railTip')
 const railTipId = useId()
-type Tip = { kind: 'cwd'; path: string } |
-  { kind: 'workspace'; group: WorkspaceGroup } |
+type Tip = { kind: 'workspace'; group: WorkspaceGroup } |
   { kind: 'session'; group: WorkspaceGroup; session: SessionItem }
 const tip = ref<Tip>()
 let tipRequest: { target: HTMLElement; content: Tip } | undefined
@@ -311,7 +437,7 @@ let showTipTimer = 0
 let hideTipTimer = 0
 
 function hideTip() {
-  const el = tip.value?.kind === 'cwd' ? cwdTip.value : railTip.value
+  const el = railTip.value
   tipRequest = undefined
   clearTimeout(showTipTimer)
   showTipTimer = 0
@@ -328,7 +454,7 @@ function cancelHideTip() {
 function scheduleHideTip(e: Event) {
   const request = tipRequest
   if (!request) return
-  const el = request.content.kind === 'cwd' ? cwdTip.value : railTip.value
+  const el = railTip.value
   if (e.currentTarget !== request.target && e.currentTarget !== el) return
   cancelHideTip()
   if (request.target.matches(':focus-visible') || e.type === 'blur' && request.target.matches(':hover')) return
@@ -343,7 +469,7 @@ function scheduleHideTip(e: Event) {
 function showTip(e: PointerEvent | FocusEvent, content: Tip) {
   const target = e.currentTarget as HTMLElement
   if (props.sidebarResizing || (e instanceof PointerEvent ? e.pointerType !== 'mouse' : !target.matches(':focus-visible'))) return
-  const el = content.kind === 'cwd' ? cwdTip.value! : railTip.value!
+  const el = railTip.value!
   if (tipRequest?.target === target && (showTipTimer || el.matches(':popover-open'))) {
     cancelHideTip()
     return
@@ -362,16 +488,8 @@ function showTip(e: PointerEvent | FocusEvent, content: Tip) {
     const tipRect = el.getBoundingClientRect()
     const margin = 8
     const maxTop = window.innerHeight - tipRect.height - margin
-    if (content.kind === 'cwd') {
-      const gap = 6
-      const below = rect.bottom + gap
-      const above = rect.top - tipRect.height - gap
-      el.style.top = `${below > maxTop && above >= margin ? above : below}px`
-      el.style.left = `${Math.max(margin, Math.min(rect.left, window.innerWidth - tipRect.width - margin))}px`
-    } else {
-      el.style.top = `${Math.max(margin, Math.min(rect.top, maxTop))}px`
-      el.style.left = `${rect.right + 8}px`
-    }
+    el.style.top = `${Math.max(margin, Math.min(rect.top, maxTop))}px`
+    el.style.left = `${rect.right + 8}px`
   }, 180)
 }
 
@@ -380,7 +498,7 @@ function onWindowKeydown(e: KeyboardEvent) {
 }
 
 function onTipToggle(e: ToggleEvent) {
-  const el = tip.value?.kind === 'cwd' ? cwdTip.value : railTip.value
+  const el = railTip.value
   if (tip.value && e.newState === 'closed' && e.currentTarget === el && !el?.matches(':popover-open')) hideTip()
 }
 
@@ -393,18 +511,84 @@ onBeforeUnmount(() => {
 })
 
 type Action = { mode: 'create'; name: string; cwd: string; preset: Preset } |
-  { mode: 'rename' | 'close'; id: string; name: string }
+  { mode: 'rename' | 'close'; id: string; name: string } |
+  { mode: 'details'; id: string; snapshot: SessionItem }
 const action = ref<Action | null>(null)
 const actionError = ref('')
 const dialog = useTemplateRef('dialog')
+let dialogTrigger: HTMLButtonElement | undefined
 const actionTitle = computed(() => {
   switch (action.value?.mode) {
     case 'create': return '新建会话'
     case 'rename': return '重命名会话'
     case 'close': return '关闭会话'
+    case 'details': return '会话详情'
     default: return ''
   }
 })
+const liveDetails = computed(() => {
+  const current = action.value
+  if (current?.mode === 'details') return sessions.value.find((session) => session.id === current.id)
+})
+watch(liveDetails, (session) => {
+  if (session && action.value?.mode === 'details') action.value.snapshot = session
+}, { flush: 'sync' })
+
+function selectSessionAction(mode: 'rename' | 'close' | 'details') {
+  const session = menuSession.value
+  const trigger = menuTarget.value?.trigger
+  if (!session || !trigger) return
+  closeActionMenu(true)
+  void openAction(mode === 'details' ? { mode, id: session.id, snapshot: session } :
+    { mode, id: session.id, name: session.name }, trigger)
+}
+
+const copyFeedback = shallowRef<{ button: HTMLButtonElement; text: string }>()
+let copyTimer = 0
+
+async function copyText(event: MouseEvent, value: string) {
+  const button = event.currentTarget as HTMLButtonElement
+  const container = button.closest<HTMLElement>('dialog[open], [popover]:popover-open')!
+  const feedback = { button, text: '' }
+  clearTimeout(copyTimer)
+  copyFeedback.value = feedback
+  let copied = false
+  try {
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(value)
+      copied = true
+    }
+  } catch { /* Use the focused overlay for the legacy copy command below. */ }
+  if (!copied && button.isConnected && container.matches('dialog[open], :popover-open')) {
+    const previousFocus = document.activeElement as HTMLElement | null
+    const input = document.createElement('textarea')
+    input.value = value
+    input.readOnly = true
+    input.style.cssText = 'position: fixed; opacity: 0; pointer-events: none;'
+    container.append(input)
+    try {
+      input.focus({ preventScroll: true })
+      input.select()
+      copied = document.execCommand('copy')
+    } catch { /* Report failure when the copy command is rejected. */ }
+    finally {
+      input.remove()
+      previousFocus?.focus({ preventScroll: true })
+    }
+  }
+  if (copyFeedback.value !== feedback || !button.isConnected) return
+  copyFeedback.value = { button, text: copied ? '已复制' : '复制失败' }
+  copyTimer = window.setTimeout(() => { copyFeedback.value = undefined }, 1200)
+}
+
+function copyLabel(button: HTMLButtonElement | null) {
+  return copyFeedback.value?.button === button && copyFeedback.value.text || '复制'
+}
+
+const copyWorkspaceButton = useTemplateRef<HTMLButtonElement>('copyWorkspaceButton')
+const copyDirButton = useTemplateRef<HTMLButtonElement>('copyDirButton')
+const copyIdButton = useTemplateRef<HTMLButtonElement>('copyIdButton')
+onBeforeUnmount(() => clearTimeout(copyTimer))
 
 type DirEntry = { name: string; path: string }
 type DirListing = { path: string; parent: string; dirs: DirEntry[] }
@@ -581,10 +765,11 @@ function reloadPage() {
   location.reload()
 }
 
-async function openAction(next: Action) {
+async function openAction(next: Action, trigger?: HTMLButtonElement) {
   hideTip()
   if (busy.value || authExpired.value || ('id' in next && closing.value.has(next.id))) return
   resetDirBrowser()
+  dialogTrigger = trigger
   action.value = next
   actionError.value = ''
   await nextTick()
@@ -631,6 +816,8 @@ function onDialogClose() {
   outsidePointer = null
   resetDirBrowser()
   action.value = null
+  if (dialogTrigger) restoreActionFocus(dialogTrigger)
+  dialogTrigger = undefined
 }
 
 watch(authExpired, (expired) => {
@@ -646,7 +833,7 @@ function preventComposingSubmit(e: KeyboardEvent) {
 
 async function submitAction() {
   const current = action.value
-  if (!current || !dialog.value?.open || busy.value || authExpired.value) return
+  if (!current || current.mode === 'details' || !dialog.value?.open || busy.value || authExpired.value) return
   if (current.mode === 'close') {
     dialog.value?.close()
     await closeSession(current.id)
@@ -714,7 +901,7 @@ function fmtTime(iso: string) {
 </script>
 
 <template>
-  <aside :id="sidebarId" aria-label="会话列表" :data-sidebar-mode="isRail ? 'rail' : 'expanded'"
+  <aside :id="sidebarId" ref="sidebar" aria-label="会话列表" :data-sidebar-mode="isRail ? 'rail' : 'expanded'"
     class="session-list min-h-0 min-w-0 flex-col bg-[var(--limpet-surface)] lg:border-r lg:border-[var(--limpet-line)]">
     <template v-if="isRail">
       <header class="rail-tools border-b border-[var(--limpet-line)]">
@@ -777,40 +964,33 @@ function fmtTime(iso: string) {
       </footer>
     </template>
 
-    <header v-else class="sidebar-header flex min-h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--limpet-line)] px-2.5 py-1">
+    <header v-else class="flex min-h-[44px] shrink-0 items-center justify-between gap-2 px-3 py-1">
       <h1 class="flex shrink-0 items-center gap-1.5 text-base font-semibold tracking-tight">
-        <AppIcon name="terminal" class="text-[var(--limpet-accent)]" /> <span class="sidebar-brand">Limpet</span>
+        <AppIcon name="terminal" class="text-[var(--limpet-accent)]" /> Limpet
       </h1>
-      <div class="sidebar-header-actions flex shrink-0 items-center gap-1">
-        <template v-if="!authExpired">
-          <button class="control" aria-label="刷新列表" title="刷新列表" :disabled="refreshing" @click="refresh()">
-            <AppIcon name="refresh" :class="{ 'motion-safe:animate-spin': refreshing }" />
-          </button>
-          <button class="control" :aria-label="themeToggleLabel" :title="themeToggleLabel" @click="toggleTheme">
-            <AppIcon :name="resolvedTheme === 'dark' ? 'sun' : 'moon'" />
-          </button>
-          <div class="inline-flex gap-px">
-            <button class="control whitespace-nowrap rounded-e-none px-1.5 text-sm" title="新建会话" @click="openCreate()">
-              <AppIcon name="add" /> <span class="sidebar-create-label">新建</span>
-            </button>
-            <button class="control rounded-s-none px-1.5" aria-label="更多新建选项" :popovertarget="presetMenuId"
-              @click="preparePresetMenu(null)">
-              <AppIcon name="down" />
-            </button>
-          </div>
-        </template>
-        <button ref="collapseSidebar" class="control hidden lg:inline-flex" aria-label="收起侧边栏" title="收起侧边栏" @click="toggleSidebar">
-          <AppIcon name="panelClose" />
-        </button>
-      </div>
+      <button ref="collapseSidebar" type="button" class="control sidebar-ghost sidebar-collapse hidden motion-safe:transition-opacity lg:inline-flex"
+        aria-label="收起侧边栏" title="收起侧边栏" @click="toggleSidebar">
+        <AppIcon name="panelClose" />
+      </button>
     </header>
+
+    <div v-if="!isRail && !authExpired"
+      class="mx-3 mb-1 flex shrink-0 divide-x divide-[var(--limpet-line)] rounded-lg border border-[var(--limpet-line)] bg-[var(--limpet-control)]">
+      <button ref="createButton" type="button" class="control min-w-0 flex-1 justify-start rounded-e-none px-2.5 text-sm whitespace-nowrap"
+        @click="openCreate()">
+        <AppIcon name="add" /> 新建会话
+      </button>
+      <button type="button" class="control shrink-0 rounded-s-none" aria-label="更多新建选项" :popovertarget="presetMenuId">
+        <AppIcon name="down" class="size-4" />
+      </button>
+    </div>
 
     <div v-if="!isRail && authExpired" class="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3">
       <p role="alert" class="text-sm text-[var(--limpet-danger)]">登录已失效</p>
       <button class="control text-sm" @click="reloadPage">刷新页面</button>
     </div>
 
-    <div v-else-if="!isRail" class="session-groups min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-2 py-2" @scroll.passive="hideTip">
+    <div v-else-if="!isRail" class="session-groups min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-2 py-2" @scroll.passive="closeActionMenu()">
       <p v-if="createError" role="alert" class="wrap-anywhere p-2 text-sm text-[var(--limpet-danger)]">{{ createError }}</p>
       <p v-if="closeError" role="alert" class="wrap-anywhere p-2 text-sm text-[var(--limpet-danger)]">{{ closeError }}</p>
       <p v-if="loadError" role="alert" class="p-2 text-sm text-[var(--limpet-danger)]">
@@ -836,35 +1016,37 @@ function fmtTime(iso: string) {
           'drag-target-before': workspaceBefore(group.key, index),
           'drag-target-after': workspaceAfter(group.key, index, workspaces.length),
         }">
-        <div class="workspace-heading flex min-w-0 items-center gap-1">
+        <div class="workspace-heading flex min-w-0 items-center rounded-md"
+          @pointerdown="group.key !== TEMP_WORKSPACE_KEY && startDrag($event, { kind: 'workspace', key: group.key })">
+          <span v-if="group.key !== TEMP_WORKSPACE_KEY" class="drag-handle" aria-hidden="true">
+            <AppIcon name="grip" />
+          </span>
           <h2 class="min-w-0 flex-1">
-            <button type="button" class="workspace-toggle control w-full min-w-0 justify-start bg-transparent text-left text-[13px] font-medium hover:bg-[var(--limpet-hover)] active:bg-[var(--limpet-pressed)]"
+            <button type="button" class="workspace-toggle control w-full min-w-0 justify-start bg-transparent text-left text-[13px] font-medium"
               :aria-expanded="!collapsed.has(group.key)" :aria-controls="workspaceListId + '-' + index"
               @click="setCollapsed(group.key, !collapsed.has(group.key))">
-              <AppIcon :name="collapsed.has(group.key) ? 'folder' : 'folderOpen'" class="size-4 shrink-0 text-[var(--limpet-muted)]" />
-              <bdi class="min-w-0 flex-1 truncate" dir="ltr"
-                @pointerenter="showTip($event, { kind: 'cwd', path: group.key || '~' })" @pointerleave="scheduleHideTip">{{ group.title }}</bdi>
-              <span class="shrink-0 text-xs tabular-nums text-[var(--limpet-muted)]">{{ group.items.length }}</span>
               <AppIcon name="down" class="size-3 shrink-0 text-[var(--limpet-muted)] transition-transform duration-150" :class="{ '-rotate-90': collapsed.has(group.key) }" />
+              <bdi class="min-w-0 flex-1 truncate" dir="ltr">{{ group.title }}</bdi>
             </button>
           </h2>
-          <button v-if="group.key !== TEMP_WORKSPACE_KEY" type="button"
-            class="control drag-handle shrink-0 bg-transparent text-[var(--limpet-muted)]"
-            aria-label="拖动调整工作区顺序" title="拖动调整顺序"
-            @pointerdown="startDrag($event, { kind: 'workspace', key: group.key })">
-            <AppIcon name="grip" />
-          </button>
-          <button type="button" class="control shrink-0 bg-transparent text-[var(--limpet-muted)] hover:bg-[var(--limpet-hover)] hover:text-[var(--limpet-text)] active:bg-[var(--limpet-pressed)]"
-            :aria-label="'在 ' + group.title + ' 新建会话'" :popovertarget="presetMenuId"
-            :aria-busy="creating.has(group.key)" :disabled="creating.has(group.key)" @click="preparePresetMenu(group.key)">
-            <AppIcon v-if="creating.has(group.key)" name="refresh" class="animate-spin" />
-            <AppIcon v-else name="add" />
-          </button>
+          <div class="workspace-actions relative flex shrink-0 items-center">
+            <span v-if="collapsed.has(group.key)" class="workspace-count px-1 text-xs tabular-nums text-[var(--limpet-muted)]"
+              aria-hidden="true">{{ group.items.length }}</span>
+            <button type="button" class="control sidebar-ghost row-menu-trigger workspace-menu-trigger"
+              :aria-label="`工作区操作：${group.title}`" :popovertarget="actionMenuId"
+              :aria-expanded="menuTarget?.groupKey === group.key && !menuTarget.sessionId"
+              :aria-busy="creating.has(group.key)" :disabled="creating.has(group.key)"
+              @click="toggleActionMenu($event, group.key)">
+              <AppIcon v-if="creating.has(group.key)" name="refresh" class="motion-safe:animate-spin" />
+              <AppIcon v-else name="more" />
+            </button>
+          </div>
         </div>
         <ul v-show="!collapsed.has(group.key)" :id="workspaceListId + '-' + index" class="workspace-items grid min-w-0 gap-0.5 pl-2">
           <li v-for="(s, si) in group.items" :key="s.id" :data-session-id="s.id"
             class="session-row flex min-w-0 items-center gap-0.5 rounded-md px-1"
             :data-session-status="rowStatus(s)"
+            @pointerdown="startDrag($event, { kind: 'session', groupKey: group.key, id: s.id })"
             :class="{
               'session-row-active': activeId === s.id,
               'drag-dragging': isDraggingSession(group.key, s.id),
@@ -875,11 +1057,9 @@ function fmtTime(iso: string) {
               class="row-effect completion-sweep" aria-hidden="true"></span>
             <span v-else-if="s.status?.state === 'working' || s.status?.state === 'blocked'"
               class="row-effect" aria-hidden="true"></span>
-            <button type="button" class="control drag-handle shrink-0 bg-transparent text-[var(--limpet-muted)]"
-              aria-label="拖动调整会话顺序" title="拖动调整顺序"
-              @pointerdown="startDrag($event, { kind: 'session', groupKey: group.key, id: s.id })">
+            <span class="drag-handle" :data-disabled="closing.has(s.id) || undefined" aria-hidden="true">
               <AppIcon name="grip" />
-            </button>
+            </span>
             <button
               class="session-entry grid min-h-10 min-w-0 flex-1 content-center gap-0.5 rounded-md px-1.5 py-1 text-left disabled:opacity-50"
               :aria-current="activeId === s.id ? 'true' : undefined"
@@ -899,23 +1079,60 @@ function fmtTime(iso: string) {
                 <time :datetime="s.created" class="shrink-0">{{ fmtTime(s.created) }}</time>
               </span>
             </button>
-            <button class="control session-row-action shrink-0 bg-transparent text-[var(--limpet-muted)] hover:bg-[var(--limpet-pressed)] hover:text-[var(--limpet-text)] active:bg-[var(--limpet-pressed)]" aria-label="重命名" title="重命名"
-              :disabled="closing.has(s.id)" @click="openAction({ mode: 'rename', id: s.id, name: s.name })">
-              <AppIcon name="edit" />
-            </button>
-            <button class="control session-row-action shrink-0 bg-transparent text-[var(--limpet-muted)] hover:bg-[var(--limpet-pressed)] hover:text-[var(--limpet-danger)] active:bg-[var(--limpet-pressed)]" aria-label="关闭" title="关闭"
-              :disabled="closing.has(s.id)" @click="openAction({ mode: 'close', id: s.id, name: s.name })">
-              <AppIcon name="close" />
+            <button type="button" class="control sidebar-ghost row-menu-trigger session-menu-trigger shrink-0"
+              :aria-label="`会话操作：${s.name}`" :aria-expanded="menuTarget?.sessionId === s.id"
+              :popovertarget="actionMenuId" :disabled="closing.has(s.id)" @click="toggleActionMenu($event, group.key, s.id)">
+              <AppIcon name="more" />
             </button>
           </li>
         </ul>
       </section>
     </div>
 
+    <footer v-if="!isRail && !authExpired" class="sidebar-footer flex shrink-0 items-center justify-between gap-1 border-t border-[var(--limpet-line)] px-3 py-1.5 text-sm">
+      <button type="button" class="control sidebar-ghost" aria-label="刷新列表" :disabled="refreshing" @click="refresh()">
+        <AppIcon name="refresh" :class="{ 'motion-safe:animate-spin': refreshing }" /> 刷新
+      </button>
+      <button type="button" class="control sidebar-ghost" :aria-label="themeToggleLabel" @click="toggleTheme">
+        <AppIcon :name="resolvedTheme === 'dark' ? 'sun' : 'moon'" /> {{ resolvedTheme === 'dark' ? '浅色' : '深色' }}
+      </button>
+    </footer>
+
     <div v-if="!isRail && !authExpired" :id="presetMenuId" ref="presetMenu" popover="auto" class="preset-popover">
       <div role="group" aria-label="启动预设" class="grid gap-1">
         <button v-for="preset in presets" :key="preset.id" type="button"
           class="control min-w-0 justify-start px-3 text-left text-sm" @click="selectPreset(preset.id)">
+          <span class="shrink-0">{{ preset.label }}</span>
+          <span v-if="preset.flag" class="min-w-0 wrap-anywhere text-xs text-[var(--limpet-muted)] [font-family:var(--limpet-mono)]">{{ preset.flag }}</span>
+        </button>
+      </div>
+    </div>
+
+    <div :id="actionMenuId" ref="actionMenu" popover="auto" class="action-popover"
+      @beforetoggle="onMenuBeforeToggle" @toggle="onMenuToggle">
+      <div v-if="menuSession" :key="menuSession.id" class="grid gap-1">
+        <button type="button" class="control sidebar-ghost justify-start text-sm" @click="selectSessionAction('rename')">
+          <AppIcon name="edit" /> 重命名
+        </button>
+        <button type="button" class="control sidebar-ghost justify-start text-sm" @click="selectSessionAction('details')">
+          <AppIcon name="info" /> 会话详情
+        </button>
+        <hr class="border-[var(--limpet-line)]" />
+        <button type="button" class="control sidebar-ghost action-danger justify-start text-sm" @click="selectSessionAction('close')">
+          <AppIcon name="close" /> 关闭会话
+        </button>
+      </div>
+      <div v-else-if="menuGroup && !menuTarget?.sessionId" :key="menuGroup.key" class="grid gap-1">
+        <div class="flex min-w-0 items-start gap-1 px-1 py-1">
+          <bdi dir="ltr" class="min-w-0 flex-1 wrap-anywhere py-1.5 text-xs [font-family:var(--limpet-mono)]">{{ menuGroup.key || '~' }}</bdi>
+          <button ref="copyWorkspaceButton" type="button" class="control sidebar-ghost shrink-0 text-xs" aria-label="复制工作区路径"
+            @click="copyText($event, menuGroup.key || '~')">
+            <AppIcon name="copy" class="size-4" /> <span aria-live="polite">{{ copyLabel(copyWorkspaceButton) }}</span>
+          </button>
+        </div>
+        <hr class="border-[var(--limpet-line)]" />
+        <button v-for="preset in presets" :key="preset.id" type="button"
+          class="control sidebar-ghost min-w-0 justify-start text-left text-sm" @click="selectPreset(preset.id, menuGroup.key)">
           <span class="shrink-0">{{ preset.label }}</span>
           <span v-if="preset.flag" class="min-w-0 wrap-anywhere text-xs text-[var(--limpet-muted)] [font-family:var(--limpet-mono)]">{{ preset.flag }}</span>
         </button>
@@ -1031,6 +1248,39 @@ function fmtTime(iso: string) {
         </div>
       </div>
 
+      <div v-else-if="action?.mode === 'details'" class="grid min-w-0 gap-3">
+        <h2 id="session-action-title" class="text-base font-semibold">{{ actionTitle }}</h2>
+        <dl class="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-2 text-sm [&>dt]:text-[var(--limpet-muted)] [&>dd]:wrap-anywhere">
+          <dt>会话名</dt>
+          <dd><bdi>{{ action.snapshot.name }}</bdi></dd>
+          <dt>状态</dt>
+          <dd>{{ liveDetails ? railSessionStatus(action.snapshot) : '已结束' }}</dd>
+          <dt>工作目录</dt>
+          <dd class="flex min-w-0 items-start gap-1">
+            <bdi dir="ltr" class="min-w-0 flex-1 py-1.5 [font-family:var(--limpet-mono)]">{{ action.snapshot.cwd || '~' }}</bdi>
+            <button ref="copyDirButton" type="button" class="control sidebar-ghost shrink-0 text-xs" aria-label="复制工作目录"
+              @click="copyText($event, action.snapshot.cwd || '~')">
+              <AppIcon name="copy" class="size-4" /> <span aria-live="polite">{{ copyLabel(copyDirButton) }}</span>
+            </button>
+          </dd>
+          <dt>命令 / Harness</dt>
+          <dd><bdi>{{ action.snapshot.harness || action.snapshot.cmd || '—' }}</bdi></dd>
+          <dt>创建时间</dt>
+          <dd><time :datetime="action.snapshot.created">{{ new Date(action.snapshot.created).toLocaleString() }}</time></dd>
+          <dt>会话 ID</dt>
+          <dd class="flex min-w-0 items-start gap-1">
+            <bdi dir="ltr" class="min-w-0 flex-1 py-1.5 [font-family:var(--limpet-mono)]">{{ action.id }}</bdi>
+            <button ref="copyIdButton" type="button" class="control sidebar-ghost shrink-0 text-xs" aria-label="复制会话 ID"
+              @click="copyText($event, action.id)">
+              <AppIcon name="copy" class="size-4" /> <span aria-live="polite">{{ copyLabel(copyIdButton) }}</span>
+            </button>
+          </dd>
+        </dl>
+        <div class="flex justify-end">
+          <button type="button" class="control text-sm" autofocus @click="dialog?.close()">关闭</button>
+        </div>
+      </div>
+
       <form v-else-if="action" class="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3" @submit.prevent="submitAction">
         <h2 id="session-action-title" class="text-base font-semibold">{{ actionTitle }}</h2>
         <p v-if="action.mode === 'close'" class="min-w-0 wrap-anywhere text-sm text-[var(--limpet-muted)]">
@@ -1074,18 +1324,6 @@ function fmtTime(iso: string) {
       </form>
     </dialog>
 
-    <div
-      ref="cwdTip"
-      popover="hint"
-      role="tooltip"
-      dir="ltr"
-      class="cwd-tooltip"
-      @pointerenter="cancelHideTip"
-      @pointerleave="scheduleHideTip"
-      @toggle="onTipToggle"
-    >
-      {{ tip?.kind === 'cwd' ? tip.path : '' }}
-    </div>
     <div :id="railTipId" ref="railTip" popover="hint" role="tooltip" class="rail-tooltip"
       @pointerenter="cancelHideTip" @pointerleave="scheduleHideTip" @toggle="onTipToggle">
       <template v-if="tip?.kind === 'session'">
@@ -1122,27 +1360,7 @@ function fmtTime(iso: string) {
 }
 
 @media (min-width: 64rem) {
-  @container sidebar (max-width: 270px) {
-    .sidebar-create-label {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      padding: 0;
-      overflow: hidden;
-      clip-path: inset(50%);
-      white-space: nowrap;
-    }
-  }
   @container sidebar (max-width: 244px) {
-    .sidebar-brand {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      padding: 0;
-      overflow: hidden;
-      clip-path: inset(50%);
-      white-space: nowrap;
-    }
     .session-groups { padding-inline: 2px; }
     .workspace-items { padding-inline-start: 0; }
     .session-row { padding-inline: 0; }
@@ -1159,21 +1377,7 @@ function fmtTime(iso: string) {
   }
 }
 
-@media (min-width: 64rem) and (pointer: fine) {
-  .sidebar-header {
-    padding-inline: 0.5rem;
-    gap: 0.375rem;
-  }
-  .sidebar-header-actions { gap: 0.125rem; }
-  .sidebar-header-actions .control {
-    min-inline-size: 28px;
-    padding-inline: 0.25rem;
-  }
-}
-
 @media (min-width: 64rem) and (pointer: coarse) {
-  .sidebar-header, .sidebar-header-actions { flex-wrap: wrap; }
-  .sidebar-header-actions { min-width: 0; flex-shrink: 1; }
   @container sidebar (max-width: 244px) {
     .session-summary :deep(.session-status-label) {
       position: absolute;
@@ -1190,6 +1394,23 @@ function fmtTime(iso: string) {
 
 .session-list[data-sidebar-mode="rail"] {
   padding-inline: var(--limpet-safe-left) 0;
+}
+.sidebar-ghost {
+  background: transparent;
+  color: var(--limpet-muted);
+}
+.sidebar-ghost:not(:disabled):hover {
+  background: var(--limpet-hover);
+  color: var(--limpet-text);
+}
+.sidebar-ghost:not(:disabled):active {
+  background: var(--limpet-pressed);
+  color: var(--limpet-text);
+}
+@media (hover: hover) and (pointer: fine) {
+  .sidebar-collapse { opacity: 0; }
+  .session-list:hover .sidebar-collapse,
+  .sidebar-collapse:is(:focus, :focus-visible) { opacity: 1; }
 }
 .rail-tools {
   display: grid;
@@ -1245,21 +1466,37 @@ function fmtTime(iso: string) {
   font-variant-numeric: tabular-nums;
 }
 
-.session-row { transition: background-color 120ms ease; }
-.session-row:hover { background: var(--limpet-hover-soft); }
-.session-row-active,
-.session-row-active:hover {
-  background: var(--limpet-control);
-  box-shadow: inset 2px 0 0 var(--limpet-accent);
-}
-.session-row[data-session-status] {
+.session-row {
   position: relative;
   isolation: isolate;
-  background-color: color-mix(in srgb, var(--limpet-status-color) 13%, var(--limpet-surface));
-  box-shadow: inset 3px 0 0 var(--limpet-status-color);
+  --row-tint: var(--limpet-surface);
+  --row-background: var(--row-tint);
+  background-color: var(--row-background);
+  transition: background-color 120ms ease;
+}
+.session-row-active { --row-tint: var(--limpet-control); }
+.session-row[data-session-status] {
+  --row-tint: color-mix(in srgb, var(--limpet-status-color) 13%, var(--limpet-surface));
 }
 .session-row-active[data-session-status] {
-  background-color: color-mix(in srgb, var(--limpet-status-color) 20%, var(--limpet-control));
+  --row-tint: color-mix(in srgb, var(--limpet-status-color) 20%, var(--limpet-control));
+}
+.session-row:is(:hover, :has(.session-menu-trigger[aria-expanded="true"])) {
+  --row-background: color-mix(in srgb, var(--limpet-text) 5%, var(--row-tint));
+}
+.session-row:is(.session-row-active, [data-session-status])::before {
+  position: absolute;
+  inset: 0 auto 0 0;
+  z-index: 1;
+  width: 3px;
+  border-radius: 0.375rem 0 0 0.375rem;
+  background-color: var(--limpet-status-color, var(--limpet-accent));
+  content: '';
+  pointer-events: none;
+}
+.session-row.session-row-active::before {
+  inset-block: 6px;
+  border-radius: 999px;
 }
 .row-effect {
   position: absolute;
@@ -1296,6 +1533,13 @@ function fmtTime(iso: string) {
 @keyframes row-breathe { 50% { opacity: 1; } }
 .workspace-heading {
   margin-bottom: 0.125rem;
+  transition: background-color 120ms ease;
+}
+.workspace-heading:is(:hover, :has(.workspace-menu-trigger[aria-expanded="true"])) {
+  background-color: var(--limpet-hover-soft);
+}
+.workspace-heading:has(.workspace-toggle:active) {
+  background-color: var(--limpet-hover);
 }
 .workspace-group + .workspace-group {
   margin-top: 0.625rem;
@@ -1303,41 +1547,56 @@ function fmtTime(iso: string) {
   border-top: 1px solid var(--limpet-divider);
 }
 .workspace-toggle {
+  background: transparent;
   color: var(--limpet-heading);
 }
 .workspace-toggle:hover {
   color: var(--limpet-text);
 }
-/* 拖动手柄：touch-action 只禁手柄自身，列表其余区域保持原生滚动。
-   288px 侧栏宽度预算紧张：手柄与 edit/close 默认收窄（覆盖 .control 的 32px
-   最小宽，非触屏环境一律生效），仅粗指针（触屏）放宽为触控热区。 */
 .drag-handle {
+  display: none;
   touch-action: none;
-  min-inline-size: 18px;
-  padding-inline: 0;
-  opacity: 0.4;
+  color: var(--limpet-muted);
 }
-.drag-handle:is(:hover, :focus-visible, :active) {
-  opacity: 1;
-  color: var(--limpet-text);
-}
-.session-row-action {
-  min-inline-size: 26px;
-  padding-inline: 0.25rem;
-}
+.drag-handle[data-disabled] { opacity: 0.5; }
 @media (pointer: coarse) {
   .drag-handle {
-    opacity: 0.75;
-    min-inline-size: 36px;
+    display: grid;
+    flex: 0 0 36px;
+    align-self: stretch;
+    place-items: center;
   }
-  .session-row-action {
-    min-inline-size: 44px;
-    padding-inline: 0.5rem;
-  }
+  .session-entry { min-height: 2.75rem; }
 }
-@media (min-width: 64rem) and (pointer: fine) {
-  @container sidebar (max-width: 244px) {
-    .session-row-action { min-inline-size: 22px; padding-inline: 2px; }
+@media (hover: hover) and (pointer: fine) {
+  .workspace-count {
+    position: absolute;
+    inset-inline: 0;
+    text-align: center;
+    pointer-events: none;
+  }
+  .row-menu-trigger {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .session-menu-trigger {
+    position: absolute;
+    inset-inline-end: 0.125rem;
+    top: 50%;
+    translate: 0 -50%;
+    background: var(--row-background);
+  }
+  .session-menu-trigger:not(:disabled):hover {
+    background: color-mix(in srgb, var(--limpet-text) 9%, var(--row-background));
+  }
+  .session-menu-trigger:not(:disabled):active { background: var(--limpet-pressed); }
+  :is(.workspace-heading, .session-row):is(:hover, :focus-within) .row-menu-trigger,
+  .row-menu-trigger:is([aria-expanded="true"], [aria-busy="true"]) {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .workspace-heading:is(:hover, :focus-within, :has(.workspace-menu-trigger:is([aria-expanded="true"], [aria-busy="true"]))) .workspace-count {
+    opacity: 0;
   }
 }
 .drag-dragging {
@@ -1353,9 +1612,6 @@ function fmtTime(iso: string) {
 }
 .order-restore {
   background: var(--limpet-hover-soft);
-}
-@media (pointer: coarse) {
-  .session-entry { min-height: 2.75rem; }
 }
 .command-badge {
   color: #cbd5e1;
@@ -1412,12 +1668,8 @@ function fmtTime(iso: string) {
   background-image: linear-gradient(var(--limpet-hover), var(--limpet-hover)),
     linear-gradient(var(--rail-status-tint, transparent), var(--rail-status-tint, transparent));
 }
-@media (hover: hover) and (pointer: fine) {
-  .session-row-action { opacity: 0; }
-  .session-row:is(:hover, :focus-within, .session-row-active) .session-row-action { opacity: 1; }
-}
 @media (prefers-reduced-motion: no-preference) {
-  .session-row-action { transition: opacity 120ms ease; }
+  .row-menu-trigger { transition: opacity 120ms ease; }
 }
 .preset-choice:has(input:checked) {
   color: var(--limpet-accent);
@@ -1427,7 +1679,7 @@ function fmtTime(iso: string) {
   outline: 2px solid var(--limpet-accent);
   outline-offset: -2px;
 }
-.preset-popover {
+.preset-popover, .action-popover {
   width: min(17rem, calc(100vw - 1rem));
   max-height: calc(100dvh - 1rem);
   overflow: auto;
@@ -1438,6 +1690,26 @@ function fmtTime(iso: string) {
   color: var(--limpet-text);
   box-shadow: var(--limpet-shadow);
 }
+.action-popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  max-height: calc(100dvh - 16px);
+  overscroll-behavior: contain;
+}
+.action-danger {
+  --action-danger: var(--limpet-danger);
+  color: var(--action-danger);
+}
+:where(:root[data-theme="light"]) .action-danger { --action-danger: #991b1b; }
+.action-danger:not(:disabled):hover {
+  background: color-mix(in srgb, var(--action-danger) 8%, var(--limpet-surface));
+  color: var(--action-danger);
+}
+.action-danger:not(:disabled):active {
+  background: color-mix(in srgb, var(--action-danger) 14%, var(--limpet-surface));
+  color: var(--action-danger);
+}
 @supports (position-area: block-end) {
   .preset-popover {
     inset: auto;
@@ -1446,7 +1718,7 @@ function fmtTime(iso: string) {
     position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
   }
 }
-.cwd-tooltip, .rail-tooltip {
+.rail-tooltip {
   position: fixed;
   inset: auto;
   margin: 0;
@@ -1458,13 +1730,6 @@ function fmtTime(iso: string) {
   font-size: 0.75rem;
   line-height: 1.4;
   box-shadow: var(--limpet-shadow);
-}
-.cwd-tooltip {
-  max-width: min(28rem, calc(100vw - 16px));
-  font-family: var(--limpet-mono);
-  word-break: break-all;
-}
-.rail-tooltip {
   max-width: min(20rem, calc(100vw - 72px));
   max-height: calc(100dvh - 16px);
   overflow: auto;
