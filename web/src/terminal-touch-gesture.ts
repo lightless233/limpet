@@ -70,6 +70,7 @@ export function terminalTouchGesture(
   function resetGesture(next?: Gesture) {
     const previous = gesture
     gesture = next
+    if (previous?.kind === 'consumed') suppressUntil = performance.now() + 700
     if (previous?.kind === 'pending') clearTimeout(previous.timer)
     if (previous?.kind === 'pinch') options.endPinch()
     if (previous?.kind === 'handle') {

@@ -48,12 +48,8 @@ import {
   INPUT_SENTINEL, MAX_FONT_SIZE, MIN_FONT_SIZE, canCommitComposition, clampFontSize, inputText,
   multilinePaste, navigationInput, pinchFontSize, readStoredFontSize, stickyControl, syncInput,
 } from '../mobile-input'
-import {
-  clippedSelectionText, expandSelectionWindow, initialSelectionWindow, isTouchContextMenu, remainingSelectionRows,
-  selectionWindowText, snapshotSelection,
-  type ContextGesture, type SelectionSnapshot, type SelectionWindow,
-} from '../terminal-selection'
-import { terminalCanvasSelection, type CanvasSelection } from '../terminal-canvas-selection'
+import { clamp, isTouchContextMenu, SELECTION_TOOLBAR_WIDTH, type ContextGesture } from '../terminal-selection'
+import { terminalCanvasSelection, type CanvasSelection, type SelectionOverlay } from '../terminal-canvas-selection'
 import { terminalTouchGesture } from '../terminal-touch-gesture'
 import { activeContentScrollTop, needsMobileFit, type MobileFitBaseline } from '../terminal-viewport'
 import { resolvedTheme, setThemeMode, themeMode, type ResolvedTheme, type ThemeMode } from '../theme'
@@ -94,9 +90,12 @@ const rail = useTemplateRef('rail')
 const horizontalRange = ref(0)
 const composerInput = useTemplateRef('composerInput')
 const realtimeInput = useTemplateRef('realtimeInput')
-const selectionScroll = useTemplateRef('selectionScroll')
-const selectionPre = useTemplateRef<HTMLPreElement>('selectionPre')
-const viewportAnchor = useTemplateRef<HTMLSpanElement>('viewportAnchor')
+const canvasOverlay = useTemplateRef('canvasOverlay')
+const startHandle = useTemplateRef('startHandle')
+const endHandle = useTemplateRef('endHandle')
+const canvasToolbar = useTemplateRef('canvasToolbar')
+const copyFeedback = ref('')
+let copyFeedbackTimer = 0
 const term = shallowRef<Terminal>()
 const fatalError = ref('')
 const scrollbackInput = useTemplateRef('scrollbackInput')
@@ -190,11 +189,10 @@ let reconnectTimer = 0
 let watchdog = 0
 let lastMsgAt = 0
 let unmounted = false
-let selectionOverlappedReconnect = false
 
 onMounted(() => {
   window.addEventListener('online', reconnectNow)
-  document.addEventListener('keydown', selectionEscape)
+  document.addEventListener('keydown', selectionEscape, true)
   document.addEventListener('visibilitychange', reconnectNow)
   window.visualViewport?.addEventListener('resize', syncViewport)
   window.visualViewport?.addEventListener('scroll', syncViewport)
@@ -206,19 +204,20 @@ onMounted(() => {
 onBeforeUnmount(() => {
   unmounted = true
   window.removeEventListener('online', reconnectNow)
-  document.removeEventListener('keydown', selectionEscape)
+  document.removeEventListener('keydown', selectionEscape, true)
   document.removeEventListener('visibilitychange', reconnectNow)
   window.visualViewport?.removeEventListener('resize', syncViewport)
   window.visualViewport?.removeEventListener('scroll', syncViewport)
   clearTimeout(reconnectTimer)
   clearInterval(watchdog)
   clearTimeout(compositionTimer)
-  closeSelection()
   disposeConnection()
 })
 
 function disposeConnection() {
   gen++
+  clearTimeout(copyFeedbackTimer)
+  copyFeedback.value = ''
   const previous = connection
   connection = undefined
   endPinch(false)
@@ -246,8 +245,6 @@ async function connect(confirmedScrollback?: number) {
   clearTimeout(reconnectTimer)
   reconnectTimer = 0
   waitingToReconnect = false
-  selectionOverlappedReconnect = selectionOpen.value ||
-    (status.value === 'reconnecting' && selectionOverlappedReconnect)
   disposeConnection()
   status.value = gen === 1 ? 'connecting' : 'reconnecting'
   fatalError.value = ''
@@ -315,7 +312,6 @@ async function onDisconnected(code: number) {
     emit('refreshSessions', { silent: true })
     return
   }
-  selectionOverlappedReconnect = selectionOpen.value
   status.value = 'reconnecting'
   waitingToReconnect = true
   const my = gen
@@ -559,7 +555,6 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
   void nextTick(() => {
     const focus = document.activeElement
     if (connection === current && status.value === 'connected' && !coarsePointer.matches &&
-        !selectionOpen.value && !selectionOverlappedReconnect &&
         focus !== realtimeInput.value && focus !== composerInput.value &&
         !focus?.closest('dialog[open], .terminal-popover, button[popovertarget]') &&
         !document.querySelector('.terminal-popover:popover-open')) {
@@ -610,8 +605,8 @@ async function submitScrollback() {
     if (result.unsupported > 0) details.push(`${result.unsupported} 个旧版会话需新建后生效`)
     if (result.failed > 0) details.push(`${result.failed} 个会话未同步`)
     scrollbackFeedback.value = details.length ? `已保存（${details.join('、')}）` : '已保存'
+    connection?.canvas?.clear()
     if (connection && connection.scrollback !== result.scrollback && status.value !== 'ended') {
-      closeSelection()
       void connect(result.scrollback)
     }
   } catch (error) {
@@ -639,7 +634,10 @@ function sendInput(bytes: Uint8Array): boolean {
 
 function sendUserInput(bytes: Uint8Array): boolean {
   const sent = sendInput(bytes)
-  if (sent && !selectionOpen.value) scrollToBottom()
+  if (sent) {
+    connection?.canvas?.clear()
+    scrollToBottom()
+  }
   return sent
 }
 
@@ -660,7 +658,6 @@ function failTerminal(error: unknown) {
   waitingToReconnect = false
   clearTimeout(reconnectTimer)
   reconnectTimer = 0
-  closeSelection()
   disposeConnection()
   fatalError.value = error instanceof Error ? error.message : String(error)
   status.value = 'error'
@@ -690,7 +687,7 @@ function sendKey(bytes: string) {
 
 function toggleCtrl() {
   ctrlSticky.value = !ctrlSticky.value
-  if (ctrlSticky.value && !composerOpen.value && !selectionOpen.value) {
+  if (ctrlSticky.value && !composerOpen.value) {
     realtimeInput.value?.focus({ preventScroll: true })
   }
 }
@@ -750,7 +747,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   let followFrame = 0
   let lastHeight = -1
   let lastWidth = -1
-  const selection = current.canvas = terminalCanvasSelection(terminal, frame, screen, () => {})
+  const selection = current.canvas = terminalCanvasSelection(terminal, frame, screen, showCanvasOverlay)
   const touch = current.touch = terminalTouchGesture(terminal, frame, screen, selection, {
     coarse: coarsePointer,
     ready: () => connection === current && status.value === 'connected' && !fatalError.value,
@@ -903,10 +900,6 @@ function panTerminal() {
 
 function scrollToBottom() {
   connection?.touch?.stopMotion()
-  if (selectionOpen.value && selectionScroll.value) {
-    selectionScroll.value.scrollTop = selectionScroll.value.scrollHeight
-    return
-  }
   term.value?.scrollToBottom()
   connection?.followOuter?.(true)
 }
@@ -915,7 +908,6 @@ function toggleLockWidth() {
   if (!supportsLockWidth.value || status.value !== 'connected') return
   lockPreference.value = !lockedWidth.value
   localStorage.setItem('limpet.lock-width', String(lockPreference.value))
-  closeSelection()
   void connect()
 }
 
@@ -952,12 +944,12 @@ function endPinch(settle = true) {
 const composerOpen = ref(false)
 const draft = ref('')
 function toggleComposer() {
-  closeSelection()
+  connection?.canvas?.clear()
   resetRealtimeInput()
   composerOpen.value = !composerOpen.value
   void nextTick(() => {
     if (composerOpen.value) composerInput.value?.focus({ preventScroll: true })
-    else if (!coarsePointer.matches && !selectionOpen.value) term.value?.focus()
+    else if (!coarsePointer.matches) term.value?.focus()
   })
 }
 
@@ -986,7 +978,7 @@ let composition: RealtimeComposition | undefined
 let compositionTimer = 0
 
 function realtimeActive() {
-  return status.value === 'connected' && !composerOpen.value && !selectionOpen.value
+  return status.value === 'connected' && !composerOpen.value
 }
 
 function writeRealtimeMirror() {
@@ -1161,6 +1153,7 @@ function realtimeKey(event: KeyboardEvent) {
     }
     return
   }
+  if (clearOnEscape(event)) return
   const navigation = navigationInput(event)
   if (navigation) {
     event.preventDefault()
@@ -1175,82 +1168,106 @@ function realtimeKey(event: KeyboardEvent) {
   }
 }
 
-const selection = shallowRef<{ snapshot: SelectionSnapshot; window: SelectionWindow }>()
-const selectionOpen = computed(() => selection.value !== undefined)
-watch(selectionOpen, (open, _, onCleanup) => {
-  if (!open) return
-  document.addEventListener('copy', copySelection)
-  onCleanup(() => document.removeEventListener('copy', copySelection))
-})
-const selectionText = computed(() => {
-  const view = selection.value
-  return view ? selectionWindowText(view.snapshot, view.window) : { before: '', fromAnchor: '' }
-})
-const selectionRemaining = computed(() => {
-  const view = selection.value
-  return view ? remainingSelectionRows(view.snapshot, view.window) : { before: 0, after: 0 }
-})
+function showCanvasOverlay(overlay?: SelectionOverlay) {
+  const layer = canvasOverlay.value
+  if (!layer) return
+  layer.hidden = !overlay
+  if (!overlay) return
+  const { clip, toolbar, start, end, dragging } = overlay
+  const width = clip.right - clip.left
+  layer.style.left = clip.left + 'px'
+  layer.style.top = clip.top + 'px'
+  layer.style.width = width + 'px'
+  layer.style.height = clip.bottom - clip.top + 'px'
 
-function copySelection(event: ClipboardEvent) {
-  const pre = selectionPre.value
-  if (!pre || !event.clipboardData) return
-  const selected = document.getSelection()
-  if (!selected?.rangeCount) return
-  const text = clippedSelectionText(pre, selected.getRangeAt(0))
-  if (text === undefined) return
-  event.clipboardData.setData('text/plain', text)
+  const handles = [
+    { el: startHandle.value!, point: start, isStart: true },
+    { el: endHandle.value!, point: end, isStart: false },
+  ]
+  for (const { el, point, isStart } of handles) {
+    el.hidden = !point
+    if (!point) continue
+    const x = point.x - clip.left
+    const left = clamp(x - (isStart ? 44 : 0), 0, width - 44)
+    el.style.translate = `${left}px ${point.y - clip.top}px`
+    el.style.setProperty('--handle-tip', `${x - left}px`)
+    el.toggleAttribute('data-mirror', isStart ? x >= 13 : x > width - 13)
+  }
+
+  const actions = canvasToolbar.value!
+  actions.hidden = dragging
+  if (!dragging) actions.style.translate = `${toolbar.x - clip.left}px ${toolbar.y - clip.top}px`
+}
+
+function clearOnEscape(event: KeyboardEvent) {
+  const canvas = connection?.canvas
+  if (event.key !== 'Escape' || event.defaultPrevented || !canvas?.active ||
+      document.querySelector('dialog[open], .terminal-popover:popover-open')) return false
   event.preventDefault()
-}
-
-function closeSelection() {
-  selection.value = undefined
-}
-
-async function toggleSelection() {
-  connection?.touch?.stopMotion()
-  if (selectionOpen.value) {
-    closeSelection()
-    return
-  }
-  const terminal = term.value
-  if (!terminal || fatalError.value) return
-  const snapshot = snapshotSelection(terminal.buffer.active, terminal.rows)
-  terminal.blur()
-  realtimeInput.value?.blur()
-  composerInput.value?.blur()
-  resetRealtimeInput()
-  if (status.value === 'reconnecting') selectionOverlappedReconnect = true
-  const view = { snapshot, window: initialSelectionWindow(snapshot) }
-  selection.value = view
-  await nextTick()
-  const scroller = selectionScroll.value
-  if (selection.value !== view || !scroller || !snapshot.lines.length) return
-  if (snapshot.atBottom) scroller.scrollTop = scroller.scrollHeight
-  else {
-    const anchor = viewportAnchor.value
-    if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top
-  }
-}
-
-async function loadSelection(direction: 'before' | 'after') {
-  const view = selection.value
-  const scroller = selectionScroll.value
-  if (!view || !scroller) return
-  const height = scroller.scrollHeight
-  const top = scroller.scrollTop
-  const next = { snapshot: view.snapshot, window: expandSelectionWindow(view.snapshot, view.window, direction) }
-  selection.value = next
-  if (direction === 'before') {
-    await nextTick()
-    if (selection.value === next) scroller.scrollTop = top + scroller.scrollHeight - height
-  }
+  canvas.clear()
+  return true
 }
 
 function selectionEscape(event: KeyboardEvent) {
-  if (event.key !== 'Escape' || event.defaultPrevented || !selectionOpen.value ||
-      document.querySelector('dialog[open], .terminal-popover:popover-open')) return
-  event.preventDefault()
-  closeSelection()
+  if (event.target !== realtimeInput.value && clearOnEscape(event)) event.stopPropagation()
+}
+
+function selectWholeLines() {
+  connection?.canvas?.wholeLines()
+}
+
+function copyWithTextarea(text: string) {
+  const textarea = document.createElement('textarea')
+  textarea.className = 'terminal-copy-fallback'
+  textarea.value = text
+  textarea.readOnly = true
+  textarea.tabIndex = -1
+  textarea.inputMode = 'none'
+  document.body.append(textarea)
+  try {
+    textarea.select()
+    if (!document.execCommand('copy')) throw new Error('document.execCommand("copy") returned false')
+  } finally {
+    textarea.remove()
+  }
+}
+
+async function copyCanvasSelection() {
+  const current = connection
+  const canvas = current?.canvas
+  const terminal = term.value
+  if (!canvas?.active || !terminal) return
+  const text = terminal.getSelection()
+  clearTimeout(copyFeedbackTimer)
+  copyFeedback.value = ''
+  if (text === '') {
+    canvas.clear()
+    return
+  }
+
+  const epoch = canvas.epoch
+  let failed = false
+  try {
+    if (navigator.clipboard) await navigator.clipboard.writeText(text)
+    else copyWithTextarea(text)
+  } catch (error) {
+    if (connection !== current || canvas.epoch !== epoch) return
+    if (navigator.clipboard) {
+      try {
+        copyWithTextarea(text)
+      } catch (fallbackError) {
+        console.warn('复制终端选区失败', error, fallbackError)
+        failed = true
+      }
+    } else {
+      console.warn('复制终端选区失败', error)
+      failed = true
+    }
+  }
+  if (connection !== current || canvas.epoch !== epoch) return
+  if (!failed) canvas.clear()
+  copyFeedback.value = failed ? '复制失败' : '已复制'
+  copyFeedbackTimer = window.setTimeout(() => { copyFeedback.value = '' }, 1000)
 }
 
 function refreshQuickSwitch(e: ToggleEvent) {
@@ -1285,7 +1302,7 @@ function reloadPage() {
       <span class="terminal-status shrink-0 text-xs" :data-status="status" role="status">{{ statusText[status] }}</span>
       <button v-if="status === 'error'" class="control shrink-0 text-xs" @click="connect()">重新连接</button>
       <button v-else-if="status === 'authExpired'" class="control shrink-0 text-xs" @click="reloadPage">刷新页面</button>
-      <button class="control shrink-0" aria-label="滚到底部" title="滚到底部" :disabled="!selectionOpen && !term" @click="scrollToBottom">
+      <button class="control shrink-0" aria-label="滚到底部" title="滚到底部" :disabled="!term" @click="scrollToBottom">
         <AppIcon name="bottom" />
       </button>
       <button class="control terminal-lock shrink-0" :aria-pressed="lockedWidth" aria-label="锁定原宽"
@@ -1383,15 +1400,13 @@ function reloadPage() {
       </p>
     </div>
 
-    <!-- 选择层覆盖当前输入栏并保留其占位，避免切换时改变终端尺寸。 -->
     <div class="terminal-body relative flex min-h-0 min-w-0 flex-1 flex-col">
       <div v-if="fatalError" class="min-h-0 flex-1 overflow-auto p-4 text-sm text-[var(--limpet-danger)]">
         {{ fatalError }}
       </div>
       <div v-else class="terminal-viewport relative isolate flex min-h-0 min-w-0 flex-1 flex-col"
-        :class="{ 'terminal-locked': lockedWidth, 'terminal-selecting': selectionOpen }">
-        <div class="flex min-h-0 min-w-0 flex-1 flex-col" :inert="selectionOpen || status === 'connecting' || status === 'reconnecting'"
-          :aria-hidden="selectionOpen ? 'true' : undefined">
+        :class="{ 'terminal-locked': lockedWidth }">
+        <div class="flex min-h-0 min-w-0 flex-1 flex-col" :inert="status === 'connecting' || status === 'reconnecting'">
           <div ref="terminalFrame" class="terminal-frame min-h-0 min-w-0 flex-1">
             <div ref="terminalHost" class="terminal-host"></div>
           </div>
@@ -1400,36 +1415,22 @@ function reloadPage() {
             <div :style="{ width: 'calc(100% + ' + horizontalRange + 'px)' }"></div>
           </div>
           <output v-if="pinchLabel" class="terminal-pinch-size">{{ fontSize }} px</output>
+          <div ref="canvasOverlay" class="terminal-canvas-overlay" hidden>
+            <div ref="startHandle" class="terminal-canvas-handle" data-terminal-handle="start" aria-hidden="true" hidden></div>
+            <div ref="endHandle" class="terminal-canvas-handle" data-terminal-handle="end" aria-hidden="true" hidden></div>
+            <div ref="canvasToolbar" class="terminal-canvas-toolbar text-sm" role="group" aria-label="终端文本选择"
+              :style="{ width: SELECTION_TOOLBAR_WIDTH + 'px' }" hidden>
+              <button class="control" @click="copyCanvasSelection">复制</button>
+              <button class="control" @click="selectWholeLines">选整行</button>
+            </div>
+          </div>
+          <output v-if="copyFeedback" class="terminal-copy-feedback text-sm" role="status">{{ copyFeedback }}</output>
         </div>
       </div>
 
-      <section v-if="selection" class="terminal-selection flex min-h-0 flex-col" aria-label="终端文本选择">
-        <div class="terminal-selection-chrome flex shrink-0 items-center justify-between border-b border-[var(--limpet-line)] px-2 text-sm">
-          <span>选择文本</span>
-          <button class="control" @click="closeSelection">完成</button>
-        </div>
-        <div ref="selectionScroll" class="terminal-selection-scroll min-h-0 flex-1 px-2" tabindex="0"
-          role="region" aria-label="终端文本">
-          <template v-if="selection.snapshot.lines.length">
-            <div class="terminal-selection-chrome py-1 text-xs text-[var(--limpet-muted)]">
-              <button v-if="selectionRemaining.before" class="control" @click="loadSelection('before')">
-                加载更早（{{ selectionRemaining.before }} 行）
-              </button>
-              <span v-else class="block py-1">{{ selection.snapshot.truncatedBefore ? '已到本次快照边界' : '已到最早保留行' }}</span>
-            </div>
-            <pre ref="selectionPre" class="terminal-selection-text" :style="{ fontSize: fontSize + 'px' }">{{ selectionText.before }}<span ref="viewportAnchor"></span>{{ selectionText.fromAnchor }}</pre>
-            <div v-if="selectionRemaining.after" class="terminal-selection-chrome py-1 text-xs">
-              <button class="control" @click="loadSelection('after')">加载更新（{{ selectionRemaining.after }} 行）</button>
-            </div>
-          </template>
-          <p v-else class="py-2 text-sm text-[var(--limpet-muted)]">暂无终端文本</p>
-        </div>
-      </section>
-
       <form v-if="composerOpen" autocomplete="off"
         class="terminal-footer flex shrink-0 items-end gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] py-1"
-        :class="{ invisible: selectionOpen }" :inert="selectionOpen"
-        :aria-hidden="selectionOpen ? 'true' : undefined" @submit.prevent="sendDraft(true)">
+        @submit.prevent="sendDraft(true)">
         <label for="terminal-draft" class="sr-only">终端输入</label>
         <textarea id="terminal-draft" ref="composerInput" v-model="draft" rows="2"
           class="terminal-draft min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-control)] px-2 py-1.5"
@@ -1438,22 +1439,17 @@ function reloadPage() {
         <button type="submit" class="control control-primary shrink-0 text-sm" :disabled="status !== 'connected'">发送</button>
       </form>
 
-      <div class="terminal-footer terminal-keys min-w-0 shrink-0 flex-col gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] pt-1"
-        :class="{ invisible: selectionOpen }" :inert="selectionOpen" :aria-hidden="selectionOpen ? 'true' : undefined">
+      <div class="terminal-footer terminal-keys min-w-0 shrink-0 flex-col gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] pt-1">
         <div class="terminal-key-row flex min-w-0 items-stretch gap-1">
           <div class="flex min-w-0 flex-1 items-start gap-1 overflow-x-auto overscroll-x-contain"
             aria-label="终端快捷键">
-            <button v-for="k in KEY_DEFS" :key="k.label" class="control shrink-0 text-sm" :disabled="selectionOpen"
+            <button v-for="k in KEY_DEFS" :key="k.label" class="control shrink-0 text-sm"
               @pointerdown="k.bytes === '\r' ? keepDesktopRealtimeFocus($event) : keepRealtimeFocus($event)"
               @click="sendKey(k.bytes)">{{ k.label }}</button>
             <button class="control shrink-0 text-sm" title="粘性 Ctrl：点亮后下一个字母以 Ctrl 组合发送"
-              :aria-pressed="ctrlSticky" :disabled="selectionOpen" @pointerdown="keepRealtimeFocus" @click="toggleCtrl">Ctrl</button>
+              :aria-pressed="ctrlSticky" @pointerdown="keepRealtimeFocus" @click="toggleCtrl">Ctrl</button>
           </div>
           <div class="flex shrink-0 items-start gap-1 border-l border-[var(--limpet-line)] pl-1">
-            <button class="control" aria-label="选择文本" title="选择文本" :aria-pressed="selectionOpen"
-              :disabled="!selectionOpen && (!term || !!fatalError)" @click="toggleSelection">
-              <AppIcon name="selection" />
-            </button>
             <button class="control" aria-label="输入条" title="输入条" :aria-expanded="composerOpen" @click="toggleComposer">
               <AppIcon name="composer" />
             </button>

@@ -124,12 +124,6 @@
 .terminal-host .xterm { user-select: text; }
 .terminal-host .terminal-touch-offset { overflow: clip; }
 
-.terminal-selecting .terminal-host,
-.terminal-selecting .terminal-host .xterm {
-  -webkit-user-select: none;
-  user-select: none;
-}
-
 .terminal-locked .terminal-frame {
   overflow: auto;
   overscroll-behavior: contain;
@@ -204,45 +198,76 @@
   pointer-events: none;
 }
 
-.terminal-selection {
-  position: absolute;
-  inset: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
+.terminal-canvas-overlay {
+  position: fixed;
   z-index: 1;
-  background: var(--limpet-canvas);
-  color: var(--limpet-text);
+  overflow: clip;
+  pointer-events: none;
 }
 
-.terminal-selection-scroll {
-  overflow: auto;
-  overflow-anchor: none;
-  overscroll-behavior: contain;
-  padding-bottom: max(2rem, calc(env(safe-area-inset-bottom) + 1rem));
-}
-
-.terminal-selection-text {
-  font-family: var(--limpet-mono);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  -webkit-user-select: text;
-  user-select: text;
-  -webkit-touch-callout: default;
-}
-
-.terminal-selection-text::selection, .terminal-selection-text ::selection {
-  background: #205482;
-  color: #fff;
-}
-
-:root[data-theme="light"] .terminal-selection-text::selection,
-:root[data-theme="light"] .terminal-selection-text ::selection {
-  background: #bfd8f2;
-  color: #1f242c;
-}
-
-.terminal-selection-chrome {
-  background: var(--limpet-surface);
+.terminal-canvas-handle {
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 44px;
+  height: 44px;
+  pointer-events: auto;
+  touch-action: none;
+  -webkit-touch-callout: none;
   -webkit-user-select: none;
   user-select: none;
+  cursor: grab;
+}
+
+.terminal-canvas-handle:active { cursor: grabbing; }
+.terminal-canvas-handle::after {
+  position: absolute;
+  inset: 0 auto auto var(--handle-tip);
+  width: 13px;
+  height: 16px;
+  background: var(--limpet-working);
+  clip-path: path("M0 0 C4 3 13 4 13 10 A6.5 6 0 0 1 0 10 Z");
+  content: "";
+}
+
+.terminal-canvas-handle[data-mirror]::after { transform: translateX(-100%) scaleX(-1); }
+
+.terminal-canvas-toolbar {
+  position: absolute;
+  inset: 0 auto auto 0;
+  transform: translateX(-50%);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  max-width: 100%;
+  border-radius: 0.375rem;
+  background: var(--limpet-surface);
+  box-shadow: var(--limpet-shadow);
+}
+
+.terminal-canvas-toolbar .control { pointer-events: auto; white-space: nowrap; }
+.terminal-canvas-toolbar[hidden],
+:root:has(dialog[open], .terminal-popover:popover-open) .terminal-canvas-toolbar { display: none; }
+
+.terminal-copy-feedback {
+  position: absolute;
+  top: 0.5rem;
+  left: 50%;
+  z-index: 2;
+  transform: translateX(-50%);
+  border-radius: 0.375rem;
+  padding: 0.25rem 0.5rem;
+  background: var(--limpet-control);
+  color: var(--limpet-text);
+  pointer-events: none;
+}
+
+.terminal-copy-fallback {
+  position: fixed;
+  inset: 0 auto auto 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .terminal-popover {
@@ -286,7 +311,12 @@
 
 @media (pointer: coarse) {
   .terminal-pan { display: none; }
+  .terminal-frame { touch-action: pan-x; }
   .terminal-host { -webkit-touch-callout: none; }
+  .terminal-host .xterm {
+    -webkit-user-select: none;
+    user-select: none;
+  }
   .terminal-viewport:not(.terminal-locked) .terminal-frame {
     overflow: hidden auto;
     overscroll-behavior: contain;
@@ -297,8 +327,4 @@
     height: auto;
     min-height: 100%;
   }
-}
-
-@media (pointer: coarse) {
-  .terminal-frame { touch-action: pan-x; }
 }
