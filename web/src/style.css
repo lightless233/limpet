@@ -102,7 +102,7 @@
   padding: calc(env(safe-area-inset-top) + 2px) var(--terminal-gutter-right) 2px var(--terminal-gutter-left);
 }
 
-.terminal-status { color: var(--limpet-muted); }
+.terminal-status { margin-inline-end: 0.5rem; color: var(--limpet-muted); }
 .terminal-status[data-status="connected"], .terminal-lock[aria-pressed="true"],
 .terminal-keys [aria-pressed="true"] { color: var(--limpet-accent); }
 .terminal-status[data-status="reconnecting"] { color: var(--limpet-warn); }
@@ -115,6 +115,7 @@
 .terminal-frame { overflow: hidden; padding: 4px 6px; touch-action: pan-x pan-y; }
 .terminal-host { width: 100%; height: 100%; font-size-adjust: none; }
 .terminal-host .xterm { user-select: text; }
+.terminal-host .terminal-touch-offset { overflow: clip; }
 
 .terminal-locked .terminal-frame {
   overflow: auto;
@@ -159,6 +160,13 @@
   font-family: var(--limpet-mono);
   font-size: 1rem;
 }
+
+.terminal-realtime {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.terminal-realtime::-webkit-search-cancel-button { display: none; }
 
 .terminal-draft {
   field-sizing: content;
@@ -256,4 +264,14 @@
 @media (pointer: coarse) {
   .terminal-pan { display: none; }
   .terminal-host { -webkit-touch-callout: none; }
+  .terminal-viewport:not(.terminal-locked) .terminal-frame {
+    overflow: hidden auto;
+    overscroll-behavior: contain;
+    overflow-anchor: none;
+    scrollbar-width: none;
+  }
+  .terminal-viewport:not(.terminal-locked) .terminal-host {
+    height: auto;
+    min-height: 100%;
+  }
 }

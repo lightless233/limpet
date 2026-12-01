@@ -52,6 +52,8 @@ import {
   expandSelectionWindow, initialSelectionWindow, isTouchContextMenu, remainingSelectionRows, selectionWindowText, snapshotSelection,
   type ContextGesture, type SelectionSnapshot, type SelectionWindow,
 } from '../terminal-selection'
+import { terminalTouchGesture } from '../terminal-touch-gesture'
+import { activeContentScrollTop, needsMobileFit, type MobileFitBaseline } from '../terminal-viewport'
 import { resolvedTheme, setThemeMode, themeMode, type ResolvedTheme, type ThemeMode } from '../theme'
 import AppIcon from './AppIcon.vue'
 import SessionStatus from './SessionStatus.vue'
@@ -117,6 +119,11 @@ type Connection = {
   resizing: boolean
   fit: FitAddon
   fitFrame: number
+  fitTimer?: number
+  mobileFit?: MobileFitBaseline
+  screen?: HTMLElement
+  stopTouchScroll?: () => void
+  followOuter?: (force?: boolean) => void
   stopLayout?: () => void
   stopInput?: () => void
 }
@@ -215,6 +222,7 @@ function disposeConnection() {
   if (previous) {
     previous.queue.length = 0
     cancelAnimationFrame(previous.fitFrame)
+    clearTimeout(previous.fitTimer)
     previous.stopLayout?.()
     previous.stopInput?.()
     const { socket } = previous
@@ -403,7 +411,7 @@ function drain(current: Connection) {
           return
         }
         try {
-          if (event === 'fit') fitTerminal(terminal, current.fit)
+          if (event === 'fit') fitLayout(current, terminal)
           else terminal.resize(event.cols, event.rows)
         } catch (error) {
           failTerminal(error)
@@ -421,12 +429,36 @@ function drain(current: Connection) {
   }
 }
 
-function fitTerminal(terminal: Terminal, fit: FitAddon) {
-  const size = fit.proposeDimensions()
+function frameContentHeight(frame: HTMLElement) {
+  const style = getComputedStyle(frame)
+  return frame.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
+}
+
+function fitLayout(current: Connection, terminal: Terminal, initial = false) {
+  if (!coarsePointer.matches) {
+    fitTerminal(terminal, current.fit)
+    return
+  }
+  const cellHeight = current.screen!.getBoundingClientRect().height / terminal.rows
+  if (!cellHeight) return
+  const availableRows = Math.floor(frameContentHeight(terminalFrame.value!) / cellHeight)
+  const baseline = { width: terminalHost.value!.clientWidth, fontSize: fontSize.value }
+  if (!initial && !needsMobileFit(current.mobileFit, baseline, availableRows, terminal.rows)) return
+  const size = current.fit.proposeDimensions()
+  if (!size || !Number.isFinite(size.cols)) return
+  current.mobileFit = baseline
+  fitTerminal(terminal, current.fit, { cols: size.cols, rows: availableRows })
+}
+
+function fitTerminal(terminal: Terminal, fit: FitAddon, mobileSize?: Dimensions) {
+  const size = mobileSize ?? fit.proposeDimensions()
   if (!size || !Number.isFinite(size.cols) || !Number.isFinite(size.rows)) return
   // FitAddon 允许一行，超大浏览器也能测出超过 worker 协议上限的尺寸。
-  if (parseDimensions(size)) fit.fit()
-  else terminal.resize(Math.min(500, size.cols), Math.min(200, Math.max(2, size.rows)))
+  const cols = Math.min(500, size.cols)
+  const rows = Math.min(200, Math.max(2, size.rows))
+  if (cols === terminal.cols && rows === terminal.rows) return
+  if (!mobileSize && parseDimensions(size)) fit.fit()
+  else terminal.resize(cols, rows)
 }
 
 function reportResize(current: Connection, { cols, rows }: Dimensions) {
@@ -458,6 +490,7 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
     terminal.unicode.activeVersion = '11'
     terminal.loadAddon(new WebLinksAddon())
     terminal.open(host)
+    current.screen = host.querySelector<HTMLElement>('.xterm-screen')!
     const textarea = host.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')!
     const input = harnessInput(textarea, (bytes) => {
       if (connection === current) sendUserInput(encoder.encode(bytes))
@@ -500,7 +533,7 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
       return false
     })
     if (!lockedWidth.value) {
-      fitTerminal(terminal, current.fit)
+      fitLayout(current, terminal, true)
       reportResize(current, terminal)
       terminal.onResize((size) => reportResize(current, size))
     }
@@ -658,17 +691,31 @@ function keepRealtimeFocus(event: PointerEvent) {
 
 function syncViewport() {
   const viewport = window.visualViewport
-  const keyboardResized = viewport && Math.abs(viewport.scale - 1) < 0.01 && viewport.height < window.innerHeight - 1
-  viewportHeight.value = keyboardResized ? viewport.height : undefined
-  viewportTop.value = keyboardResized ? viewport.offsetTop : 0
-  if (connection) scheduleFit(connection)
+  const visualOnlyResize = viewport && Math.abs(viewport.scale - 1) < 0.01 && viewport.height < window.innerHeight - 1
+  viewportHeight.value = visualOnlyResize ? viewport.height : undefined
+  viewportTop.value = visualOnlyResize ? viewport.offsetTop : 0
+  // Android 的 layout viewport 也会随键盘缩小，移动端以 frame 的实际尺寸为准。
+  if (connection && !coarsePointer.matches) scheduleFit(connection)
 }
 
-function scheduleFit(current: Connection) {
+function scheduleFit(current: Connection, immediate = false) {
   if (lockedWidth.value || !term.value) return
   if (pinching) {
     pendingFitAfterPinch = true
     return
+  }
+  if (coarsePointer.matches) {
+    clearTimeout(current.fitTimer)
+    current.fitTimer = undefined
+    if (!immediate) {
+      current.fitTimer = window.setTimeout(() => {
+        current.fitTimer = undefined
+        if (connection !== current) return
+        if (pinching) pendingFitAfterPinch = true
+        else deliver(current, 'fit')
+      }, 175)
+      return
+    }
   }
   if (current.fitFrame) return
   current.fitFrame = requestAnimationFrame(() => {
@@ -682,11 +729,35 @@ function scheduleFit(current: Connection) {
 function observeLayout(current: Connection, terminal: Terminal, host: HTMLElement, textarea: HTMLTextAreaElement) {
   const frame = terminalFrame.value!
   const locked = lockedWidth.value
-  const screen = host.querySelector<HTMLElement>('.xterm-screen')!
+  const screen = current.screen!
   const listeners = new AbortController()
   let following = true
+  let followedTop = 0
   let lastHeight = -1
   let lastWidth = -1
+  const touchScroll = terminalTouchGesture(terminal, frame, screen)
+  current.stopTouchScroll = touchScroll.stop
+  terminal.onResize(touchScroll.stop)
+  frame.addEventListener('wheel', touchScroll.stop, { capture: true, passive: true, signal: listeners.signal })
+
+  function followOuter(force = false) {
+    if (force) following = true
+    if (!following) return
+    if (locked) {
+      frame.scrollTop = frame.scrollHeight
+    } else if (coarsePointer.matches) {
+      const buffer = terminal.buffer.active
+      if (!force && buffer.viewportY !== buffer.baseY) return
+      const max = frame.scrollHeight - frame.clientHeight
+      if (max <= 1) return
+      const cellHeight = screen.getBoundingClientRect().height / terminal.rows
+      frame.scrollTop = activeContentScrollTop(buffer, terminal.rows, cellHeight, frameContentHeight(frame), max)
+      followedTop = frame.scrollTop
+    }
+  }
+  current.followOuter = followOuter
+  if (!locked) terminal.onWriteParsed(() => followOuter())
+
   const verticalBar = host.querySelector<HTMLElement>('.xterm-scrollable-element > .scrollbar.vertical')!
   const { signal } = listeners
   function syncTextarea() {
@@ -712,10 +783,17 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     event.stopPropagation()
   }, { capture: true, signal })
 
-  const observer = new ResizeObserver(() => {
+  const observer = new ResizeObserver((entries) => {
     if (connection !== current) return
+    touchScroll.stop()
     if (!locked) {
-      scheduleFit(current)
+      if (coarsePointer.matches) {
+        lastHeight = frame.clientHeight
+        followOuter()
+        scheduleFit(current)
+      } else if (entries.some((entry) => entry.target === frame)) {
+        scheduleFit(current)
+      }
       return
     }
 
@@ -727,7 +805,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     const clientHeight = frame.clientHeight
     if (clientHeight !== lastHeight || following) {
       lastHeight = clientHeight
-      if (following) frame.scrollTop = frame.scrollHeight
+      followOuter()
     }
     const overflow = frame.scrollWidth - frame.clientWidth
     const range = overflow > 1 ? overflow : 0
@@ -739,17 +817,15 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     }
   })
   observer.observe(frame)
-  if (locked) {
-    observer.observe(screen)
-    frame.addEventListener('scroll', () => {
-      if (frame.clientHeight === lastHeight) {
-        following = frame.scrollHeight - frame.clientHeight - frame.scrollTop <= 1
-      }
-      syncRail()
-    }, { passive: true, signal: listeners.signal })
-  }
+  observer.observe(screen)
+  frame.addEventListener('scroll', () => {
+    if (frame.clientHeight === lastHeight) {
+      const atBottom = frame.scrollHeight - frame.clientHeight - frame.scrollTop <= 1
+      following = atBottom || (!locked && Math.abs(frame.scrollTop - followedTop) <= 1)
+    }
+    if (locked) syncRail()
+  }, { passive: true, signal })
 
-  let touch: { x: number; y: number; remaining: number; history?: boolean } | undefined
   let pinchLocked = false
   function frameTouches(event: TouchEvent) {
     // targetTouches 以派发目标为界。两指可能落在 frame 内的不同 xterm 子元素上。
@@ -761,7 +837,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     const local = frameTouches(event)
     if (local.length === 1) pinchLocked = false
     const point = local.length === 1 && event.touches.length === 1 ? local[0] : undefined
-    touch = point ? { x: point.clientX, y: point.clientY, remaining: 0 } : undefined
+    touchScroll.start(point, event.timeStamp)
     if (!event.cancelable || event.touches.length !== 2 || local.length !== 2) return
     const first = local[0]!
     const second = local[1]!
@@ -796,33 +872,10 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
       return
     }
     const point = !pinchLocked && event.touches.length === 1 ? event.touches[0] : undefined
-    if (!touch || !point || !event.cancelable || terminal.modes.mouseTrackingMode !== 'none') return
-    const dy = touch.y - point.clientY
-    if (touch.history === undefined) {
-      const dx = Math.abs(point.clientX - touch.x)
-      if (dy === 0 && dx === 0) return
-      // 超高网格先让浏览器沿该方向滚动外层，到边后再由 xterm 滚动历史。
-      const outerCanScroll = locked && (dy > 0
-        ? frame.scrollTop + frame.clientHeight < frame.scrollHeight - 1
-        : frame.scrollTop > 1)
-      const buffer = terminal.buffer.active
-      const historyCanScroll = dy > 0 ? buffer.viewportY < buffer.baseY : buffer.viewportY > 0
-      touch.history = Math.abs(dy) > dx && !outerCanScroll && historyCanScroll
-    }
-    if (!touch.history) return
-
-    event.preventDefault()
-    touch.y = point.clientY
-    touch.remaining += dy
-    const cellHeight = screen.getBoundingClientRect().height / terminal.rows
-    const lines = Math.trunc(touch.remaining / cellHeight)
-    if (lines) {
-      terminal.scrollLines(lines)
-      touch.remaining -= lines * cellHeight
-    }
+    if (point) touchScroll.move(point, event)
   }, { passive: false, signal })
   function endTouch(event: TouchEvent) {
-    touch = undefined
+    touchScroll.end(event.timeStamp, event.type === 'touchcancel')
     const local = frameTouches(event)
     if (pinching && (event.type === 'touchcancel' ||
         !pinching.ids.every((id) => local.some((point) => point.identifier === id)))) endPinch()
@@ -837,6 +890,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   frame.addEventListener('gesturechange', preventGesture, { passive: false, signal })
 
   current.stopLayout = () => {
+    touchScroll.dispose()
     observer.disconnect()
     listeners.abort()
   }
@@ -855,14 +909,13 @@ function panTerminal() {
 }
 
 function scrollToBottom() {
+  connection?.stopTouchScroll?.()
   if (selectionOpen.value && selectionScroll.value) {
     selectionScroll.value.scrollTop = selectionScroll.value.scrollHeight
     return
   }
   term.value?.scrollToBottom()
-  if (lockedWidth.value && terminalFrame.value) {
-    terminalFrame.value.scrollTop = terminalFrame.value.scrollHeight
-  }
+  connection?.followOuter?.(true)
 }
 
 function toggleLockWidth() {
@@ -875,6 +928,7 @@ function toggleLockWidth() {
 
 function applyFontSize(size: number) {
   if (fontSize.value === size) return
+  connection?.stopTouchScroll?.()
   fontSize.value = size
   if (term.value) term.value.options.fontSize = size
 }
@@ -883,7 +937,7 @@ function setFontSize(size?: number) {
   applyFontSize(size === undefined ? defaultFontSize : clampFontSize(size))
   if (size === undefined) localStorage.removeItem('limpet.font-size')
   else localStorage.setItem('limpet.font-size', String(fontSize.value))
-  if (connection) scheduleFit(connection)
+  if (connection) scheduleFit(connection, true)
 }
 
 function endPinch(settle = true) {
@@ -1143,6 +1197,7 @@ function closeSelection() {
 }
 
 async function toggleSelection() {
+  connection?.stopTouchScroll?.()
   if (selectionOpen.value) {
     closeSelection()
     return
@@ -1359,12 +1414,13 @@ function reloadPage() {
       </section>
     </div>
 
-    <form v-if="composerOpen" class="terminal-footer flex shrink-0 items-end gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] py-1"
+    <form v-if="composerOpen" autocomplete="off"
+      class="terminal-footer flex shrink-0 items-end gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] py-1"
       @submit.prevent="sendDraft(true)">
       <label for="terminal-draft" class="sr-only">终端输入</label>
       <textarea id="terminal-draft" ref="composerInput" v-model="draft" rows="2"
         class="terminal-draft min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-control)] px-2 py-1.5"
-        autocapitalize="off" spellcheck="false" @keydown.enter="composerEnter"></textarea>
+        autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" @keydown.enter="composerEnter"></textarea>
       <button type="button" class="control shrink-0 text-sm" :disabled="status !== 'connected' || !draft" @click="sendDraft(false)">仅发字</button>
       <button type="submit" class="control control-primary shrink-0 text-sm" :disabled="status !== 'connected'">发送</button>
     </form>
@@ -1387,10 +1443,10 @@ function reloadPage() {
           </button>
         </div>
       </div>
-      <form v-if="!composerOpen && !selectionOpen" class="flex min-w-0 gap-1" @submit.prevent="submitRealtime">
-        <input ref="realtimeInput" type="text" aria-label="实时输入" placeholder="实时输入"
+      <form v-if="!composerOpen && !selectionOpen" class="flex min-w-0 gap-1" autocomplete="off" @submit.prevent="submitRealtime">
+        <input ref="realtimeInput" type="search" name="limpet-terminal-input" aria-label="实时输入" placeholder="实时输入"
           class="terminal-realtime min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-control)] px-2"
-          autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" :disabled="status !== 'connected'"
+          autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" :disabled="status !== 'connected'"
           @focus="realtimeFocus" @click="restoreSentinelCaret" @blur="realtimeBlur"
           @keydown="realtimeKey" @beforeinput="realtimeBeforeInput"
           @input="realtimeEdit" @compositionstart="startComposition" @compositionend="endComposition" @paste="realtimePaste" />
