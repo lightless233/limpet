@@ -105,12 +105,21 @@ test('overlay follows the transformed grid, hides clipped handles and avoids vis
     start: undefined, end: p(200, 196), toolbar: p(110, 128),
   })
   const nearTop = { start: p(4, 5), end: p(8, 5) }
-  assert.deepEqual(selectionOverlay(grid, clip, nearTop).toolbar, p(86, 164))
+  assert.deepEqual(selectionOverlay(grid, clip, nearTop).toolbar, p(60, 164))
   const shifted = visibleGrid(rect(0, 102, 200, 302), clip, 20, 10, buffer)
   assert.deepEqual(selectionOverlay(shifted, clip, selection).end, p(200, 202))
   for (const range of [{ start: p(0, 4), end: p(0, 22) }, { start: p(0, 21), end: p(2, 22) }]) {
     assert.deepEqual(selectionOverlay(grid, clip, range).toolbar, p(110, 104))
   }
+})
+
+test('the last fully visible row keeps both handle anchors at the clipping edge', () => {
+  const buffer = gridBuffer(Array.from({ length: 30 }, () => gridRow('')), 5)
+  const clip = rect(0, 100, 200, 300)
+  const grid = visibleGrid(clip, clip, 20, 10, buffer)
+  const selection = { start: p(4, 14), end: p(14, 14) }
+  const { start, end } = selectionOverlay(grid, clip, selection)
+  assert.deepEqual([start, end], [p(40, 300), p(140, 300)])
 })
 
 test('edge speed is four to twenty-four rows per second with capped frame time', () => {

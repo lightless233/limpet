@@ -86,14 +86,12 @@ export function terminalCanvasSelection(
     return true
   }
 
-  function move(side: SelectionSide, point: ScreenPoint, visibleRect: Rect, direction = 0) {
+  function move(side: SelectionSide, point: ScreenPoint, visibleRect: Rect) {
     const range = position()
     const visible = grid(visibleRect)
     if (!range || !visible) return side
     const fixed = side === 'start' ? range.end : range.start
-    const y = direction < 0 ? visible.top : direction > 0 ? visible.bottom
-      : point.y - visible.cellHeight * 0.75
-    const cell = projectCell(visible, point.x, y)
+    const cell = projectCell(visible, point.x, point.y - visible.cellHeight * 0.75)
     const next = dragSelection(terminal.buffer.active, fixed, cell, terminal.cols)
     select(next.range)
     return next.side

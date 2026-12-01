@@ -48,7 +48,7 @@ import {
   INPUT_SENTINEL, MAX_FONT_SIZE, MIN_FONT_SIZE, canCommitComposition, clampFontSize, inputText,
   multilinePaste, navigationInput, pinchFontSize, readStoredFontSize, stickyControl, syncInput,
 } from '../mobile-input'
-import { clamp, isTouchContextMenu, SELECTION_TOOLBAR_WIDTH, type ContextGesture } from '../terminal-selection'
+import { clamp, isTouchContextMenu, type ContextGesture } from '../terminal-selection'
 import { terminalCanvasSelection, type CanvasSelection, type SelectionOverlay } from '../terminal-canvas-selection'
 import { terminalTouchGesture } from '../terminal-touch-gesture'
 import { activeContentScrollTop, needsMobileFit, type MobileFitBaseline } from '../terminal-viewport'
@@ -705,6 +705,7 @@ function syncViewport() {
   const visualOnlyResize = viewport && Math.abs(viewport.scale - 1) < 0.01 && viewport.height < window.innerHeight - 1
   viewportHeight.value = visualOnlyResize ? viewport.height : undefined
   viewportTop.value = visualOnlyResize ? viewport.offsetTop : 0
+  void nextTick(() => connection?.canvas?.refresh())
   // Android 的 layout viewport 也会随键盘缩小，移动端以 frame 的实际尺寸为准。
   if (connection && !coarsePointer.matches) scheduleFit(connection)
 }
@@ -748,7 +749,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   let lastHeight = -1
   let lastWidth = -1
   const selection = current.canvas = terminalCanvasSelection(terminal, frame, screen, showCanvasOverlay)
-  const touch = current.touch = terminalTouchGesture(terminal, frame, screen, selection, {
+  const touch = current.touch = terminalTouchGesture(terminal, frame, screen, canvasOverlay.value!, selection, {
     coarse: coarsePointer,
     ready: () => connection === current && !fatalError.value &&
       status.value !== 'connecting' && status.value !== 'reconnecting',
@@ -1181,6 +1182,14 @@ function showCanvasOverlay(overlay?: SelectionOverlay) {
   layer.style.width = width + 'px'
   layer.style.height = clip.bottom - clip.top + 'px'
 
+  const actions = canvasToolbar.value!
+  actions.hidden = dragging
+  if (!dragging) {
+    const half = Math.min(actions.offsetWidth / 2 + 4, width / 2)
+    const x = clamp(toolbar.x - clip.left, half, width - half)
+    actions.style.translate = `${x}px ${toolbar.y - clip.top}px`
+  }
+
   const handles = [
     { el: startHandle.value!, point: start, isStart: true },
     { el: endHandle.value!, point: end, isStart: false },
@@ -1189,15 +1198,11 @@ function showCanvasOverlay(overlay?: SelectionOverlay) {
     el.hidden = !point
     if (!point) continue
     const x = point.x - clip.left
-    const left = clamp(x - (isStart ? 44 : 0), 0, width - 44)
+    const left = clamp(x - (isStart ? 44 : 0), 0, Math.max(0, width - 44))
     el.style.translate = `${left}px ${point.y - clip.top}px`
     el.style.setProperty('--handle-tip', `${x - left}px`)
     el.toggleAttribute('data-mirror', isStart ? x >= 13 : x > width - 13)
   }
-
-  const actions = canvasToolbar.value!
-  actions.hidden = dragging
-  if (!dragging) actions.style.translate = `${toolbar.x - clip.left}px ${toolbar.y - clip.top}px`
 }
 
 function clearOnEscape(event: KeyboardEvent) {
@@ -1416,15 +1421,6 @@ function reloadPage() {
             <div :style="{ width: 'calc(100% + ' + horizontalRange + 'px)' }"></div>
           </div>
           <output v-if="pinchLabel" class="terminal-pinch-size">{{ fontSize }} px</output>
-          <div ref="canvasOverlay" class="terminal-canvas-overlay" hidden>
-            <div ref="startHandle" class="terminal-canvas-handle" data-terminal-handle="start" aria-hidden="true" hidden></div>
-            <div ref="endHandle" class="terminal-canvas-handle" data-terminal-handle="end" aria-hidden="true" hidden></div>
-            <div ref="canvasToolbar" class="terminal-canvas-toolbar text-sm" role="group" aria-label="终端文本选择"
-              :style="{ width: SELECTION_TOOLBAR_WIDTH + 'px' }" hidden>
-              <button class="control" @click="copyCanvasSelection">复制</button>
-              <button class="control" @click="selectWholeLines">选整行</button>
-            </div>
-          </div>
           <output v-if="copyFeedback" class="terminal-copy-feedback text-sm" role="status">{{ copyFeedback }}</output>
         </div>
       </div>
@@ -1468,6 +1464,16 @@ function reloadPage() {
             <AppIcon name="enter" />
           </button>
         </form>
+      </div>
+
+      <div v-if="!fatalError" ref="canvasOverlay" class="terminal-canvas-overlay"
+        :inert="status === 'connecting' || status === 'reconnecting'" hidden>
+        <div ref="startHandle" class="terminal-canvas-handle" data-terminal-handle="start" aria-hidden="true" hidden></div>
+        <div ref="endHandle" class="terminal-canvas-handle" data-terminal-handle="end" aria-hidden="true" hidden></div>
+        <div ref="canvasToolbar" class="terminal-canvas-toolbar text-sm" role="group" aria-label="终端文本选择" hidden>
+          <button class="control" @click="copyCanvasSelection">复制</button>
+          <button class="control" @click="selectWholeLines">选整行</button>
+        </div>
       </div>
     </div>
   </main>

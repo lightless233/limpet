@@ -11,11 +11,12 @@ const LONG_PRESS_MS = 420
 
 type ScrollGeometry = { cellHeight: number; outerTop: number; outerMax: number }
 type ScrollGesture = ScrollGeometry & { y: number; samples: MotionSample[] }
+type HandleGesture = { kind: 'handle'; id: number; side: SelectionSide; point: ScreenPoint; scroll: ScrollGeometry; last?: number }
 type Gesture =
   | { kind: 'pending'; id: number; origin: ScreenPoint; time: number; exit: boolean; timer: number }
   | { kind: 'consumed'; id: number }
   | { kind: 'scroll'; id: number; scroll: ScrollGesture }
-  | { kind: 'handle'; id: number; side: SelectionSide; point: ScreenPoint; scroll: ScrollGeometry; last?: number }
+  | HandleGesture
   | { kind: 'pinch'; ids: [number, number] }
   | { kind: 'blocked' }
 
@@ -24,7 +25,7 @@ function coordinates(point: Touch): ScreenPoint {
 }
 
 export function terminalTouchGesture(
-  terminal: Terminal, frame: HTMLElement, screen: HTMLElement, selection: CanvasSelection,
+  terminal: Terminal, frame: HTMLElement, screen: HTMLElement, overlay: HTMLElement, selection: CanvasSelection,
   options: {
     coarse: MediaQueryList
     ready: () => boolean
@@ -33,7 +34,6 @@ export function terminalTouchGesture(
     endPinch: () => void
   },
 ) {
-  const scope = frame.parentElement!
   const scrollArea = screen.parentElement!
   const listeners = new AbortController()
   const { signal } = listeners
@@ -57,7 +57,13 @@ export function terminalTouchGesture(
     if (!renderPending) return
     renderPending = false
     showOffset(remaining)
+    if (gesture?.kind === 'handle') projectHandle(gesture)
   })
+
+  function projectHandle(handle: HandleGesture, clip = selection.clip()) {
+    // Wait for xterm's whole-row scroll and the pixel remainder to line up.
+    if (!renderPending) handle.side = selection.move(handle.side, handle.point, clip)
+  }
 
   function stopMotion() {
     cancelAnimationFrame(animation)
@@ -96,7 +102,13 @@ export function terminalTouchGesture(
   function stepVertical(scroll: ScrollGeometry, delta: number) {
     const { outerTop, outerMax, cellHeight } = scroll
     const { viewportY, baseY } = terminal.buffer.active
-    const step = stepVerticalScroll({ outerTop, outerMax, viewportY, baseY, cellHeight, offset: remaining }, delta)
+    const history = scrollHistory()
+    const step = stepVerticalScroll({
+      outerTop, outerMax, cellHeight,
+      viewportY: history ? viewportY : 0,
+      baseY: history ? baseY : 0,
+      offset: history ? remaining : 0,
+    }, delta)
     scroll.outerTop = step.outerTop
     if (delta < 0 && step.outerTop !== outerTop) frame.scrollTop = step.outerTop
     const offsetChanged = remaining !== step.offset
@@ -111,8 +123,12 @@ export function terminalTouchGesture(
     return step
   }
 
-  function canScroll() {
+  function scrollHistory() {
     return selection.active || terminal.modes.mouseTrackingMode === 'none'
+  }
+
+  function canScroll({ outerMax }: ScrollGeometry) {
+    return outerMax > 0 || (scrollHistory() && terminal.buffer.active.baseY > 0)
   }
 
   function moveScroll(scroll: ScrollGesture, y: number, event: TouchEvent) {
@@ -131,7 +147,7 @@ export function terminalTouchGesture(
     let settleOffset = remaining
 
     const animate = (now: number) => {
-      if (!canScroll()) {
+      if (!canScroll(scroll)) {
         stopMotion()
         return
       }
@@ -174,7 +190,7 @@ export function terminalTouchGesture(
     const delta = edgeScrollDistance(handle.point.y, clip, handle.scroll.cellHeight, now - previous)
     if (!delta) return
     const step = stepVertical(handle.scroll, delta)
-    handle.side = selection.move(handle.side, handle.point, clip, Math.sign(delta))
+    projectHandle(handle, clip)
     if (!step.atBoundary) animation = requestAnimationFrame(edgeFrame)
   }
 
@@ -210,14 +226,14 @@ export function terminalTouchGesture(
       if (!frame.contains(a.target as Node) || !frame.contains(b.target as Node)) return
       const initial = distance(a, b)
       if (!canStartPinch(initial)) return
-      gesture = { kind: 'pinch', ids: [a.identifier, b.identifier] }
+      resetGesture({ kind: 'pinch', ids: [a.identifier, b.identifier] })
       selection.clear()
       options.beginPinch(initial)
       event.preventDefault()
       return
     }
     const handle = target.closest<HTMLElement>('[data-terminal-handle]')
-    const side = handle && scope.contains(handle) ? handle.dataset.terminalHandle as SelectionSide : undefined
+    const side = handle && overlay.contains(handle) ? handle.dataset.terminalHandle as SelectionSide : undefined
     if (!onFrame && !side) return
     cancel()
     const point = event.touches[0]!
@@ -266,12 +282,13 @@ export function terminalTouchGesture(
       }
       gesture.point = coordinates(point)
       const clip = selection.clip()
-      gesture.side = selection.move(gesture.side, gesture.point, clip)
-      if (edgeScrollDistance(gesture.point.y, clip, gesture.scroll.cellHeight, 16)) {
-        if (!animation) {
-          gesture.last = undefined
-          animation = requestAnimationFrame(edgeFrame)
-        }
+      const atEdge = edgeScrollDistance(gesture.point.y, clip, gesture.scroll.cellHeight, 16) !== 0
+      // The edge loop uses the latest finger position once per scroll frame.
+      if (atEdge && animation) return
+      projectHandle(gesture, clip)
+      if (atEdge) {
+        gesture.last = undefined
+        animation = requestAnimationFrame(edgeFrame)
       } else {
         cancelAnimationFrame(animation)
         animation = 0
@@ -284,13 +301,13 @@ export function terminalTouchGesture(
       const dy = point.clientY - origin.y
       if (Math.hypot(dx, dy) < DEAD_ZONE) return
       resetGesture({ kind: 'blocked' })
-      if (!event.cancelable || !canScroll() || Math.abs(dy) <= Math.abs(dx)) return
+      if (!event.cancelable || Math.abs(dy) <= Math.abs(dx)) return
       const geometry = scrollGeometry()
-      if (!geometry.cellHeight || (!geometry.outerMax && !terminal.buffer.active.baseY)) return
+      if (!geometry.cellHeight || !canScroll(geometry)) return
       gesture = { kind: 'scroll', id, scroll: { ...geometry, y: origin.y, samples: [{ time, position: 0 }] } }
     }
     if (gesture.kind === 'scroll') {
-      if (event.cancelable && canScroll()) moveScroll(gesture.scroll, point.clientY, event)
+      if (event.cancelable && canScroll(gesture.scroll)) moveScroll(gesture.scroll, point.clientY, event)
       else {
         resetGesture({ kind: 'blocked' })
         stopMotion()

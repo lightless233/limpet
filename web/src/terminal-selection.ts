@@ -117,7 +117,6 @@ export function selectLogicalLines(buffer: GridBuffer, { start, end }: GridSelec
   return { start: { x: 0, y: first }, end: { x: cols, y: last } }
 }
 
-export const SELECTION_TOOLBAR_WIDTH = 124
 const TOOLBAR_HEIGHT = 44
 const HANDLE_HEIGHT = 44
 const GAP = 4
@@ -150,8 +149,7 @@ export function selectionOverlay(grid: VisibleGrid | undefined, clip: Rect, { st
     }
   }
 
-  const half = Math.min(SELECTION_TOOLBAR_WIDTH / 2 + GAP, (clip.right - clip.left) / 2)
-  return { toolbar: { x: clamp(x, clip.left + half, clip.right - half), y }, start: handle(start), end: handle(end) }
+  return { toolbar: { x, y }, start: handle(start), end: handle(end) }
 }
 
 export function edgeScrollDistance(y: number, clip: Rect, cellHeight: number, elapsed: number) {

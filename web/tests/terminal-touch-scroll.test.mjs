@@ -63,6 +63,15 @@ test('outer-only drag releases with velocity and continues through several inert
   assert.equal(state.viewportY, 50)
 })
 
+test('a disabled history hands the full displacement to the outer frame in both directions', () => {
+  const state = scrollState(0, { outerTop: 42 })
+  for (const [delta, outerTop, atBoundary] of [[-15.5, 26.5, false], [20, 46.5, false], [60, 85, true], [-90, 0, true]]) {
+    const step = stepVerticalScroll(state, delta)
+    assert.deepEqual([step.outerTop, step.lines, step.offset, step.atBoundary], [outerTop, 0, 0, atBoundary])
+    state.outerTop = step.outerTop
+  }
+})
+
 test('one trajectory continues from outer to history and in reverse back to the outer bottom', () => {
   const state = scrollState(50, { outerTop: 28 })
   const samples = [{ time: 0, position: 0 }]
