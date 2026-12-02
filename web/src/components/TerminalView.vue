@@ -86,6 +86,8 @@ const BACKOFF_START_MS = 1000
 const BACKOFF_MAX_MS = 30_000
 const WRITE_HIGH_WATERMARK = 16 * 1024 * 1024
 const OPEN_OVERLAY = 'dialog[open], [popover]:not([role="tooltip"]):popover-open'
+const LOCK_WIDTH = '{"type":"resize","cols":0,"rows":0}'
+const RESTORE_WIDTH = '{"type":"resize","cols":0,"rows":0,"restore":true}'
 
 const idPrefix = useId()
 const switchId = idPrefix + '-quick-switch'
@@ -272,7 +274,7 @@ function closeTerminalSocket({ socket }: Connection) {
   socket.close()
 }
 
-async function connect() {
+async function connect(restoreWidth = false) {
   if (unmounted || !props.active || props.ended) return
   if (props.authExpired) {
     if (!connection) status.value = 'authExpired'
@@ -310,7 +312,7 @@ async function connect() {
   socket.binaryType = 'arraybuffer'
   socket.onopen = () => {
     if (connection !== current) return
-    if (current.lockRequested) socket.send('{"type":"resize","cols":0,"rows":0}')
+    if (current.lockRequested) socket.send(restoreWidth ? RESTORE_WIDTH : LOCK_WIDTH)
   }
   socket.onmessage = (e) => {
     if (connection !== current) return
@@ -493,7 +495,10 @@ function drain(current: Connection) {
               }
               current.followOuter?.(false)
             }
-          } else terminal.resize(event.cols, event.rows)
+          } else {
+            terminal.resize(event.cols, event.rows)
+            current.syncLockedLayout?.()
+          }
         } catch (error) {
           void finishConnection({ error })
           return
@@ -1121,9 +1126,13 @@ function scrollToBottom() {
 }
 
 function toggleLockWidth() {
-  if (!supportsLockWidth.value || status.value !== 'connected') return
-  localStorage.setItem('limpet.lock-width', String(!lockedWidth.value))
-  void reconcileActive()
+  const socket = connection?.socket
+  if (!props.active || !supportsLockWidth.value || status.value !== 'connected' ||
+      socket?.readyState !== WebSocket.OPEN) return
+  const lock = !lockedWidth.value
+  if (lock) socket.send(RESTORE_WIDTH)
+  localStorage.setItem('limpet.lock-width', String(lock))
+  void connect(lock)
 }
 
 function applyFontSize(size: number) {
