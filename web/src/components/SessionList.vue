@@ -1398,6 +1398,7 @@ function fmtTime(iso: string) {
 }
 
 .sidebar-create:hover { background: var(--limpet-hover); color: var(--limpet-text); }
+.sidebar-create:active { background: var(--limpet-pressed); }
 .sidebar-footer { font-size: var(--limpet-size-ui); }
 
 .session-list[data-sidebar-mode="rail"] { padding-inline: var(--limpet-safe-left) 0; }
