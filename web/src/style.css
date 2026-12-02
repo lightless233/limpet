@@ -6,11 +6,15 @@
   scrollbar-color: #696f7b #181b20;
   --limpet-canvas: #121417;
   --limpet-surface: #181b20;
-  --limpet-control: #22262e;
-  --limpet-pressed: #2d333e;
-  --limpet-line: #262b34;
+  --limpet-elevated: #1e2229;
+  --limpet-control: #252a33;
+  --limpet-pressed: #2e3440;
+  --limpet-line: rgb(255 255 255 / 7%);
+  --limpet-highlight: rgb(255 255 255 / 6%);
   --limpet-text: #e6eaf0;
-  --limpet-muted: #8b94a3;
+  --limpet-text-secondary: #c4ccd8;
+  --limpet-muted: #949eae;
+  --limpet-subtle: #7f899b;
   --limpet-accent: #34d399;
   --limpet-warn: #fbbf24;
   --limpet-danger: #f87171;
@@ -18,11 +22,15 @@
   --limpet-done: #6ee7b7;
   --limpet-on-accent: #121417;
   --limpet-safe-left: env(safe-area-inset-left, 0px);
-  --limpet-hover: rgb(255 255 255 / 5%);
-  --limpet-hover-soft: rgb(255 255 255 / 4%);
-  --limpet-divider: rgb(255 255 255 / 7%);
-  --limpet-heading: #b8c0cc;
-  --limpet-shadow: 0 8px 24px rgb(0 0 0 / 45%);
+  --limpet-hover: rgb(255 255 255 / 5.5%);
+  --limpet-hover-soft: rgb(255 255 255 / 3.5%);
+  --limpet-divider: rgb(255 255 255 / 6%);
+  --limpet-heading: var(--limpet-muted);
+  --limpet-shadow: 0 10px 28px rgb(0 0 0 / 48%), 0 2px 6px rgb(0 0 0 / 28%);
+  --limpet-size-title: 15px;
+  --limpet-size-content: 13.5px;
+  --limpet-size-ui: 12px;
+  --limpet-size-meta: 11px;
   --limpet-backdrop: rgb(0 0 0 / 65%);
   --limpet-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, "SFMono-Regular", Menlo,
     Consolas, "Roboto Mono", "Droid Sans Mono", "DejaVu Sans Mono", "Liberation Mono",
@@ -30,9 +38,8 @@
     "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans Mono CJK SC";
   background: var(--limpet-canvas);
   color: var(--limpet-text);
-  font-family: "Noto Sans SC Variable", "Noto Sans SC", "Noto Sans CJK SC", "Noto Sans",
-    "PingFang SC", "HarmonyOS Sans SC", "MiSans", system-ui, -apple-system, "Segoe UI", sans-serif;
-  font-size-adjust: from-font;
+  font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans SC Variable", "Noto Sans SC",
+    "Noto Sans CJK SC", "PingFang SC", "HarmonyOS Sans SC", "MiSans", sans-serif;
 }
 
 /* 柔和护眼的浅色模式：偏暖灰纸感，低眩光，不用纯白画布或纯黑文字。 */
@@ -42,22 +49,25 @@
   scrollbar-color: #a9a396 #eae8e2;
   --limpet-canvas: #f3f2ee;
   --limpet-surface: #eae8e2;
+  --limpet-elevated: #f7f6f2;
   --limpet-control: #e0ddd5;
   --limpet-pressed: #d4d0c6;
-  --limpet-line: #d6d3ca;
+  --limpet-line: rgb(0 0 0 / 8%);
+  --limpet-highlight: rgb(255 255 255 / 75%);
   --limpet-text: #1f242c;
-  --limpet-muted: #5c6573;
+  --limpet-text-secondary: #374151;
+  --limpet-muted: #4f5866;
+  --limpet-subtle: #5e6775;
   --limpet-accent: #0d9468;
   --limpet-warn: #b45309;
   --limpet-danger: #dc2626;
   --limpet-working: #1d4ed8;
-  --limpet-done: #047857;
+  --limpet-done: #046c4e;
   --limpet-on-accent: #f8faf9;
   --limpet-hover: rgb(0 0 0 / 5%);
-  --limpet-hover-soft: rgb(0 0 0 / 4%);
-  --limpet-divider: rgb(0 0 0 / 8%);
-  --limpet-heading: #525c6b;
-  --limpet-shadow: 0 8px 24px rgb(31 36 44 / 16%);
+  --limpet-hover-soft: rgb(0 0 0 / 3.5%);
+  --limpet-divider: rgb(0 0 0 / 7%);
+  --limpet-shadow: 0 10px 28px rgb(31 36 44 / 14%), 0 2px 6px rgb(31 36 44 / 8%);
   --limpet-backdrop: rgb(31 36 44 / 45%);
 }
 
@@ -82,7 +92,22 @@
   touch-action: none;
 }
 
-.sidebar-resizer:is(:hover, :focus-visible),
+.sidebar-resizer::before {
+  position: absolute;
+  inset: 0 0 0 calc(50% - 0.5px);
+  width: 1px;
+  background: var(--limpet-divider);
+  opacity: 0;
+  transition: opacity 120ms ease;
+  content: "";
+}
+
+.sidebar-resizer:hover::before {
+  opacity: 1;
+  transition-delay: 150ms;
+}
+
+.sidebar-resizer:focus-visible,
 [data-sidebar-resizing="true"] .sidebar-resizer {
   outline: none;
   background: linear-gradient(var(--limpet-accent), var(--limpet-accent)) center / 2px 100% no-repeat;
@@ -95,7 +120,95 @@
   user-select: none !important;
 }
 
+@layer base {
+  button:enabled { cursor: pointer; }
+
+  button:focus-visible {
+    outline: 2px solid var(--limpet-accent);
+    outline-offset: -2px;
+  }
+}
+
 @layer components {
+  .icon-btn-inline, .icon-btn {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    background: transparent;
+    color: var(--limpet-muted);
+  }
+
+  .icon-btn-inline {
+    inline-size: 22px;
+    block-size: 22px;
+    padding: 0;
+    border-radius: 5px;
+  }
+
+  .icon-btn-inline:enabled:hover { color: var(--limpet-text); }
+  .icon-btn-inline:enabled:active { background: var(--limpet-hover); }
+
+  .icon-btn {
+    min-inline-size: 28px;
+    min-block-size: 28px;
+    padding-inline: 6px;
+    border-radius: 6px;
+  }
+
+  .icon-btn:enabled:hover {
+    background: var(--limpet-hover);
+    color: var(--limpet-text);
+  }
+
+  .icon-btn:enabled:active {
+    background: var(--limpet-pressed);
+    color: var(--limpet-text);
+  }
+
+  .icon-btn[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--limpet-accent) 13%, transparent);
+    color: var(--limpet-accent);
+  }
+
+  .segmented {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 7px;
+    border: 1px solid var(--limpet-line);
+    background: var(--limpet-canvas);
+    font-size: var(--limpet-size-ui);
+  }
+
+  .segmented > :is(button, label) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 24px;
+    padding-inline: 8px;
+    border-radius: 5px;
+    color: var(--limpet-muted);
+  }
+
+  .segmented > label { cursor: pointer; }
+  .segmented > :is(button:enabled, label):hover { color: var(--limpet-text-secondary); }
+
+  .segmented > :is(button[aria-pressed="true"], label:has(> input:checked)) {
+    background: var(--limpet-control);
+    color: var(--limpet-text);
+    box-shadow: inset 0 1px 0 var(--limpet-highlight), 0 1px 2px rgb(0 0 0 / 16%);
+  }
+
+  .segmented > label:has(> input:focus-visible) {
+    outline: 2px solid var(--limpet-accent);
+    outline-offset: -2px;
+  }
+
+  :is(.icon-btn-inline, .icon-btn, .segmented > button):disabled { opacity: 0.5; }
+
   .control {
     display: inline-flex;
     min-inline-size: 32px;
@@ -123,9 +236,62 @@
   .control-danger, .control-danger:is(:hover, :active) { background: var(--limpet-danger); color: var(--limpet-on-accent); }
 
   @media (pointer: coarse) {
+    .icon-btn-inline { min-inline-size: 36px; min-block-size: 36px; }
+    .icon-btn { min-inline-size: 38px; min-block-size: 38px; }
+    .segmented > :is(button, label) { height: 34px; }
     .control { min-inline-size: 44px; min-block-size: 44px; }
   }
 }
+
+@media (pointer: coarse) {
+  :root :is(input, textarea) { font-size: 16px; }
+}
+
+.action-popover, .terminal-popover, .rail-tooltip, .session-dialog {
+  border: 1px solid var(--limpet-line);
+  border-radius: 10px;
+  padding: 4px;
+  background: color-mix(in srgb, var(--limpet-elevated) 94%, transparent);
+  backdrop-filter: blur(12px);
+  box-shadow: inset 0 1px 0 var(--limpet-highlight), var(--limpet-shadow);
+  color: var(--limpet-text);
+}
+
+.session-dialog { border-radius: 12px; padding: 16px; }
+.session-dialog:modal { overscroll-behavior: contain; }
+.session-dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
+
+dialog.session-dialog[open],
+:is(.action-popover, .terminal-popover)[popover]:popover-open {
+  opacity: 1;
+  transition: opacity 120ms cubic-bezier(0.16, 1, 0.3, 1);
+
+  @starting-style { opacity: 0; }
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: scale(1);
+    transition: opacity 120ms cubic-bezier(0.16, 1, 0.3, 1), transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
+
+    @starting-style { opacity: 0; transform: scale(0.97); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition-duration: 60ms;
+  }
+}
+
+dialog.session-dialog[open]::backdrop {
+  background-color: var(--limpet-backdrop);
+  transition: background-color 120ms cubic-bezier(0.16, 1, 0.3, 1);
+
+  @starting-style { background-color: transparent; }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition-duration: 60ms;
+  }
+}
+
+.session-groups, .terminal-locked .terminal-frame { scrollbar-width: thin; }
 
 .terminal-stage {
   position: relative;
