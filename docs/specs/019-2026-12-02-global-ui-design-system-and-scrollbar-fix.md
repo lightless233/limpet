@@ -123,7 +123,7 @@
 
 ### 3.1 统一 12px 栅格与连续 44px 顶栏
 
-- **展开态顶栏**：高度固定 `min-h-[44px]`（与右侧 `.terminal-header` 44px 严丝合缝齐平），增加 **`border-b border-[var(--limpet-line)]`**，左右横线在 `>= 64rem` 桌面双栏贯通；左侧 `<h1>` 为 `15px font-semibold`（`Limpet` + `18px` 翠绿 `terminal` 图标），右侧为 `28×28px` `.icon-btn` 收起按钮（细指针静默 `opacity: 0`，悬停侧栏或聚焦时 `opacity: 1`；粗指针低对比度常驻）；
+- **展开态顶栏**：高度固定 `min-h-[44px]`（与右侧 `.terminal-header` 同用 `2px` 上下内边距 `py-0.5`，使桌面细指针与粗指针 `38px` `.icon-btn` 下均严丝合缝维持 `44px` 齐平），增加 **`border-b border-[var(--limpet-line)]`**，左右横线在 `>= 64rem` 桌面双栏贯通；左侧 `<h1>` 为 `15px font-semibold`（`Limpet` + `18px` 翠绿 `terminal` 图标），右侧为 `28×28px` `.icon-btn` 收起按钮（细指针静默 `opacity: 0`，悬停侧栏或聚焦时 `opacity: 1`；粗指针低对比度常驻）；
 - **主新建入口（去重轻量化）**：
   - 顶栏下方（`!authExpired`）渲染**单条简洁通栏按钮**「`+ 新建会话`」（精确按钮名 `"新建会话"`，兼容 `S10`），**彻底移除冗余的右侧 `▾` 拆分触发器与 `presetMenu` 浮层**；
   - 外观：`mx-3 mt-2.5 mb-1`，高度 `32px`（粗指针 `40px`），圆角 `7px`，`1px solid var(--limpet-line)`，极轻表面底 `color-mix(in srgb, var(--limpet-control) 55%, transparent)`，文字 `12.5px` Ink 2（hover 提亮至 Ink 1 与 `--limpet-hover`）；
@@ -159,9 +159,9 @@
     - 极端桌面窄栏 + 粗指针（`>= 64rem`、`pointer: coarse` 且侧栏 `<= 244px`）：保留既有 `<SessionStatus>` 视觉降级（由前置圆点承担状态色，避免 `36px` 手柄 + `36px` `···` + 状态文字把会话名压死），保障会话名可读且零横向溢出；
   - **桌面右键增强（独立事件语义，避免与按钮切换冲突）**：
     - 桌面细指针下右键点击非 `closing` 且 `!authExpired` 的会话行（`@contextmenu`），`preventDefault()` 后显式查找本行真实触发按钮 `.session-menu-trigger` 并传入指针坐标 `{ x: event.clientX, y: event.clientY }` 调用共享菜单打开逻辑；
-    - **明确区分模式**：点击 `···` 按钮保留「同目标切换关闭 / 换目标原地切换」语义（继续 `preventDefault()` 接管 `popovertarget`）；右键打开则始终执行「打开或重定位到新指针坐标（重复右键同一行不关菜单）」；仅当浮层当前未打开（`!el.matches(':popover-open')`）时调用 `el.showPopover({ source: trigger })`（已打开时原地更新 `menuTarget` 与坐标，避免重复调用 `showPopover` 抛出 `InvalidStateError`），焦点归还始终以 `menuTarget.trigger`（真实可聚焦按钮，若 DOM 已消失则按现有回退链选存活入口）为准。
+    - **明确区分模式**：点击 `···` 按钮保留「同目标切换关闭 / 换目标原地切换」语义（继续 `preventDefault()` 接管 `popovertarget`）；右键打开则始终执行「打开或重定位到新指针坐标（重复右键同一行不关菜单）」；仅当浮层当前未打开（`!el.matches(':popover-open')`）时调用 `el.showPopover({ source: trigger })`（已打开时原地更新 `menuTarget` 与坐标，避免重复调用 `showPopover` 抛出 `InvalidStateError`）；**焦点归还时序守卫**：关闭时同步判定是否需要归还焦点，并在 `nextTick`（DOM 更新完毕且无新菜单或弹窗接管焦点时）执行 `restoreActionFocus(target.trigger)`，确保因列表刷新移除目标行或折叠工作区触发关闭时，不会把焦点误归还给即将卸载的旧节点；
 - **重塑「激活选中态 vs Harness 状态」视觉权重（解决主次倒置与四重绿噪音）**：
-  - **当前激活会话（`.session-row-active`）**：明显高亮表面 `--limpet-control` + 左侧 `3px` 翠绿（无状态）或状态色（有状态）上下内缩 `6px` 圆角短竖条（`::before`）+ **Ink 1 `font-semibold`**；
+  - **当前激活会话（`.session-row-active`）**：明显高亮表面 `--limpet-control` + 左侧 `3px` 翠绿（无状态）或状态色（有状态）上下内缩 `6px` 圆角短竖条（`::before`）+ **Ink 1 `font-semibold`**；其第二行元信息时间局部升为 **Ink 3（`--limpet-muted`）**，保证在 `--limpet-control` 激活底色上深/浅主题均满足 `>= 4.5:1` 对比度且选中卡片整体更利落；
   - **未选中 + `done`（已完成）**：**彻底取消通高左竖条与 13% 重绿底**，背景保持透明（或仅 `3%` 极淡底染）、会话名 **Ink 2**，仅右侧清晰呈现克制绿色 `✓ 已完成`（保留新完成一次性 `.completion-sweep` 扫光）；
   - **未选中 + `working` / `blocked` / `error`（需关注态）**：保留克制的 `6–7%` 状态微染底色 + 左侧 `2.5px` 状态色竖条（`::before`）+ 原有 `.row-effect` 动效；
   - **未选中 + 无状态（静默态）**：透明底、会话名 **Ink 2**（hover 提亮至 Ink 1）；
@@ -203,7 +203,7 @@
   - 继续复用**同一个** `<span class="terminal-status" :data-status="status" role="status">` 节点（绝不用 `v-if` 替换外层节点，确保 `S5` 的 `MutationObserver` 持续观测同一元素）；
   - `connected` 态在节点内以 `6px` 翠绿圆点（伪元素或内部圆点）+ `12px` Ink 3 文案「已连接」呈现；`reconnecting` 保留琥珀色、`error`/`authExpired` 保留红色与操作按钮；
   - 状态区与右侧操作图标之间增加 `1px × 14px` 淡竖分隔线（`var(--limpet-divider)`）；
-  - 「滚到底部」「锁定原宽」「终端工具」3 按钮统一换为 `28×28px` `.icon-btn`（`16px` Lucide 图标，右侧 `8px` 留白；粗指针 `38×38px` 不撑破 44px 顶栏），删除旧 `.terminal-header-ghost` 与 `.terminal-lock[aria-pressed]` 无层覆盖；
+  - 「滚到底部」「锁定原宽」「终端工具」3 按钮统一换为 `28×28px` `.icon-btn`（`16px` Lucide 图标，右侧 `8px` 留白；粗指针 `38×38px` 不撑破 44px 顶栏），删除旧 `.terminal-header-ghost` 与 `.terminal-lock[aria-pressed]` 无层覆盖；终端顶栏内错误/失效态保留的 `.control`（「重新连接」「刷新页面」）在粗指针下约束 `min-block-size: 38px`，确保零安全区下所有状态均维持 `44px` 顶栏高度；
 - **终端画布透气留白**：桌面细指针（`@media (min-width: 64rem) and (pointer: fine)`）将 `.terminal-frame` 内边距微调为 `8px 12px`（窄屏/移动端维持 `4px 6px` 节省列宽）。
 
 ### 4.2 终端工具面板（`.terminal-tools`）彻底重构
@@ -264,7 +264,7 @@
 3. **双滚动条根治与键盘/锁宽组合路径实证**：
    - 在禁用 `--hide-scrollbars` 的传统滚动条桌面 Chromium 中打开锁宽且远端列宽超出视口的会话，验证：
      - 页面 `.terminal-pan` 数量为 `0`；
-     - 扫描活跃终端及页面所有可见元素，存在水平溢出且可横滚（`scrollWidth > clientWidth + 1` 且 `overflowX` 为 `auto`/`scroll`）的元素**恰好仅有 `.terminal-frame` 1 个**；
+     - 扫描活跃终端及页面所有可见元素，存在水平溢出且可横滚（`scrollWidth > clientWidth + 1` 且 `overflowX` 为 `auto`/`scroll`）的元素**恰好仅有 `.terminal-frame` 1 个**，且单独断言根滚动视口无水平溢出（`document.scrollingElement.scrollWidth <= document.scrollingElement.clientWidth + 1`）；
      - 实测鼠标拖动/平移 `.terminal-frame` 原生横滚条及在开启鼠标跟踪 TUI 下拖动有效；
      - Tab 聚焦到 `.terminal-frame` 按左右方向键可改变 `scrollLeft` 且不向 PTY 发送按键；
      - 联合复核锁宽宽屏恢复（Spec 018）、横滚后触摸选区与保活切回后的滚动/焦点；
@@ -272,12 +272,12 @@
    - 桌面 `288px` 与 `220px` 下，在**带 `done`/`working` 状态的会话行**和**无状态超长名会话行**上分别校验静默态与 hover 态：
      - `.session-menu-trigger` 尺寸 `22×22px`、透明背景、距行右边缘 `>= 4px`；
      - hover 带状态行时 `<SessionStatus>` 透明度为 `0` 且 `···` 与会话名 `getBoundingClientRect()` **零水平重叠**；hover 无状态超长名行时 `···` 与截断后的会话名**零水平重叠**；
-     - 桌面右键点击会话行打开 `.action-popover`，重复右键同一行原地重定位不关闭，跨行点击/右键切换无 `InvalidStateError`、无空壳残留且视口夹逼不溢出；
+     - 桌面右键点击会话行打开 `.action-popover`，重复右键同一行原地重定位不关闭，跨行点击/右键切换无 `InvalidStateError`、无空壳残留且视口夹逼不溢出；键盘打开菜单后移除目标行时焦点在 DOM 更新后稳定落回可用入口（不掉到 `document.body`）；
    - 工作区行：桌面 hover 浮现 `+`（`22×22px`）与 `❐`（`22×22px`）无底色纯图标且与长组名无重叠；点 `❐` 复制路径（含无 Clipboard API 降级路径）不报错并反馈 `✓`；点 `+` 弹出带「在此工作区新建」标题的菜单，验证快捷直建与「自定义新建…」预填目录打开弹窗且加载历史工作区；普通工作区之间无硬横线、临时工作区上方保留淡分隔线；
    - 移动 `375×812` 与 `360×800`（`hasTouch: true`）：工作区仅展示单个 `+`（菜单顶含路径复制），会话行 `<SessionStatus>`（含 `working 100%`）与 `···` 并排不重叠，所有行无异常换行且 `scrollWidth <= clientWidth`；`>= 64rem` 粗指针 `220px` 下零横向溢出且会话名保持可读；
 5. **全局字阶、色阶、控件与工具面板量化校验**：
    - 校验侧栏弹出菜单项与 `.terminal-tools` 字段字号为 `12px`（小于会话名 `13.5px`），桌面回滚行数输入框高度 `<= 32px` 且移动端保持 `16px`；
-   - 校验激活会话名与未选中会话名计算前景色不同（Ink 1 vs Ink 2），非选中 `done` 行无重绿底与通高左条，深/浅主题 4 档 Ink、浅色 `done` 与无边框命令徽章合成对比度达标；
+   - 校验激活会话名与未选中会话名计算前景色不同（Ink 1 vs Ink 2），非选中 `done` 行无重绿底与通高左条，深/浅主题 4 档 Ink、激活行时间（Ink 3 对 `--limpet-control`）、浅色 `done` 与无边框命令徽章合成对比度均达标（`>= 4.5:1`）；
    - 校验 `.terminal-tools` 内含字号 `.segmented` 步进器（含「减→加回默认字号后仍可点重置清除 `localStorage` 覆盖」）、主题三段 `.segmented`、紧凑回滚行数行及底部独立「重载页面」菜单行，且容器具备非 `none` 的 `box-shadow`；
    - 校验终端右上角 3 按钮桌面 `28×28px` / 粗指针 `<= 38px` 且顶栏高度 `44px` 与侧栏顶栏横线齐平、56px 图标轨顶/底按钮为透明幽灵态；
 6. **既有回归全绿**：
