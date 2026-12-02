@@ -32,10 +32,16 @@ export interface WorkspaceGroup {
   parts: string[]
 }
 
+export interface OpenWorkspace {
+  key: string
+  updatedAt: string
+}
+
 const EMPTY_ORDER: SessionOrder = { workspaces: [], sessions: {} }
 
 export interface GroupOptions {
   includeEmptyTemp?: boolean
+  openWorkspaces?: OpenWorkspace[]
 }
 
 function byCreatedDesc(a: SessionItem, b: SessionItem): number {
@@ -83,23 +89,30 @@ function sortGroups(groups: WorkspaceGroup[], manual?: string[]) {
 export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMPTY_ORDER, opts: GroupOptions = {}) {
   const groups = new Map<string, WorkspaceGroup>()
   const byLeaf = new Map<string, string[][]>()
-  for (const session of sessions) {
-    const key = workspaceKey(session.cwd)
-    const created = Date.parse(session.created)
-    const group = groups.get(key)
-    if (group) {
-      group.items.push(session)
-      group.latest = Math.max(group.latest, created)
-      continue
-    }
+  function addGroup(key: string, latest: number): WorkspaceGroup {
     const parts = key.split('/').filter(Boolean)
     const title = key === TEMP_WORKSPACE_KEY ? TEMP_WORKSPACE_TITLE : key ? parts.at(-1) ?? key : '主目录'
-    groups.set(key, { key, title, items: [session], latest: created, parts })
+    const group = { key, title, items: [], latest, parts }
+    groups.set(key, group)
     if (key && key !== TEMP_WORKSPACE_KEY) {
       const siblings = byLeaf.get(title)
       if (siblings) siblings.push(parts)
       else byLeaf.set(title, [parts])
     }
+    return group
+  }
+  for (const session of sessions) {
+    const key = workspaceKey(session.cwd)
+    const created = Date.parse(session.created)
+    const group = groups.get(key) ?? addGroup(key, created)
+    group.items.push(session)
+    group.latest = Math.max(group.latest, created)
+  }
+  for (const workspace of opts.openWorkspaces ?? []) {
+    if (workspace.key === TEMP_WORKSPACE_KEY) continue
+    const updated = Date.parse(workspace.updatedAt)
+    const group = groups.get(workspace.key) ?? addGroup(workspace.key, updated)
+    group.latest = Math.max(group.latest, updated)
   }
   for (const group of groups.values()) {
     if (group.key === TEMP_WORKSPACE_KEY) continue
@@ -146,6 +159,7 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
   const authExpired = ref(false)
   const scrollback = ref(10_000)
   const order = ref<SessionOrder>({ workspaces: [], sessions: {} })
+  const openWorkspaces = ref<OpenWorkspace[]>([])
   let settingsVersion = 0
   let appliedSettingsVersion = 0
   let refreshVersion = 0
@@ -156,6 +170,9 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
   let orderVersion = 0
   let appliedOrderVersion = 0
   let savingOrder = false
+  let workspacesVersion = 0
+  let appliedWorkspacesVersion = 0
+  let closingWorkspaceCount = 0
   let scheduleNextPoll: (() => void) | undefined
 
   async function request(url: string, init?: RequestInit) {
@@ -242,6 +259,50 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
     }
   }
 
+  async function loadOpenWorkspaces() {
+    if (authExpired.value || closingWorkspaceCount) return
+    const version = ++workspacesVersion
+    try {
+      const res = await request('/api/workspaces/open', { signal: AbortSignal.timeout(2000) })
+      if (!res?.ok) return
+      const data: OpenWorkspace[] = await res.json()
+      if (Array.isArray(data) && !authExpired.value && !closingWorkspaceCount && version > appliedWorkspacesVersion) {
+        openWorkspaces.value = data
+        appliedWorkspacesVersion = version
+      }
+    } catch {
+      // Keep the last successful snapshot until the next refresh.
+    }
+  }
+
+  async function closeWorkspace(key: string, expectedSessionIds: string[]) {
+    closingWorkspaceCount++
+    appliedWorkspacesVersion = ++workspacesVersion
+    try {
+      const res = await request('/api/workspaces/close', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key, expectedSessionIds }),
+      })
+      if (!res) return false
+      const data: { closedIds?: string[]; removed?: boolean; error?: string } =
+        await res.json().catch((error) => {
+          if (res.ok) throw error
+          return {}
+        })
+      for (const id of data.closedIds ?? []) endSession(id)
+      if (!res.ok) throw new Error(data.error ?? 'HTTP ' + res.status)
+      if (data.removed === true) {
+        openWorkspaces.value = openWorkspaces.value.filter((workspace) => workspace.key !== key)
+        appliedWorkspacesVersion = ++workspacesVersion
+      }
+      return true
+    } finally {
+      closingWorkspaceCount--
+      refetchMissingMetadata()
+    }
+  }
+
   // saveOrder 乐观更新本地排序并 PUT 到服务端；失败回滚并抛错供界面提示。
   async function saveOrder(next: SessionOrder) {
     const normalized = normalizeOrder(next)
@@ -317,6 +378,7 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
       refreshing.value = true
     }
     void loadOrder()
+    void loadOpenWorkspaces()
     if (!rows.value.length) loading.value = true
     try {
       const res = await request('/api/term')
@@ -533,6 +595,6 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
     sessions, loading, refreshing, loadError, authExpired, request, refresh, startAutoRefresh,
     endSession, syncFocus, markSeen: attention.markSeen, unread: attention.unread, completions: attention.completions,
     harnessFor: (id: string | undefined) => id ? statuses.get(id)?.harness : undefined,
-    scrollback, loadScrollback, saveScrollback, order, saveOrder, resetOrder,
+    scrollback, loadScrollback, saveScrollback, order, saveOrder, resetOrder, openWorkspaces, closeWorkspace,
   }
 }
