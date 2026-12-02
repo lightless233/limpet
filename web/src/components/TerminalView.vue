@@ -201,9 +201,9 @@ watch(resolvedTheme, (theme) => {
 
 // 终端工具弹窗里的三态主题控件。
 const THEME_MODES: { id: ThemeMode; label: string }[] = [
+  { id: 'system', label: '系统' },
   { id: 'dark', label: '深色' },
   { id: 'light', label: '浅色' },
-  { id: 'system', label: '跟随系统' },
 ]
 
 // 重连状态。gen 是接入代数：旧连接的异步核对与交付回调不得触及新实例。

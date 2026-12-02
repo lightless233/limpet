@@ -1030,6 +1030,7 @@ function fmtTime(iso: string) {
       <section v-for="(group, index) in workspaces" :key="group.key" :data-workspace-key="group.key"
         class="workspace-group min-w-0"
         :class="{
+          'workspace-group-temporary': group.key === TEMP_WORKSPACE_KEY,
           'drag-dragging': isDraggingWorkspace(group.key),
           'drag-target-before': workspaceBefore(group.key, index),
           'drag-target-after': workspaceAfter(group.key, index, workspaces.length),
@@ -1089,11 +1090,13 @@ function fmtTime(iso: string) {
             <span class="drag-handle" :data-disabled="closing.has(s.id) || undefined" aria-hidden="true">
               <AppIcon name="grip" :size="14" />
             </span>
+            <!-- Keep right-clicks inside the native light-dismiss boundary while using the same menu. -->
             <button
               class="session-entry grid min-w-0 flex-1 gap-0.5 rounded-md px-1.5 py-1 text-left disabled:opacity-50"
               :aria-current="activeId === s.id ? 'true' : undefined"
               :disabled="closing.has(s.id)"
-              @click="emit('open', s.id, s.name)"
+              :popovertarget="menuTarget ? actionMenuId : undefined"
+              @click.prevent="closeActionMenu(false); emit('open', s.id, s.name)"
             >
               <span class="session-summary flex min-w-0 items-center gap-2">
                 <span class="session-connection size-1.5 shrink-0 rounded-full"
@@ -1555,7 +1558,7 @@ function fmtTime(iso: string) {
 .workspace-heading:has(.workspace-toggle:active) { background: var(--limpet-hover); }
 .workspace-group + .workspace-group { margin-top: 14px; }
 
-.workspace-group + .workspace-group[data-workspace-key=""] {
+.workspace-group + .workspace-group-temporary {
   padding-top: 8px;
   border-top: 1px solid var(--limpet-divider);
 }
@@ -1679,7 +1682,7 @@ function fmtTime(iso: string) {
 }
 
 :where(:root[data-theme="light"]) .command-badge[data-command="codex"] { --badge-color: #7c3aed; color: #5b21b6; }
-:where(:root[data-theme="light"]) .command-badge[data-command="agy"] { --badge-color: #b45309; color: #92400e; }
+:where(:root[data-theme="light"]) .command-badge[data-command="agy"] { --badge-color: #b45309; color: #78350f; }
 .session-row:is(:hover, .session-row-active) .command-badge { --badge-tint: 15%; }
 
 .rail-session[aria-current="true"] {

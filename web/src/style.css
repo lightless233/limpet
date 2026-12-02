@@ -315,7 +315,7 @@ dialog.session-dialog[open]::backdrop {
   top: 0;
   z-index: 1;
   --terminal-gutter-left: max(0.375rem, env(safe-area-inset-left));
-  --terminal-gutter-right: max(8px, env(safe-area-inset-right));
+  --terminal-gutter-right: max(0.375rem, env(safe-area-inset-right));
 }
 
 .terminal-page[data-terminal-active="false"] {
@@ -326,7 +326,7 @@ dialog.session-dialog[open]::backdrop {
 
 .terminal-header {
   min-height: 44px;
-  padding: calc(env(safe-area-inset-top) + 2px) var(--terminal-gutter-right) 2px var(--terminal-gutter-left);
+  padding: calc(env(safe-area-inset-top) + 2px) max(8px, var(--terminal-gutter-right)) 2px var(--terminal-gutter-left);
   -webkit-user-select: none;
   user-select: none;
   font-size: var(--limpet-size-ui);
