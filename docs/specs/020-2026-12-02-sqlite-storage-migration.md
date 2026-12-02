@@ -47,10 +47,12 @@
 
 `runServer()` 无论因 `SIGTERM`/`SIGINT`、`ListenAndServe` 失败还是 `listenControl` 失败退出，都必须走**同一条收尾路径**按序执行，再释放 `server.lock`：
 
-1. **停止接收新请求与后台调度**：取消 `watchWorkers` 的 `ctx`，关闭 control 监听器停止 `Accept`，对 HTTP server 调用带有限超时（如 `5s`）的 `srv.Shutdown(drainCtx)`（自动等待非劫持 HTTP handler 及 WS 升级前 `m.get`/`m.dropStale` 阶段结束，不阻塞于已升级的终端/事件 WebSocket relay；若超过 `drainCtx` 超时，再调用 `srv.Close()` 强制结束剩余连接并记录超时日志）；
-2. **等待其余 DB 使用者退出**：等待 `serveControl` accept 循环退出及已派发的 `handleControl` 协程完成（受 `controlBudget` 约束），并等待 `watchWorkers` 当前一轮对账退出；
-3. **关闭数据库并核对错误**：所有 DB 使用者排空后调用幂等的 `m.close()` 关闭 `*sql.DB`（让 SQLite 执行 WAL checkpoint），记录关闭错误；
-4. **最后释放目录锁**：`server.lock` 保持到 `m.close()` 返回后才释放。
+1. **停止接收新请求与后台调度**：取消 `watchWorkers` 的 `ctx`，关闭 control 监听器停止 `Accept`，对 HTTP server 调用带有限超时（如 `10s`）的 `srv.Shutdown(drainCtx)`（自动等待非劫持 HTTP handler 及 WS 升级前 `m.get`/`m.dropStale` 阶段结束，不阻塞于已升级的终端/事件 WebSocket relay）；
+2. **有界等待其余 DB 使用者退出**：在剩余收尾预算内等待 `serveControl` accept 循环与已派发 `handleControl` 协程退出，并等待 `watchWorkers` 当前一轮对账退出；
+3. **仅在全部 DB 使用者排空后关闭数据库**：
+   - 若 HTTP、`control` 与 `watchWorkers` 均在预算内干净排空：调用幂等的 `m.close()` 关闭 `*sql.DB`（触发 WAL checkpoint）并记录关闭错误；
+   - 若存在极端卡死场景导致排空超时：调用 `srv.Close()` 并记录超时告警，**跳过 `m.close()`**（绝不无限阻塞停服，也绝不向仍在途的协程抽走 `*sql.DB` 引发 `sql: database is closed`；随后进程退出由 OS 回收句柄，SQLite WAL 下次启动自动恢复）；
+4. **最后释放目录锁**：`server.lock` 保持到收尾结束、`m.close()` 返回后才释放。
 
 ---
 
@@ -118,11 +120,11 @@ CREATE TABLE IF NOT EXISTS store_meta (
    - `order.json`：缺失 → 跳过；合法 JSON（`json.Unmarshal` 出错即丢弃部分结果整份判坏）→ 经 `normalizeSessionOrder` 列入待导入；JSON 损坏 → 仅记日志、**保留原文件不动**、回退空排序；非 `ErrNotExist` I/O 错 → 仅记日志回退空排序（若 `order.json` 发生瞬态 I/O 错且其余已导入，按既有降级语义回退空排序，不因排序文件阻断主服务启动）。
 3. **单事务原子提交 + 持久化刷盘（先落稳库，再动原文件）**：
    - 迁移事务前临时切换 `PRAGMA synchronous = FULL`，在同一条事务内写入全部待导入数据与 `store_meta('legacy_json_migrated', '1')` 并提交；
-   - 事务提交后执行一次 `PRAGMA wal_checkpoint(TRUNCATE)` 确保数据已完整持久化落入主库文件，再恢复日常 `PRAGMA synchronous = NORMAL`；
-   - 若事务提交或 checkpoint 失败，绝不移动任何原始 `.json` 文件，启动失败返回错误。
-4. **旧文件处置（提交落盘后执行，永不覆盖既有目标）**：
+   - 事务提交后执行 `PRAGMA wal_checkpoint(TRUNCATE)` 并**读取校验返回结果行 `(busy, log, checkpointed)`**，再恢复日常 `PRAGMA synchronous = NORMAL`；
+   - 若事务提交失败，绝不移动任何原始 `.json` 文件，启动失败返回错误；若 `wal_checkpoint(TRUNCATE)` 报错或返回 `busy != 0`（被外部读连接占用），数据已以 `synchronous = FULL` 持久化在 WAL 中，记录告警日志并跳过本次 `.migrated` 归档（不阻断启动）。
+4. **旧文件处置（确认 `busy == 0` 落稳主库后执行，永不覆盖既有目标）**：
    - 对标记为**损坏待备份**的 `sessions.json` / `settings.json`：重命名为 `<name>.corrupt-<nano>`；若备份重命名失败则阻断启动返回错误（沿用既有 `loadRegistry` / `loadSettings` 契约）；
-   - 对本次**成功导入**的原始 `.json` 文件：重命名为 `<name>.migrated`（若目标已存在则改为 `<name>.migrated-<nano>` 避免覆盖历史备份）；若重命名失败仅记告警日志，不回滚已提交的数据库。
+   - 对本次**成功导入**的原始 `.json` 文件（且 `wal_checkpoint(TRUNCATE)` 返回 `busy == 0`）：重命名为 `<name>.migrated`（若目标已存在则改为 `<name>.migrated-<nano>` 避免覆盖历史备份）；若重命名失败仅记告警日志，不回滚已提交的数据库。
    - 崩溃幂等性：若在事务已提交但尚未完成 `.migrated` 重命名的极短窗口内崩溃，下次启动检测到 `legacy_json_migrated == '1'` 直接以 `limpet.db` 为准，绝不重复覆盖库内新数据。
 
 ---
@@ -136,9 +138,12 @@ worker 与离线 CLI 访问 `limpet.db` 必须同时满足「绝不意外建库�
 1. 先检查 `os.Stat(dbPath)`：若 `os.ErrNotExist` 则视为「无库」；若为权限/目录等其他 I/O 错则直接返回错误。
 2. 文件存在时：用统一 URI 转义的绝对路径（正确转义空格、`?`、`#`、`%`）并以 **`mode=rw`（绝不使用默认 `rwc` 建库，也不使用会在无 `-shm` WAL 库上失败的 `mode=ro`）** + 连接级 `PRAGMA query_only = ON` + 有界 `busy_timeout` 打开单连接（`SetMaxOpenConns(1)`），执行查询后立即关闭连接。
 3. **三态数据源判定**（区分「无库」「未完成迁移的半成品库」「已迁移库」）：
-   - **无库**（`dbPath` 不存在，含 `Stat` 到 `Open` 之间文件刚好被删导致的 `mode=rw` 打开缺失错）：允许只读回退旧 JSON（CLI 读 `sessions.json`；worker 读 `settings.json`），旧 JSON 也不存在则返回空/默认值；
-   - **未完成迁移态**（库存在但尚无 `store_meta` 表或 `legacy_json_migrated != '1'`，且对应旧 JSON 存在，例如首启建库后尚未完成导入便退出）：同样只读回退旧 JSON，避免丢失用户改过的名称或自定义回滚行数；
-   - **已迁移态**（`legacy_json_migrated == '1'`）：以 `limpet.db` 为唯一事实来源，不再读取旧 JSON；若此时核心表缺失、坏库或权限错误，直接返回错误。
+   - **无库**（`dbPath` 不存在，含 `Stat` 到 `Open` 之间文件刚好被删导致的 `mode=rw` 打开缺失错）：回退只读旧 JSON（CLI 读 `sessions.json`；worker 读 `settings.json`）；
+   - **未完成迁移态**：打开库后先读 `PRAGMA user_version`：
+     - 若 `user_version == 0`（尚未执行 `v1` 建表的空白/半成品库）→ 允许回退只读旧 JSON；
+     - 若 `user_version >= 1` → 库已完成建表，此时**必须存在 `store_meta` 表**（若 `store_meta` 缺失直接报错，绝不误判为未迁移）；仅当 `store_meta` 存在且 `legacy_json_migrated != '1'` 时回退只读旧 JSON；
+   - **回退旧 JSON 时的归档竞态复核**：若上述回退路径读旧 JSON 遇到 `os.ErrNotExist`，须复核一次 `limpet.db` 的 `legacy_json_migrated` 标记——若此时已变为 `'1'`（说明读取期间恰好撞上 server 提交并归档旧文件），立即改从 `limpet.db` 读取，绝不把刚刚归档的旧文件误判为空注册表或默认设置；
+   - **已迁移态**（`user_version >= 1` 且 `legacy_json_migrated == '1'`）：以 `limpet.db` 为唯一事实来源，不再读取旧 JSON；若此时核心表缺失、坏库或权限错误，直接返回错误。
 4. **版本前向兼容**：进程外只读消费者（如 020 worker 读 `settings`、020 离线 CLI 读 `sessions`）仅依赖各自查询的表结构契约，**不直接复用 server 的 `user_version > 1` 拒启检查**，确保未来 Spec 021 升至 `user_version = 2` 时既有 020 worker 仍可正常读取 `settings`。
 
 ### 4.2 Worker 读取 `scrollback`（`server/session.go` & `server/workerapp.go`）
@@ -164,8 +169,9 @@ worker 与离线 CLI 访问 `limpet.db` 必须同时满足「绝不意外建库�
   - `GET /api/term` 与 control `list` 保留既有 `listSessions` 行为（执行 `scanWorkers` 与 `reconcileWorker`，仅在发现未登记活会话或确认会话结束时定向写库）。
 - **三类写路径的明确失败语义（不粗暴混为一谈）**：
   1. **登记会话（`create` / `discover`）**：写 `sessions` 表失败时回滚内存 `m.registry` 并返回错误（与既有契约一致）；
-  2. **重命名会话（`renameSession`）**：保持既有外部 HTTP 契约（`handleRename` 仅在 `errNotFound` 返回 `404`、`errDuplicate` 返回 `409`）；若定向更新 `sessions.name` 失败，记录错误日志且不把数据库错误误报成 `409`（保留既有行为语义）；
-  3. **会话结束（`registryEndLocked` / `markEnded`）**：保留逻辑结束切点（内存记 `EndedAt`、从 `m.sessions` 移除、只广播一次 `session_ended`、不复活）；若单行 `UPDATE sessions SET ended_at = ?` 失败，记录错误日志并将该 `(id, endedAt)` 记入待补写集合，由已有对账循环（`needsReconcile()` + `reconcileWorkers()`）自动补写落库，直到成功后移出，弥补从「全量重写顺带补写」改为「定向单行更新」后的补写缺口。
+  2. **重命名会话（`renameSession`）**：保持既有外部 HTTP 契约（`handleRename` 仅在 `errNotFound` 返回 `404`、`errDuplicate` 返回 `409`，不把 DB 写错报为 `409`）；若定向更新 `sessions` 失败，记录错误日志并将该会话 ID 纳入统一待补写集合；
+  3. **会话结束（`registryEndLocked` / `markEnded`）**：保留逻辑结束切点（内存记 `EndedAt`、从 `m.sessions` 移除、只广播一次 `session_ended`、不复活）；若定向更新 `sessions` 失败，记录错误日志并将该会话 ID 纳入同一待补写集合；
+  - **统一对账补写**：`manager` 维护单一 `pendingRegistrySync`（会话 ID 集合）；当 `renameSession` 或 `registryEndLocked` 落库失败时写入该集合并触发 `wakeReconcile()`，由已有对账循环（`needsReconcile()` + `reconcileWorkers()`）按 `m.registry[id]` 的最新完整内存状态（含最新 `name` 与 `endedAt`）upsert 补写至 `sessions` 表，成功后移出。
 - 移除 `manager` 上旧 JSON 文件路径与 3 份 JSON 的落盘代码（`atomicWrite` 若仍服务于 `.launch.json` 则保留）。
 
 ---

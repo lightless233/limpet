@@ -20,8 +20,8 @@
   - **前置核源闸门**：`go get modernc.org/sqlite` 后先核对模块源码/文档，确认 `file:` URI 转义（含空格、`?`、`#`、`%`）、`mode=rw` 及 `_pragma=busy_timeout(...)` / `_pragma=query_only(ON)` / `_pragma=journal_mode(WAL)` / `_pragma=synchronous(...)` / `_pragma=foreign_keys(ON)` 的精确写法，并写单测实证生效。
   - **权限与开库顺序**：新建 `limpet.db` 前确保 `0600` 创建（并断言实际生成的 `-wal`/`-shm` 不向 group/other 开放）；先读 `PRAGMA user_version`，若 `version > 1` 立即关闭拒启（绝不在版本确认前执行会改写库头的 WAL/DDL）；损坏库或已迁移库缺核心表拒启报错。
   - **时间字段无损映射**：`sessions.created_at` 允许 `NULL` 以无损映射 `time.Time{}.IsZero()`；校验非零时间在 `int64` 纳秒可表示范围内，超范围时间在提交与归档前报错并保留原件。
-  - **旧 JSON 一次性迁移**：先完整读取并分类三份旧文件（`json.Unmarshal` 报错即丢弃部分填充结果整份判坏）；单事务写入导入数据 + `store_meta('legacy_json_migrated', '1')`（迁移期用 `synchronous=FULL` 并在提交后 `wal_checkpoint(TRUNCATE)` 刷稳主库再恢复 `NORMAL`）；落盘后再分别对损坏 `sessions/settings` 做 `.corrupt-<nano>` 备份（备份失败阻断启动）、对已导入文件做不覆盖目标的 `.migrated` 归档；已标记 `legacy_json_migrated == '1'` 的后续启动绝不再触碰任何旧 `.json` 文件。
-  - **进程外三态只读打开**：`os.Stat` + `mode=rw` URI + 连接级 `query_only=ON`（绝不建空库，且在 server 清洁停服无 `-wal`/`-shm` 后仍可正常读）；无库或未迁移半成品库回退只读旧 JSON，已迁移库以 DB 为唯一事实源；不复用 server 的 `user_version > 1` 拒启逻辑以兼容后续 Spec 021 升级；为 worker 读取提供独立有界超时（`busy_timeout=500ms`，总 `context` 超时 `800ms < frameBudget 2s`）。
+  - **旧 JSON 一次性迁移**：先完整读取并分类三份旧文件（`json.Unmarshal` 报错即丢弃部分填充结果整份判坏）；单事务写入导入数据 + `store_meta('legacy_json_migrated', '1')`（迁移期用 `synchronous=FULL`，提交后执行 `PRAGMA wal_checkpoint(TRUNCATE)` 并**扫描校验结果行 `busy == 0`** 后恢复 `NORMAL`）；确认 `busy == 0` 落稳主库后再对已导入文件做不覆盖目标的 `.migrated` 归档（若 `busy != 0` 或 checkpoint 报错则记告警并跳过本次归档，不阻断启动），损坏 `sessions/settings` 做 `.corrupt-<nano>` 备份（备份失败阻断启动）；已标记 `legacy_json_migrated == '1'` 的后续启动绝不再触碰任何旧 `.json` 文件。
+  - **进程外三态只读打开**：`os.Stat` + `mode=rw` URI + 连接级 `query_only=ON`（绝不建空库，且在 server 清洁停服无 `-wal`/`-shm` 后仍可正常读）；缺表回退仅限 `user_version == 0` 的未建表状态（`user_version >= 1` 缺 `store_meta` 直接报错），回退读旧 JSON 遇 `os.ErrNotExist` 时复核一次 `legacy_json_migrated` 防归档窗口误判为空/默认；不复用 server 的 `user_version > 1` 拒启逻辑以兼容后续 Spec 021 升级；为 worker 读取提供独立有界超时（`busy_timeout=500ms`，总 `context` 超时 `800ms < frameBudget 2s`）。
 - **完成标准**：`go test ./server -run TestStore` 覆盖上述全部路径（含特殊字符路径、权限、高版本/坏库拒启、迁移全矩阵、零值时间、崩溃幂等、清洁停服后只读与超时控制）并全部通过。
 
 ---
@@ -31,11 +31,11 @@
 - **目标**：在同一可编译、可运行边界内，将 `manager`、`settings`、`order`、`worker`、`CLI` 及 `runServer` 收尾路径全部切到 `store`，并同步迁移全部既有 `server/*_test.go`（零弱化断言、完整保留并发与回滚不变量）。
 - **涉及模块**：`server/main.go`、`server/manager.go`、`server/settings.go`、`server/order.go`、`server/control.go`、`server/session.go`、`server/workerapp.go`、`server/cli.go`，以及 `server/manager_test.go`、`server/settings_test.go`、`server/order_test.go`、`server/weblaunch_test.go`、`server/recording_test.go`、`server/status_test.go`、`server/workerapp_test.go`。
 - **关键边界与防错点**：
-  - **统一优雅停服与排空**：`runServer()` 统一覆盖 `SIGTERM`/`SIGINT`、HTTP 启动失败与 control 启动失败——先取消 `watchWorkers`、关 control 监听器、带有限超时执行 `srv.Shutdown(drainCtx)`（超时后 `srv.Close()`），等待 `serveControl` + 已派发 `handleControl` 与 `watchWorkers` 全部退出后，再调用幂等的 `m.close()` 并检查/记录错误，最后释放 `server.lock`；补充在途写入期间停服的回归测试，确保无 `sql: database is closed`。
+  - **统一优雅停服与排空**：`runServer()` 统一覆盖 `SIGTERM`/`SIGINT`、HTTP 启动失败与 control 启动失败——先取消 `watchWorkers`、关 control 监听器、带有限超时（如 `10s`）执行 `srv.Shutdown(drainCtx)`，并在预算内等待 `serveControl` + 已派发 `handleControl` 与 `watchWorkers` 退出；仅在三类 DB 使用者全部干净排空后调用幂等的 `m.close()` 并检查/记录错误，最后释放 `server.lock`；若极端卡死超出预算，则调用 `srv.Close()`、记超时告警并跳过 `m.close()`（绝不提前向在途协程抽走 `*sql.DB`，由进程退出交 OS 回收句柄与 WAL 下次启动自动恢复）；补充在途写入期间停服的回归测试。
   - **锁序与单连接安全**：`store` 不回调 `manager`、不持连接/事务跨 worker RPC、事务内一律走 `*sql.Tx`；`saveScrollback` 保持「持 `settingsMu` 写库提交 → 更新 `m.mu` 快照 → 扫描并广播 worker」顺序。
   - **精确区分读/写语义**：
     - `GET /api/settings`、`GET /api/order`、`GET /api/workspaces` 纯内存读不写库；`GET /api/term` 与 control `list` 保留既有 `listSessions` 的发现与对账逻辑，仅在生命周期变化时定向写库；
-    - `create`/`discover` 写库失败回滚内存并返回错误；`renameSession` 保持既有外部 HTTP 契约（不把 DB 写错误报为 `409`）；`registryEndLocked` 保留逻辑结束切点并在单行 `UPDATE ended_at` 失败时记录待补写队列，由既有对账循环（`needsReconcile()` + `reconcileWorkers()`）自动补写落库。
+    - `create`/`discover` 写库失败回滚内存并返回错误；`renameSession` 保持既有外部 HTTP 契约（不把 DB 写错误报为 `409`）；`renameSession` 与 `registryEndLocked` 落库失败均记日志并写入统一 `pendingRegistrySync` 集合，由既有对账循环（`needsReconcile()` + `reconcileWorkers()`）按 `m.registry[id]` 最新完整内存状态 upsert 补写落库。
   - **Worker 与离线 CLI 切换**：`sessionPaths.dbPath` 替代 `settingsPath`，`readScrollback(dbPath)` 使用单元 1 的三态只读 + 有界超时接口；`cliSessions(base)` 仅在既有 `staleSocket` 条件下走三态只读回退，保留 `CreatedAt.IsZero()` 补时逻辑；不双写 `settings.json`。
   - **既有测试等价迁移与加强**：
     - `server/settings_test.go` 的 `TestWebCreateScrollbackABA`（pending worker 实际读到中间值 B、两次 PUT 均未广播给它、登记后补同步 + 真实回放）与 `TestCLIStartRechecksScrollbackUnderGridLock`（已发布 worker 在 `gridMu` 内暂停重检、并发 PUT 已落库但广播阻塞、验证 `Applied`/帧序/真实回放）通过到达子进程真实读取路径的确定性同步点等价保留，绝不删减或弱化；
