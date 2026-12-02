@@ -427,7 +427,16 @@ try {
   const mpage = await mctx.newPage()
   page = mpage
   const inputFrames = []
+  let terminalStream
   page.on('websocket', (socket) => {
+    if (!new URL(socket.url()).pathname.startsWith('/api/ws/term/')) return
+    const stream = terminalStream = { tail: '', bracketed: false }
+    socket.on('framereceived', ({ payload }) => {
+      if (!Buffer.isBuffer(payload)) return
+      const vt = stream.tail + payload.toString('latin1')
+      for (const [, mode] of vt.matchAll(/\x1b\[\?2004([hl])/g)) stream.bracketed = mode === 'h'
+      stream.tail = vt.slice(-7)
+    })
     socket.on('framesent', ({ payload }) => {
       if (Buffer.isBuffer(payload)) inputFrames.push(payload.toString('utf8'))
     })
@@ -487,6 +496,9 @@ try {
 
   const onlyText = '# 仅发字'
   const submitText = ' 发送'
+  const bracketed = terminalStream.bracketed
+  const wrap = (text) => '\x1b[200~' + text + '\x1b[201~'
+  const expected = bracketed ? [wrap(onlyText), wrap(submitText), '\r'] : [onlyText, submitText + '\r']
   const beforeComposer = inputFrames.length
   await draft.fill(onlyText)
   await page.getByRole('button', { name: '仅发字', exact: true }).click()
@@ -494,10 +506,10 @@ try {
   await draft.fill(submitText)
   await draft.press('Enter')
   const frameDeadline = Date.now() + 3000
-  while (inputFrames.length < beforeComposer + 2 && Date.now() < frameDeadline) await sleep(25)
+  while (inputFrames.length < beforeComposer + expected.length && Date.now() < frameDeadline) await sleep(25)
   const sent = inputFrames.slice(beforeComposer)
-  has('仅发字不带回车，发送带单个回车',
-    sent.length === 2 && sent[0] === onlyText && sent[1] === submitText + '\r',
+  has(`仅发字与发送按终端 2004 ${bracketed ? '开启' : '关闭'}状态分帧`,
+    sent.length === expected.length && sent.every((frame, i) => frame === expected[i]),
     JSON.stringify(sent))
   has('发送成功后清空草稿并保留输入条焦点', await draft.inputValue() === '' && await hasFocus())
   await shot(mpage, 'browser-mobile.png')
