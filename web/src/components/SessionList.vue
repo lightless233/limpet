@@ -1170,7 +1170,7 @@ function fmtTime(iso: string) {
         </form>
 
         <div class="flex min-w-0 items-center gap-1.5">
-          <div class="dir-filter flex min-w-0 flex-1 items-center gap-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-2 py-1">
+          <div class="dir-filter flex min-h-8 min-w-0 flex-1 items-center gap-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-2 py-1 pointer-coarse:min-h-11">
             <input v-model="dirFilter" type="search" autocomplete="off" spellcheck="false"
               aria-label="筛选当前目录" placeholder="筛选当前目录…"
               class="min-w-0 flex-1 bg-transparent text-xs"
@@ -1208,7 +1208,7 @@ function fmtTime(iso: string) {
           <p v-if="newDirError" role="alert" class="wrap-anywhere text-xs text-[var(--limpet-danger)]">{{ newDirError }}</p>
         </form>
 
-        <div class="h-72 max-h-[45dvh] overflow-y-auto overscroll-contain rounded-lg border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] p-1">
+        <div class="h-72 max-h-[45dvh] overflow-y-auto overscroll-contain rounded-lg border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] p-1 [scrollbar-width:thin]">
           <div v-if="dirError" role="alert" class="space-y-2 p-3 text-xs text-[var(--limpet-danger)]">
             <p class="wrap-anywhere">{{ dirError }}</p>
             <div class="flex gap-1.5">
@@ -1680,7 +1680,9 @@ function fmtTime(iso: string) {
   position: fixed;
   inset: auto;
   margin: 0;
-  width: min(14.5rem, calc(100vw - 1rem));
+  width: max-content;
+  min-width: 10.5rem;
+  max-width: calc(100vw - 1rem);
   max-height: calc(100dvh - 16px);
   overflow: auto;
   overscroll-behavior: contain;
