@@ -59,6 +59,8 @@ func testManager(t *testing.T) *manager {
 		sessions:            make(map[string]*workerHandle),
 		creating:            make(map[string]struct{}),
 		pendingIDs:          make(map[string]struct{}),
+		pendingWorkspaces:   make(map[string]string),
+		openWorkspaces:      make(map[string]time.Time),
 		registry:            make(map[string]regEntry),
 		workersDir:          filepath.Join(dir, "workers"),
 		store:               testStore(t, dir),

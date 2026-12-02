@@ -102,6 +102,10 @@ func TestWebPresetLaunchAndRecover(t *testing.T) {
 			registry: map[string]regEntry{}, sessions: map[string]*workerHandle{},
 			pendingRegistrySync: map[string]struct{}{},
 		}
+		recovered.openWorkspaces, err = recoveredStore.loadOpenWorkspaces()
+		if err != nil {
+			t.Fatal(err)
+		}
 		recovered.recoverWorkers()
 		got := recovered.registry[id]
 		if got.Name != want["name"] || got.Cwd != cwd || got.Cmd != entry.preset || got.CreatedAt.IsZero() {
@@ -114,6 +118,10 @@ func TestWebPresetLaunchAndRecover(t *testing.T) {
 			t.Fatal(err)
 		}
 		recovered.store = testStore(t, isolatedDir)
+		recovered.openWorkspaces, err = recovered.store.loadOpenWorkspaces()
+		if err != nil {
+			t.Fatal(err)
+		}
 		recovered.registry, err = queryRegistry(t.Context(), recovered.store.db)
 		if err != nil {
 			t.Fatal(err)

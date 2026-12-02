@@ -74,7 +74,7 @@ func TestStoreOpenAndReaders(t *testing.T) {
 		db           *sql.DB
 		pragma, want string
 	}{
-		{s.db, "journal_mode", "wal"}, {s.db, "user_version", "1"},
+		{s.db, "journal_mode", "wal"}, {s.db, "user_version", "2"},
 		{s.db, "synchronous", "1"}, {s.db, "foreign_keys", "1"}, {s.db, "busy_timeout", "5000"},
 		{reader, "query_only", "1"}, {reader, "busy_timeout", "500"},
 	} {

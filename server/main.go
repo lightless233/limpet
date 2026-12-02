@@ -172,6 +172,8 @@ func (m *manager) handler() http.Handler {
 	mux.HandleFunc("POST /api/term", m.handleCreate)
 	mux.HandleFunc("GET /api/term", m.handleList)
 	mux.HandleFunc("GET /api/workspaces", m.handleWorkspaces)
+	mux.HandleFunc("GET /api/workspaces/open", m.handleOpenWorkspaces)
+	mux.HandleFunc("POST /api/workspaces/close", m.handleCloseWorkspace)
 	mux.HandleFunc("GET /api/dirs", m.handleListDirs)
 	mux.HandleFunc("POST /api/dirs", m.handleCreateDir)
 	mux.HandleFunc("POST /api/term/{id}/close", m.handleClose)

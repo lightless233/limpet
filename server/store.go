@@ -51,6 +51,10 @@ CREATE TABLE session_order (
 CREATE TABLE store_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
+);`, `
+CREATE TABLE open_workspaces (
+  workspace_key TEXT PRIMARY KEY,
+  updated_at INTEGER NOT NULL
 );`}
 
 const currentSchemaVersion = len(schemaMigrations)
@@ -143,10 +147,10 @@ func openStore(path string) (_ *store, err error) {
 	}
 	var tables int
 	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
-		('sessions','settings','workspace_order','session_order','store_meta')`).Scan(&tables); err != nil {
+		('sessions','settings','workspace_order','session_order','store_meta','open_workspaces')`).Scan(&tables); err != nil {
 		return nil, fmt.Errorf("检查存储表: %w", err)
 	}
-	if tables != 5 {
+	if tables != 6 {
 		return nil, errors.New("数据库缺少核心存储表")
 	}
 	if err := migrateLegacy(ctx, conn, filepath.Dir(path)); err != nil {
@@ -543,4 +547,66 @@ func readMigratedValue[T any](ctx context.Context, path string, busy time.Durati
 	}
 	value, err = query(ctx, tx)
 	return value, true, err
+}
+
+func (s *store) loadOpenWorkspaces() (map[string]time.Time, error) {
+	rows, err := s.db.Query("SELECT workspace_key,updated_at FROM open_workspaces")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	workspaces := make(map[string]time.Time)
+	for rows.Next() {
+		var key string
+		var updated int64
+		if err := rows.Scan(&key, &updated); err != nil {
+			return nil, err
+		}
+		workspaces[key] = time.Unix(0, updated).UTC()
+	}
+	return workspaces, rows.Err()
+}
+
+func (s *store) registerSession(id string, reg regEntry, writeSession bool, key string, updated time.Time) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if writeSession {
+		if err := upsertSession(tx, id, reg); err != nil {
+			return err
+		}
+	}
+	if !updated.IsZero() {
+		nanos, err := timeNanos(updated)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO open_workspaces(workspace_key,updated_at) VALUES (?,?)
+			ON CONFLICT(workspace_key) DO UPDATE SET updated_at=max(updated_at,excluded.updated_at)`, key, nanos); err != nil {
+			return fmt.Errorf("登记工作区 %q: %w", key, err)
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *store) removeWorkspace(key string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if key != tempWorkspaceKey {
+		if _, err := tx.Exec("DELETE FROM open_workspaces WHERE workspace_key=?", key); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM workspace_order WHERE workspace_key=?", key); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec("DELETE FROM session_order WHERE workspace_key=?", key); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

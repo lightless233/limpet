@@ -64,7 +64,9 @@ type manager struct {
 	sessions            map[string]*workerHandle
 	creating            map[string]struct{} // worker 就绪前预占的名称
 	pendingIDs          map[string]struct{} // Web create owns admission until it completes
-	workersDir          string              // socket 与 worker 日志的所在目录（0700）
+	pendingWorkspaces   map[string]string
+	openWorkspaces      map[string]time.Time
+	workersDir          string // socket 与 worker 日志的所在目录（0700）
 	store               *store
 	registry            map[string]regEntry
 	pendingRegistrySync map[string]struct{}
@@ -95,6 +97,7 @@ func newManager(launch launchMode) (_ *manager, err error) {
 		sessions:            map[string]*workerHandle{},
 		creating:            map[string]struct{}{},
 		pendingIDs:          map[string]struct{}{},
+		pendingWorkspaces:   map[string]string{},
 		workersDir:          filepath.Join(base, "workers"),
 		pendingRegistrySync: make(map[string]struct{}),
 		exePath:             exe,
@@ -127,6 +130,10 @@ func newManager(launch launchMode) (_ *manager, err error) {
 	m.order, err = m.store.loadOrder()
 	if err != nil {
 		return nil, fmt.Errorf("读取会话排序 %s: %w", m.store.path, err)
+	}
+	m.openWorkspaces, err = m.store.loadOpenWorkspaces()
+	if err != nil {
+		return nil, fmt.Errorf("读取常驻工作区 %s: %w", m.store.path, err)
 	}
 	m.recoverWorkers()
 	return m, nil
@@ -201,6 +208,7 @@ func (m *manager) scanWorkers(recovering bool) (map[string]bool, error) {
 		return nil, err
 	}
 	present := make(map[string]bool)
+	var scanErr error
 	for _, e := range entries {
 		id, ok := strings.CutSuffix(e.Name(), ".sock")
 		if !ok || !uuidRe.MatchString(id) || e.Type()&os.ModeSocket == 0 {
@@ -224,9 +232,11 @@ func (m *manager) scanWorkers(recovering bool) (map[string]bool, error) {
 		_, err := m.discover(id, "", recovering)
 		if staleSocket(err) {
 			delete(present, id)
+		} else if err != nil && !recovering && !errors.Is(err, errNotFound) {
+			scanErr = errors.Join(scanErr, fmt.Errorf("发现 worker %s: %w", id, err))
 		}
 	}
-	return present, nil
+	return present, scanErr
 }
 
 func (m *manager) discover(id, name string, recovering bool) (*workerHandle, error) {
@@ -310,17 +320,8 @@ func (m *manager) discover(id, name string, recovering bool) (*workerHandle, err
 			reg.Cmd = ack.Cmd
 		}
 	}
-	if !registered || m.registry[id] != reg {
-		previous := m.registry[id]
-		m.registry[id] = reg
-		if err := upsertSession(m.store.db, id, m.registry[id]); err != nil {
-			if registered {
-				m.registry[id] = previous
-			} else {
-				delete(m.registry, id)
-			}
-			return nil, fmt.Errorf("登记会话失败 (%s): %w", m.store.path, err)
-		}
+	if err := m.registerSessionLocked(id, reg); err != nil {
+		return nil, err
 	}
 	h := &workerHandle{
 		uuid: id, name: reg.Name, createdAt: reg.CreatedAt,
@@ -360,6 +361,10 @@ func (m *manager) get(id string) *workerHandle {
 func (m *manager) create(name string, config *webLaunchConfig, autoName bool) (*workerHandle, error) {
 	id := newID()
 	home, _ := os.UserHomeDir()
+	key, err := normalizeWorkspaceKey(config.Cwd, home)
+	if err != nil {
+		return nil, err
+	}
 	if name == "" {
 		name = id
 		if autoName {
@@ -396,11 +401,13 @@ func (m *manager) create(name string, config *webLaunchConfig, autoName bool) (*
 	}
 	m.creating[name] = struct{}{}
 	m.pendingIDs[id] = struct{}{}
+	m.pendingWorkspaces[id] = key
 	m.mu.Unlock()
 	releasePending := true
 	defer func() {
 		m.mu.Lock()
 		delete(m.creating, name)
+		delete(m.pendingWorkspaces, id)
 		if releasePending {
 			delete(m.pendingIDs, id)
 		}
@@ -466,17 +473,17 @@ func (m *manager) create(name string, config *webLaunchConfig, autoName bool) (*
 		socketPath: sockPath, logPath: logPath, attached: readyAck.Busy,
 	}
 	m.mu.Lock()
-	m.registry[id] = regEntry{Name: name, CreatedAt: h.createdAt, Cwd: config.Cwd, Cmd: config.Cmd}
-	if err := upsertSession(m.store.db, id, m.registry[id]); err != nil {
-		delete(m.registry, id)
+	reg := regEntry{Name: name, CreatedAt: h.createdAt, Cwd: config.Cwd, Cmd: config.Cmd}
+	if err := m.registerSessionLocked(id, reg); err != nil {
 		m.mu.Unlock()
 		if stopErr := stopWorkerAndWait(sockPath, id); stopErr != nil {
 			err = errors.Join(err, stopErr, abortWorker())
 		}
-		return nil, fmt.Errorf("登记会话失败 (%s): %w", m.store.path, err)
+		return nil, err
 	}
 	m.sessions[id] = h
 	delete(m.pendingIDs, id)
+	delete(m.pendingWorkspaces, id)
 	m.applyStatus(h, readyAck.statusSnapshot)
 	m.mu.Unlock()
 	m.reconcileWorker(h)
@@ -690,6 +697,15 @@ func (m *manager) reconcileWorker(h *workerHandle) {
 	case ack.readyFor(h.uuid):
 		m.mu.Lock()
 		if m.sessions[h.uuid] == h {
+			if reg := m.registry[h.uuid]; reg.Cwd == "" && ack.Cwd != "" {
+				reg.Cwd = ack.Cwd
+				if reg.Cmd == "" {
+					reg.Cmd = ack.Cmd
+				}
+				if err := m.registerSessionLocked(h.uuid, reg); err != nil {
+					log.Print(err)
+				}
+			}
 			h.attached = ack.Busy
 			m.applyStatus(h, ack.statusSnapshot)
 		}
@@ -741,7 +757,7 @@ func (m *manager) list() []map[string]any {
 			"id": item.ID, "name": item.Name, "created": item.Created, "attached": item.Attached,
 		}
 		if item.Cwd != "" {
-			row["cwd"] = displayCwd(item.Cwd, home)
+			row["cwd"] = displayCwd(filepath.Clean(item.Cwd), home)
 		}
 		if item.Cmd != "" {
 			row["cmd"] = filepath.Base(item.Cmd)
