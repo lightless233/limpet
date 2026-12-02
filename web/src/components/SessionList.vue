@@ -601,7 +601,6 @@ function copyLabel(button: HTMLButtonElement | null) {
   return copyFeedback.value?.button === button && copyFeedback.value.text || '复制'
 }
 
-const copyWorkspaceButton = useTemplateRef<HTMLButtonElement>('copyWorkspaceButton')
 const copyDirButton = useTemplateRef<HTMLButtonElement>('copyDirButton')
 const copyIdButton = useTemplateRef<HTMLButtonElement>('copyIdButton')
 onBeforeUnmount(() => clearTimeout(copyTimer))
@@ -1045,12 +1044,12 @@ function fmtTime(iso: string) {
               :aria-expanded="!collapsed.has(group.key)" :aria-controls="workspaceListId + '-' + index"
               @click="setCollapsed(group.key, !collapsed.has(group.key))">
               <AppIcon name="down" :size="14" class="shrink-0 text-[var(--limpet-subtle)] motion-safe:transition-transform" :class="{ '-rotate-90': collapsed.has(group.key) }" />
-              <bdi class="min-w-0 flex-1 truncate" dir="ltr">{{ group.title }}</bdi>
+              <bdi class="min-w-0 flex-1 truncate" dir="ltr" :title="group.key || '~'">{{ group.title }}</bdi>
               <span v-if="collapsed.has(group.key)" class="workspace-count shrink-0 tabular-nums text-[var(--limpet-subtle)]"
                 aria-hidden="true">{{ group.items.length }}</span>
             </button>
           </h2>
-          <div class="workspace-actions flex shrink-0 items-center gap-0.5">
+          <div class="workspace-actions flex shrink-0 items-center">
             <button type="button" class="icon-btn-inline row-action-trigger workspace-menu-trigger"
               :aria-label="`在此工作区新建：${group.title}`" :popovertarget="actionMenuId"
               :aria-expanded="menuTarget?.groupKey === group.key && !menuTarget.sessionId"
@@ -1058,16 +1057,6 @@ function fmtTime(iso: string) {
               @click="toggleActionMenu($event, group.key)">
               <AppIcon v-if="creating.has(group.key)" name="activity" :size="14" class="motion-safe:animate-spin" />
               <AppIcon v-else name="add" :size="14" />
-            </button>
-            <button type="button" class="icon-btn-inline row-action-trigger pointer-coarse:hidden"
-              :data-workspace-path="group.key" :aria-label="`复制工作区路径：${group.title}`"
-              :title="'复制路径：' + (group.key || '~')" @click="copyText($event, group.key || '~')">
-              <template v-if="copyFeedback?.button.dataset.workspacePath === group.key && copyFeedback.text">
-                <AppIcon :name="copyFeedback.text === '已复制' ? 'check' : 'alert'" :size="14"
-                  :class="copyFeedback.text === '已复制' ? 'text-[var(--limpet-done)]' : 'text-[var(--limpet-danger)]'" />
-              </template>
-              <AppIcon v-else name="copy" :size="14" />
-              <span class="sr-only" aria-live="polite">{{ copyFeedback?.button.dataset.workspacePath === group.key ? copyFeedback.text : '' }}</span>
             </button>
           </div>
         </div>
@@ -1130,7 +1119,6 @@ function fmtTime(iso: string) {
     </footer>
 
     <div :id="actionMenuId" ref="actionMenu" popover="auto" class="action-popover"
-      :class="{ 'workspace-popover': menuGroup && !menuTarget?.sessionId }"
       @beforetoggle="onMenuBeforeToggle" @toggle="onMenuToggle">
       <div v-if="menuSession" :key="menuSession.id" class="grid">
         <button type="button" class="action-item" @click="selectSessionAction('rename')">
@@ -1145,16 +1133,6 @@ function fmtTime(iso: string) {
         </button>
       </div>
       <div v-else-if="menuGroup && !menuTarget?.sessionId" :key="menuGroup.key" class="grid">
-        <div class="action-menu-heading px-2 py-1">
-          <div class="text-[var(--limpet-muted)]">在此工作区新建</div>
-          <div class="flex min-w-0 items-center gap-1">
-            <bdi dir="ltr" class="min-w-0 flex-1 wrap-anywhere text-[var(--limpet-subtle)] [font-family:var(--limpet-mono)]">{{ menuGroup.key || '~' }}</bdi>
-            <button ref="copyWorkspaceButton" type="button" class="icon-btn hidden pointer-coarse:inline-flex" aria-label="复制工作区路径"
-              @click="copyText($event, menuGroup.key || '~')">
-              <AppIcon name="copy" :size="14" /> <span aria-live="polite">{{ copyLabel(copyWorkspaceButton) }}</span>
-            </button>
-          </div>
-        </div>
         <button v-for="preset in presets" :key="preset.id" type="button"
           class="action-item min-w-0" @click="selectPreset(preset.id, menuGroup.key)">
           <span class="shrink-0">{{ preset.label }}</span>
@@ -1192,7 +1170,7 @@ function fmtTime(iso: string) {
         </form>
 
         <div class="flex min-w-0 items-center gap-1.5">
-          <div class="flex min-w-0 flex-1 items-center gap-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-2 py-1">
+          <div class="dir-filter flex min-w-0 flex-1 items-center gap-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-2 py-1">
             <input v-model="dirFilter" type="search" autocomplete="off" spellcheck="false"
               aria-label="筛选当前目录" placeholder="筛选当前目录…"
               class="min-w-0 flex-1 bg-transparent text-xs"
@@ -1580,10 +1558,6 @@ function fmtTime(iso: string) {
 
 @media (width >= 64rem) {
   @container sidebar (width <= 244px) {
-    .session-groups { padding-inline: 6px; }
-    .workspace-items { padding-inline-start: 6px; }
-    .session-summary, .session-meta { gap: 4px; }
-    .session-meta { padding-inline-start: 10px; }
     .session-meta time {
       min-inline-size: 0;
       flex-shrink: 1;
@@ -1629,7 +1603,7 @@ function fmtTime(iso: string) {
   .session-menu-trigger { position: absolute; inset: 4px 6px auto auto; margin: 0; }
 
   .workspace-heading:is(:hover, :focus-within, :has(.workspace-menu-trigger:is([aria-expanded="true"], [aria-busy="true"]))) {
-    & > h2 { padding-inline-end: 48px; }
+    & > h2 { padding-inline-end: 26px; }
     & .workspace-count { display: none; }
     & .workspace-actions > button { opacity: 1; pointer-events: auto; }
   }
@@ -1712,8 +1686,6 @@ function fmtTime(iso: string) {
   overscroll-behavior: contain;
 }
 
-.workspace-popover { width: min(16rem, calc(100vw - 1rem)); }
-.action-menu-heading { font-size: var(--limpet-size-meta); }
 .action-divider { margin-block: 3px; border-color: var(--limpet-divider); }
 
 .action-item {
@@ -1770,6 +1742,11 @@ function fmtTime(iso: string) {
   .session-dialog input { font-size: 13px; }
 }
 .session-dialog input:focus-visible {
+  outline: 2px solid var(--limpet-accent);
+  outline-offset: -2px;
+}
+.dir-filter > input:focus-visible { outline: none; }
+.dir-filter:has(> input:focus-visible) {
   outline: 2px solid var(--limpet-accent);
   outline-offset: -2px;
 }
