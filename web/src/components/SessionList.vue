@@ -88,6 +88,7 @@ interface DragVisual {
 const drag = ref<DragVisual | null>(null)
 let dragCleanup: (() => void) | null = null
 let dragClickPointer: number | undefined
+const fineHoverPointer = window.matchMedia('(hover: hover) and (pointer: fine)')
 const coarsePointer = matchMedia('(pointer: coarse)')
 
 function clearDragClick(e: PointerEvent) {
@@ -112,7 +113,7 @@ function startDrag(e: PointerEvent, target: { kind: 'session'; groupKey: string;
   if (dragCleanup || !e.isPrimary || e.button !== 0) return
   const row = e.currentTarget as HTMLElement
   const pressed = e.target as Element
-  if (pressed.closest('.row-menu-trigger')) return
+  if (pressed.closest('.row-action-trigger')) return
   if ((coarsePointer.matches || e.pointerType === 'touch') && !pressed.closest('.drag-handle')) return
   const visual = reactive<DragVisual>(target.kind === 'session'
     ? { kind: 'session', groupKey: target.groupKey, id: target.id, index: -1, active: false }
@@ -287,9 +288,7 @@ const presets = [
 type Preset = typeof presets[number]['id']
 type CreatedSession = { id: string; name: string; cwd: string; cmd: string }
 const workspaceHistory = ref<string[]>([])
-const presetMenuId = useId()
 const workspaceListId = useId()
-const presetMenu = useTemplateRef<HTMLDivElement>('presetMenu')
 const actionMenuId = useId()
 const actionMenu = useTemplateRef<HTMLDivElement>('actionMenu')
 type MenuTarget = { groupKey: string; sessionId?: string; trigger: HTMLButtonElement }
@@ -316,7 +315,11 @@ function closeActionMenu(restoreFocus?: boolean) {
   menuTarget.value = undefined
   const el = actionMenu.value
   if (el?.matches(':popover-open')) el.hidePopover()
-  if (restore) restoreActionFocus(target.trigger)
+  if (restore) void nextTick(() => {
+    if (!menuTarget.value && !action.value && !document.querySelector('dialog[open], [popover]:not([role="tooltip"]):popover-open')) {
+      restoreActionFocus(target.trigger)
+    }
+  })
 }
 
 function onMenuBeforeToggle(event: ToggleEvent) {
@@ -328,16 +331,21 @@ function onMenuToggle() {
   if (!actionMenu.value?.matches(':popover-open')) closeActionMenu()
 }
 
-async function toggleActionMenu(event: MouseEvent, groupKey: string, sessionId?: string) {
+function openSessionContextMenu(event: MouseEvent, groupKey: string, sessionId: string) {
+  if (!fineHoverPointer.matches || authExpired.value || closing.value.has(sessionId)) return
+  const trigger = (event.currentTarget as HTMLElement).querySelector<HTMLButtonElement>('.session-menu-trigger')
+  if (trigger) void toggleActionMenu(event, groupKey, sessionId, trigger, { x: event.clientX, y: event.clientY })
+}
+
+async function toggleActionMenu(event: MouseEvent, groupKey: string, sessionId?: string,
+  trigger = event.currentTarget as HTMLButtonElement, point?: { x: number; y: number }) {
   event.preventDefault()
-  const trigger = event.currentTarget as HTMLButtonElement
   const el = actionMenu.value!
-  const open = el.matches(':popover-open')
-  if (open && menuTarget.value?.trigger === trigger) {
+  if (!point && el.matches(':popover-open') && menuTarget.value?.trigger === trigger) {
     closeActionMenu(true)
     return
   }
-  const focusItem = event.detail === 0 || el.contains(document.activeElement)
+  const focusItem = (!point && event.detail === 0) || el.contains(document.activeElement)
   const target = { groupKey, sessionId, trigger }
   returnMenuFocus = false
   menuTarget.value = target
@@ -346,16 +354,19 @@ async function toggleActionMenu(event: MouseEvent, groupKey: string, sessionId?:
   if (menuTarget.value !== target) return
   if (!el.matches(':popover-open')) el.showPopover({ source: trigger })
   const anchor = trigger.getBoundingClientRect()
-  const bounds = el.getBoundingClientRect()
+  const width = el.offsetWidth
+  const height = el.offsetHeight
   const margin = 8
   const gap = 4
-  const below = anchor.bottom + gap
-  const above = anchor.top - bounds.height - gap
-  const maxTop = window.innerHeight - bounds.height - margin
-  const top = below > maxTop && anchor.top > window.innerHeight - anchor.bottom ? above : below
-  const right = anchor.right + gap
-  const maxLeft = window.innerWidth - bounds.width - margin
-  const left = right <= maxLeft ? right : anchor.right - bounds.width
+  const bottom = point?.y ?? anchor.bottom
+  const topEdge = point?.y ?? anchor.top
+  const below = bottom + gap
+  const above = topEdge - height - gap
+  const maxTop = window.innerHeight - height - margin
+  const top = below > maxTop && topEdge > window.innerHeight - bottom ? above : below
+  const right = (point?.x ?? anchor.right) + gap
+  const maxLeft = window.innerWidth - width - margin
+  const left = right <= maxLeft ? right : (point?.x ?? anchor.right) - width
   el.style.top = `${Math.max(margin, Math.min(top, maxTop))}px`
   el.style.left = `${Math.max(margin, Math.min(left, maxLeft))}px`
   if (focusItem) el.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true })
@@ -410,12 +421,7 @@ function openCreated(created: CreatedSession) {
   void refresh({ silent: true })
 }
 
-async function selectPreset(preset: Preset, cwd?: string) {
-  if (cwd === undefined) {
-    presetMenu.value?.hidePopover()
-    openCreate(preset)
-    return
-  }
+async function selectPreset(preset: Preset, cwd: string) {
   closeActionMenu()
   if (creating.value.has(cwd) || authExpired.value) return
   creating.value.add(cwd)
@@ -557,7 +563,7 @@ let copyTimer = 0
 
 async function copyText(event: MouseEvent, value: string) {
   const button = event.currentTarget as HTMLButtonElement
-  const container = button.closest<HTMLElement>('dialog[open], [popover]:popover-open')!
+  const container = button.closest<HTMLElement>('dialog[open], [popover]:popover-open') ?? document.body
   const feedback = { button, text: '' }
   clearTimeout(copyTimer)
   copyFeedback.value = feedback
@@ -568,7 +574,8 @@ async function copyText(event: MouseEvent, value: string) {
       copied = true
     }
   } catch { /* Use the focused overlay for the legacy copy command below. */ }
-  if (!copied && button.isConnected && container.matches('dialog[open], :popover-open')) {
+  if (!copied && copyFeedback.value === feedback && button.isConnected &&
+    (container === document.body || container.matches('dialog[open], :popover-open'))) {
     const previousFocus = document.activeElement as HTMLElement | null
     const input = document.createElement('textarea')
     input.value = value
@@ -785,10 +792,17 @@ async function openAction(next: Action, trigger?: HTMLButtonElement) {
   if (toRaw(action.value) === next && !dialog.value?.open) dialog.value?.showModal()
 }
 
-async function openCreate(preset: Preset = 'shell') {
-  const next: Action = { mode: 'create', name: '', cwd: '', preset }
+function openWorkspaceCreate() {
+  const target = menuTarget.value
+  if (!target) return
+  closeActionMenu()
+  void openCreate('shell', target.groupKey, target.trigger)
+}
+
+async function openCreate(preset: Preset = 'shell', cwd = '', trigger?: HTMLButtonElement) {
+  const next: Action = { mode: 'create', name: '', cwd, preset }
   workspaceHistory.value = []
-  await openAction(next)
+  await openAction(next, trigger)
   if (toRaw(action.value) !== next) return
   try {
     const res = await request('/api/workspaces')
@@ -914,37 +928,37 @@ function fmtTime(iso: string) {
     class="session-list min-h-0 min-w-0 flex-col bg-[var(--limpet-surface)] lg:border-r lg:border-[var(--limpet-line)]">
     <template v-if="isRail">
       <header class="rail-tools border-b border-[var(--limpet-line)]">
-        <button ref="expandSidebar" class="control rail-button" aria-label="展开侧边栏" title="展开侧边栏" @click="toggleSidebar">
-          <AppIcon name="panelOpen" />
+        <button ref="expandSidebar" class="icon-btn rail-tool" aria-label="展开侧边栏" title="展开侧边栏" @click="toggleSidebar">
+          <AppIcon name="panelOpen" :size="18" />
         </button>
-        <button v-if="!authExpired" class="control rail-button" aria-label="新建会话" title="新建会话" @click="openCreate()">
-          <AppIcon name="add" />
+        <button v-if="!authExpired" class="icon-btn rail-tool" aria-label="新建会话" title="新建会话" @click="openCreate()">
+          <AppIcon name="add" :size="18" />
         </button>
       </header>
       <div class="rail-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain py-2" @scroll.passive="hideTip">
-        <button v-if="authExpired" class="control rail-button text-[var(--limpet-danger)]" aria-label="刷新页面"
+        <button v-if="authExpired" class="control mx-auto text-[var(--limpet-danger)]" aria-label="刷新页面"
           title="登录已失效，点击刷新页面" @click="reloadPage">
-          <AppIcon name="alert" />
+          <AppIcon name="alert" :size="18" />
         </button>
         <template v-else>
-          <button v-if="railError" class="control rail-button mb-2 text-[var(--limpet-danger)]" aria-label="展开侧边栏查看错误"
+          <button v-if="railError" class="icon-btn rail-tool mb-2 text-[var(--limpet-danger)]" aria-label="展开侧边栏查看错误"
             :title="railError" @click="toggleSidebar">
-            <AppIcon name="alert" />
+            <AppIcon name="alert" :size="18" />
           </button>
           <section v-for="group in railWorkspaces" :key="group.key" :aria-label="group.title" class="rail-group">
-            <button v-if="collapsed.has(group.key)" type="button" class="control rail-button rail-folder"
+            <button v-if="collapsed.has(group.key)" type="button" class="rail-folder"
               :aria-label="`${group.title}，${group.items.length} 个会话`"
               :aria-describedby="tip?.kind === 'workspace' && tip.group.key === group.key ? railTipId : undefined"
               :data-session-status="aggregateSidebarStatus(group.items.map(rowStatus))"
               @pointerenter="showTip($event, { kind: 'workspace', group })" @pointerleave="scheduleHideTip"
               @focus="showTip($event, { kind: 'workspace', group })" @blur="scheduleHideTip"
               @click="openRailWorkspace($event, group)">
-              <AppIcon name="folder" />
+              <AppIcon name="folder" :size="18" />
               <span class="rail-count" aria-hidden="true">{{ group.items.length }}</span>
               <span class="rail-indicator rail-group-status" aria-hidden="true"></span>
             </button>
             <template v-else>
-              <button v-for="s in group.items" :key="s.id" type="button" class="control rail-button rail-session command-badge border"
+              <button v-for="s in group.items" :key="s.id" type="button" class="rail-session command-badge"
                 :aria-label="`${s.name}，${railSessionStatus(s)}`"
                 :aria-describedby="tip?.kind === 'session' && tip.session.id === s.id ? railTipId : undefined"
                 :aria-current="activeId === s.id ? 'true' : undefined" :disabled="closing.has(s.id)"
@@ -964,42 +978,37 @@ function fmtTime(iso: string) {
         </template>
       </div>
       <footer v-if="!authExpired" class="rail-tools border-t border-[var(--limpet-line)]">
-        <button class="control rail-button" aria-label="刷新列表" title="刷新列表" :disabled="refreshing" @click="refresh()">
-          <AppIcon name="refresh" :class="{ 'motion-safe:animate-spin': refreshing }" />
+        <button class="icon-btn rail-tool" aria-label="刷新列表" title="刷新列表" :disabled="refreshing" @click="refresh()">
+          <AppIcon name="refresh" :size="18" :class="{ 'motion-safe:animate-spin': refreshing }" />
         </button>
-        <button class="control rail-button" :aria-label="themeToggleLabel" :title="themeToggleLabel" @click="toggleTheme">
-          <AppIcon :name="resolvedTheme === 'dark' ? 'sun' : 'moon'" />
+        <button class="icon-btn rail-tool" :aria-label="themeToggleLabel" :title="themeToggleLabel" @click="toggleTheme">
+          <AppIcon :size="18" :name="resolvedTheme === 'dark' ? 'sun' : 'moon'" />
         </button>
       </footer>
     </template>
 
-    <header v-else class="flex min-h-[44px] shrink-0 items-center justify-between gap-2 px-3 py-1">
-      <h1 class="flex shrink-0 items-center gap-1.5 text-base font-semibold tracking-tight">
-        <AppIcon name="terminal" class="text-[var(--limpet-accent)]" /> Limpet
+    <header v-else class="flex min-h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--limpet-line)] px-3 py-0.5">
+      <h1 class="flex shrink-0 items-center gap-1.5 text-[length:var(--limpet-size-title)] font-semibold tracking-tight">
+        <AppIcon name="terminal" :size="18" class="text-[var(--limpet-accent)]" /> Limpet
       </h1>
-      <button ref="collapseSidebar" type="button" class="control sidebar-ghost sidebar-collapse hidden motion-safe:transition-opacity lg:inline-flex"
+      <button ref="collapseSidebar" type="button" class="icon-btn sidebar-collapse hidden motion-safe:transition-opacity lg:inline-flex"
         aria-label="收起侧边栏" title="收起侧边栏" @click="toggleSidebar">
         <AppIcon name="panelClose" />
       </button>
     </header>
 
-    <div v-if="!isRail && !authExpired"
-      class="mx-3 mb-1 flex shrink-0 divide-x divide-[var(--limpet-line)] rounded-lg border border-[var(--limpet-line)] bg-[var(--limpet-control)]">
-      <button ref="createButton" type="button" class="control min-w-0 flex-1 justify-start rounded-e-none px-2.5 text-sm whitespace-nowrap"
-        @click="openCreate()">
-        <AppIcon name="add" /> 新建会话
-      </button>
-      <button type="button" class="control shrink-0 rounded-s-none" aria-label="更多新建选项" :popovertarget="presetMenuId">
-        <AppIcon name="down" class="size-4" />
-      </button>
-    </div>
+    <button v-if="!isRail && !authExpired" ref="createButton" type="button"
+      class="sidebar-create mx-3 mt-2.5 mb-1 flex shrink-0 items-center gap-1.5 whitespace-nowrap"
+      @click="openCreate()">
+      <AppIcon name="add" /> 新建会话
+    </button>
 
     <div v-if="!isRail && authExpired" class="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3">
       <p role="alert" class="text-sm text-[var(--limpet-danger)]">登录已失效</p>
       <button class="control text-sm" @click="reloadPage">刷新页面</button>
     </div>
 
-    <div v-else-if="!isRail" class="session-groups min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-2 py-2" @scroll.passive="closeActionMenu()">
+    <div v-else-if="!isRail" class="session-groups min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-3 py-2" @scroll.passive="closeActionMenu()">
       <p v-if="createError" role="alert" class="wrap-anywhere p-2 text-sm text-[var(--limpet-danger)]">{{ createError }}</p>
       <p v-if="closeError" role="alert" class="wrap-anywhere p-2 text-sm text-[var(--limpet-danger)]">{{ closeError }}</p>
       <p v-if="loadError" role="alert" class="p-2 text-sm text-[var(--limpet-danger)]">
@@ -1012,7 +1021,7 @@ function fmtTime(iso: string) {
 
       <div v-if="orderDirty" class="order-restore mx-1 mb-1 flex items-center gap-2 rounded-md px-2 py-1 text-xs">
         <span class="min-w-0 flex-1 truncate text-[var(--limpet-muted)]">已自定义排序</span>
-        <button type="button" class="control shrink-0 text-xs" :disabled="restoring" @click="resetToTimeOrder">
+        <button type="button" class="shrink-0 text-[11.5px] text-[var(--limpet-muted)] hover:text-[var(--limpet-text)] disabled:opacity-50" :disabled="restoring" @click="resetToTimeOrder">
           恢复按时间排序
         </button>
       </div>
@@ -1025,37 +1034,48 @@ function fmtTime(iso: string) {
           'drag-target-before': workspaceBefore(group.key, index),
           'drag-target-after': workspaceAfter(group.key, index, workspaces.length),
         }">
-        <div class="workspace-heading flex min-w-0 items-center rounded-md"
+        <div class="workspace-heading relative flex min-w-0 items-center"
           @pointerdown="group.key !== TEMP_WORKSPACE_KEY && startDrag($event, { kind: 'workspace', key: group.key })">
           <span v-if="group.key !== TEMP_WORKSPACE_KEY" class="drag-handle" aria-hidden="true">
-            <AppIcon name="grip" />
+            <AppIcon name="grip" :size="14" />
           </span>
           <h2 class="min-w-0 flex-1">
-            <button type="button" class="workspace-toggle control w-full min-w-0 justify-start bg-transparent text-left text-[13px] font-medium"
+            <button type="button" class="workspace-toggle flex w-full min-w-0 items-center gap-1.5 text-left font-medium"
               :aria-expanded="!collapsed.has(group.key)" :aria-controls="workspaceListId + '-' + index"
               @click="setCollapsed(group.key, !collapsed.has(group.key))">
-              <AppIcon name="down" class="size-3 shrink-0 text-[var(--limpet-muted)] transition-transform duration-150" :class="{ '-rotate-90': collapsed.has(group.key) }" />
+              <AppIcon name="down" :size="14" class="shrink-0 text-[var(--limpet-subtle)] motion-safe:transition-transform" :class="{ '-rotate-90': collapsed.has(group.key) }" />
               <bdi class="min-w-0 flex-1 truncate" dir="ltr">{{ group.title }}</bdi>
+              <span v-if="collapsed.has(group.key)" class="workspace-count shrink-0 tabular-nums text-[var(--limpet-subtle)]"
+                aria-hidden="true">{{ group.items.length }}</span>
             </button>
           </h2>
-          <div class="workspace-actions relative flex shrink-0 items-center">
-            <span v-if="collapsed.has(group.key)" class="workspace-count px-1 text-xs tabular-nums text-[var(--limpet-muted)]"
-              aria-hidden="true">{{ group.items.length }}</span>
-            <button type="button" class="control sidebar-ghost row-menu-trigger workspace-menu-trigger"
-              :aria-label="`工作区操作：${group.title}`" :popovertarget="actionMenuId"
+          <div class="workspace-actions flex shrink-0 items-center gap-0.5">
+            <button type="button" class="icon-btn-inline row-action-trigger workspace-menu-trigger"
+              :aria-label="`在此工作区新建：${group.title}`" :popovertarget="actionMenuId"
               :aria-expanded="menuTarget?.groupKey === group.key && !menuTarget.sessionId"
               :aria-busy="creating.has(group.key)" :disabled="creating.has(group.key)"
               @click="toggleActionMenu($event, group.key)">
-              <AppIcon v-if="creating.has(group.key)" name="refresh" class="motion-safe:animate-spin" />
-              <AppIcon v-else name="more" />
+              <AppIcon v-if="creating.has(group.key)" name="activity" :size="14" class="motion-safe:animate-spin" />
+              <AppIcon v-else name="add" :size="14" />
+            </button>
+            <button type="button" class="icon-btn-inline row-action-trigger pointer-coarse:hidden"
+              :data-workspace-path="group.key" :aria-label="`复制工作区路径：${group.title}`"
+              :title="'复制路径：' + (group.key || '~')" @click="copyText($event, group.key || '~')">
+              <template v-if="copyFeedback?.button.dataset.workspacePath === group.key && copyFeedback.text">
+                <AppIcon :name="copyFeedback.text === '已复制' ? 'check' : 'alert'" :size="14"
+                  :class="copyFeedback.text === '已复制' ? 'text-[var(--limpet-done)]' : 'text-[var(--limpet-danger)]'" />
+              </template>
+              <AppIcon v-else name="copy" :size="14" />
+              <span class="sr-only" aria-live="polite">{{ copyFeedback?.button.dataset.workspacePath === group.key ? copyFeedback.text : '' }}</span>
             </button>
           </div>
         </div>
         <ul v-show="!collapsed.has(group.key)" :id="workspaceListId + '-' + index" class="workspace-items grid min-w-0 gap-0.5 pl-2">
           <li v-for="(s, si) in group.items" :key="s.id" :data-session-id="s.id"
-            class="session-row flex min-w-0 items-center gap-0.5 rounded-md px-1"
+            class="session-row flex min-w-0 items-start rounded-md"
             :data-session-status="rowStatus(s)"
             @pointerdown="startDrag($event, { kind: 'session', groupKey: group.key, id: s.id })"
+            @contextmenu="openSessionContextMenu($event, group.key, s.id)"
             :class="{
               'session-row-active': activeId === s.id,
               'drag-dragging': isDraggingSession(group.key, s.id),
@@ -1067,83 +1087,79 @@ function fmtTime(iso: string) {
             <span v-else-if="s.status?.state === 'working' || s.status?.state === 'blocked'"
               class="row-effect" aria-hidden="true"></span>
             <span class="drag-handle" :data-disabled="closing.has(s.id) || undefined" aria-hidden="true">
-              <AppIcon name="grip" />
+              <AppIcon name="grip" :size="14" />
             </span>
             <button
-              class="session-entry grid min-h-10 min-w-0 flex-1 content-center gap-0.5 rounded-md px-1.5 py-1 text-left disabled:opacity-50"
+              class="session-entry grid min-w-0 flex-1 gap-0.5 rounded-md px-1.5 py-1 text-left disabled:opacity-50"
               :aria-current="activeId === s.id ? 'true' : undefined"
               :disabled="closing.has(s.id)"
               @click="emit('open', s.id, s.name)"
             >
               <span class="session-summary flex min-w-0 items-center gap-2">
-                <span class="size-1.5 shrink-0 rounded-full"
-                  :class="rowStatus(s) ? 'bg-[var(--limpet-status-color)]' :
-                    s.attached ? 'bg-[var(--limpet-accent)]' : 'bg-[var(--limpet-muted)]'"
+                <span class="session-connection size-1.5 shrink-0 rounded-full"
+                  :data-attached="s.attached || undefined"
                   :title="rowStatus(s) ? undefined : s.attached ? '使用中' : '空闲'"></span>
-                <span class="min-w-0 flex-1 truncate text-sm font-medium">{{ s.name }}</span>
+                <span class="session-name min-w-0 flex-1 truncate font-medium">{{ s.name }}</span>
                 <SessionStatus v-if="s.status && rowStatus(s)" :status="s.status" :new-completion="completions.get(s.id)" />
               </span>
-              <span class="session-meta flex min-w-0 items-center gap-1.5 pl-3.5 text-xs text-[var(--limpet-muted)]">
-                <span v-if="s.harness || s.cmd" :data-command="s.harness || s.cmd" class="command-badge min-w-0 max-w-[6rem] truncate rounded border px-1.5 font-medium [font-family:var(--limpet-mono)]">{{ s.harness || s.cmd }}</span>
+              <span class="session-meta flex min-w-0 items-center gap-1.5 pl-3.5">
+                <span v-if="s.harness || s.cmd" :data-command="s.harness || s.cmd" class="command-badge min-w-0 max-w-[6rem] truncate font-medium [font-family:var(--limpet-mono)]">{{ s.harness || s.cmd }}</span>
                 <time :datetime="s.created" class="shrink-0">{{ fmtTime(s.created) }}</time>
               </span>
             </button>
-            <button type="button" class="control sidebar-ghost row-menu-trigger session-menu-trigger shrink-0"
+            <button type="button" class="icon-btn-inline row-action-trigger session-menu-trigger"
               :aria-label="`会话操作：${s.name}`" :aria-expanded="menuTarget?.sessionId === s.id"
               :popovertarget="actionMenuId" :disabled="closing.has(s.id)" @click="toggleActionMenu($event, group.key, s.id)">
-              <AppIcon name="more" />
+              <AppIcon name="more" :size="14" />
             </button>
           </li>
         </ul>
       </section>
     </div>
 
-    <footer v-if="!isRail && !authExpired" class="sidebar-footer flex shrink-0 items-center justify-between gap-1 border-t border-[var(--limpet-line)] px-3 py-1.5 text-sm">
-      <button type="button" class="control sidebar-ghost" aria-label="刷新列表" :disabled="refreshing" @click="refresh()">
-        <AppIcon name="refresh" :class="{ 'motion-safe:animate-spin': refreshing }" /> 刷新
+    <footer v-if="!isRail && !authExpired" class="sidebar-footer flex shrink-0 items-center justify-between gap-1 border-t border-[var(--limpet-line)] px-3 py-1.5">
+      <button type="button" class="icon-btn -ms-1.5" aria-label="刷新列表" :disabled="refreshing" @click="refresh()">
+        <AppIcon name="refresh" :size="14" :class="{ 'motion-safe:animate-spin': refreshing }" /> 刷新
       </button>
-      <button type="button" class="control sidebar-ghost" :aria-label="themeToggleLabel" @click="toggleTheme">
-        <AppIcon :name="resolvedTheme === 'dark' ? 'sun' : 'moon'" /> {{ resolvedTheme === 'dark' ? '浅色' : '深色' }}
+      <button type="button" class="icon-btn -me-1.5 flex-row-reverse" :aria-label="themeToggleLabel" @click="toggleTheme">
+        <AppIcon :name="resolvedTheme === 'dark' ? 'sun' : 'moon'" :size="14" /> {{ resolvedTheme === 'dark' ? '浅色' : '深色' }}
       </button>
     </footer>
 
-    <div v-if="!isRail && !authExpired" :id="presetMenuId" ref="presetMenu" popover="auto" class="preset-popover">
-      <div role="group" aria-label="启动预设" class="grid gap-1">
-        <button v-for="preset in presets" :key="preset.id" type="button"
-          class="control min-w-0 justify-start px-3 text-left text-sm" @click="selectPreset(preset.id)">
-          <span class="shrink-0">{{ preset.label }}</span>
-          <span v-if="preset.flag" class="min-w-0 wrap-anywhere text-xs text-[var(--limpet-muted)] [font-family:var(--limpet-mono)]">{{ preset.flag }}</span>
-        </button>
-      </div>
-    </div>
-
     <div :id="actionMenuId" ref="actionMenu" popover="auto" class="action-popover"
+      :class="{ 'workspace-popover': menuGroup && !menuTarget?.sessionId }"
       @beforetoggle="onMenuBeforeToggle" @toggle="onMenuToggle">
-      <div v-if="menuSession" :key="menuSession.id" class="grid gap-1">
-        <button type="button" class="control sidebar-ghost action-item justify-start text-sm" @click="selectSessionAction('rename')">
-          <AppIcon name="edit" /> 重命名
+      <div v-if="menuSession" :key="menuSession.id" class="grid">
+        <button type="button" class="action-item" @click="selectSessionAction('rename')">
+          <AppIcon name="edit" :size="14" /> 重命名
         </button>
-        <button type="button" class="control sidebar-ghost action-item justify-start text-sm" @click="selectSessionAction('details')">
-          <AppIcon name="info" /> 会话详情
+        <button type="button" class="action-item" @click="selectSessionAction('details')">
+          <AppIcon name="info" :size="14" /> 会话详情
         </button>
-        <hr class="border-[var(--limpet-line)]" />
-        <button type="button" class="control sidebar-ghost action-danger justify-start text-sm" @click="selectSessionAction('close')">
-          <AppIcon name="close" /> 关闭会话
+        <hr class="action-divider" />
+        <button type="button" class="action-item action-danger" @click="selectSessionAction('close')">
+          <AppIcon name="close" :size="14" /> 关闭会话
         </button>
       </div>
-      <div v-else-if="menuGroup && !menuTarget?.sessionId" :key="menuGroup.key" class="grid gap-1">
-        <div class="flex min-w-0 items-start gap-1 px-1 py-1">
-          <bdi dir="ltr" class="min-w-0 flex-1 wrap-anywhere py-1.5 text-xs [font-family:var(--limpet-mono)]">{{ menuGroup.key || '~' }}</bdi>
-          <button ref="copyWorkspaceButton" type="button" class="control sidebar-ghost shrink-0 text-xs" aria-label="复制工作区路径"
-            @click="copyText($event, menuGroup.key || '~')">
-            <AppIcon name="copy" class="size-4" /> <span aria-live="polite">{{ copyLabel(copyWorkspaceButton) }}</span>
-          </button>
+      <div v-else-if="menuGroup && !menuTarget?.sessionId" :key="menuGroup.key" class="grid">
+        <div class="action-menu-heading px-2 py-1">
+          <div class="text-[var(--limpet-muted)]">在此工作区新建</div>
+          <div class="flex min-w-0 items-center gap-1">
+            <bdi dir="ltr" class="min-w-0 flex-1 wrap-anywhere text-[var(--limpet-subtle)] [font-family:var(--limpet-mono)]">{{ menuGroup.key || '~' }}</bdi>
+            <button ref="copyWorkspaceButton" type="button" class="icon-btn hidden pointer-coarse:inline-flex" aria-label="复制工作区路径"
+              @click="copyText($event, menuGroup.key || '~')">
+              <AppIcon name="copy" :size="14" /> <span aria-live="polite">{{ copyLabel(copyWorkspaceButton) }}</span>
+            </button>
+          </div>
         </div>
-        <hr class="border-[var(--limpet-line)]" />
         <button v-for="preset in presets" :key="preset.id" type="button"
-          class="control sidebar-ghost action-item min-w-0 justify-start text-left text-sm" @click="selectPreset(preset.id, menuGroup.key)">
+          class="action-item min-w-0" @click="selectPreset(preset.id, menuGroup.key)">
           <span class="shrink-0">{{ preset.label }}</span>
-          <span v-if="preset.flag" class="min-w-0 wrap-anywhere text-xs text-[var(--limpet-muted)] [font-family:var(--limpet-mono)]">{{ preset.flag }}</span>
+          <span v-if="preset.flag" class="min-w-0 wrap-anywhere text-[length:var(--limpet-size-meta)] text-[var(--limpet-subtle)] [font-family:var(--limpet-mono)]">{{ preset.flag }}</span>
+        </button>
+        <hr class="action-divider" />
+        <button type="button" class="action-item" @click="openWorkspaceCreate">
+          <AppIcon name="add" :size="14" /> 自定义新建…
         </button>
       </div>
     </div>
@@ -1153,12 +1169,12 @@ function fmtTime(iso: string) {
       <div v-if="action?.mode === 'create' && dirOpen" class="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3">
         <div class="flex min-w-0 items-center justify-between gap-2">
           <div class="flex min-w-0 items-center gap-1.5">
-            <button type="button" class="control shrink-0" aria-label="返回新建会话" title="返回" @click="closeDirPicker">
+            <button type="button" class="icon-btn shrink-0" aria-label="返回新建会话" title="返回" @click="closeDirPicker">
               <AppIcon name="back" class="size-4" />
             </button>
-            <h2 id="session-action-title" class="truncate text-base font-semibold">选择文件夹</h2>
+            <h2 id="session-action-title" class="truncate font-semibold">选择文件夹</h2>
           </div>
-          <button type="button" class="control shrink-0 bg-transparent text-[var(--limpet-muted)] hover:text-[var(--limpet-text)]"
+          <button type="button" class="icon-btn shrink-0"
             aria-label="关闭窗口" title="关闭" @click="dialog?.close()">
             <AppIcon name="close" class="size-4" />
           </button>
@@ -1167,16 +1183,16 @@ function fmtTime(iso: string) {
         <form class="flex min-w-0 gap-1.5" @submit.prevent="jumpDir">
           <input ref="dirAddrInput" v-model="dirInput" autocomplete="off" spellcheck="false" enterkeyhint="go"
             aria-label="文件夹路径" placeholder="~"
-            class="min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-3 py-1.5 text-sm [font-family:var(--limpet-mono)] focus-visible:outline-[var(--limpet-accent)]"
+            class="min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-3 py-1.5 text-[length:var(--limpet-size-ui)] [font-family:var(--limpet-mono)] focus-visible:outline-[var(--limpet-accent)]"
             @keydown.enter="preventComposingSubmit" />
-          <button type="submit" class="control shrink-0 text-sm" :disabled="dirLoading">跳转</button>
+          <button type="submit" class="control shrink-0 text-[length:var(--limpet-size-ui)]" :disabled="dirLoading">跳转</button>
         </form>
 
         <div class="flex min-w-0 items-center gap-1.5">
           <div class="flex min-w-0 flex-1 items-center gap-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-2 py-1">
             <input v-model="dirFilter" type="search" autocomplete="off" spellcheck="false"
               aria-label="筛选当前目录" placeholder="筛选当前目录…"
-              class="min-w-0 flex-1 bg-transparent text-xs focus-visible:outline-none"
+              class="min-w-0 flex-1 bg-transparent text-xs"
               @keydown.enter.prevent="preventComposingSubmit" />
             <button v-if="dirFilter" type="button" class="shrink-0 text-[var(--limpet-muted)] hover:text-[var(--limpet-text)]"
               aria-label="清空筛选" @click="dirFilter = ''">
@@ -1199,7 +1215,7 @@ function fmtTime(iso: string) {
           <div class="flex min-w-0 gap-1.5">
             <input ref="newDirInput" v-model="newDirName" autocomplete="off" spellcheck="false"
               aria-label="新文件夹名称" placeholder="输入新文件夹名称…"
-              class="min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-surface)] px-2.5 py-1.5 text-sm focus-visible:outline-[var(--limpet-accent)]"
+              class="min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-surface)] px-2.5 py-1.5 text-[length:var(--limpet-size-ui)] focus-visible:outline-[var(--limpet-accent)]"
               :disabled="newDirBusy" @keydown.enter="onNewDirEnter" @keydown.escape.stop.prevent="cancelNewDir" />
             <button type="submit" class="control control-primary shrink-0 text-xs" :disabled="newDirBusy">
               {{ newDirBusy ? '创建中…' : '创建' }}
@@ -1225,7 +1241,7 @@ function fmtTime(iso: string) {
           <ul v-else class="grid min-w-0 gap-0.5">
             <li v-if="dirParent && !dirFilter.trim()" class="min-w-0">
               <button type="button"
-                class="dir-entry flex min-h-8 w-full min-w-0 items-center gap-2 rounded px-2.5 py-1 text-left text-sm hover:bg-[var(--limpet-pressed)] active:bg-[var(--limpet-pressed)]"
+                class="dir-entry flex min-h-8 w-full min-w-0 items-center gap-2 rounded px-2.5 py-1 text-left text-[length:var(--limpet-size-ui)] hover:bg-[var(--limpet-pressed)] active:bg-[var(--limpet-pressed)]"
                 :disabled="dirLoading" @click="browseDir(dirParent)">
                 <AppIcon name="folder" class="size-4 shrink-0 text-[var(--limpet-muted)]" />
                 <span class="min-w-0 flex-1 font-medium [font-family:var(--limpet-mono)]">..</span>
@@ -1233,7 +1249,7 @@ function fmtTime(iso: string) {
             </li>
             <li v-for="entry in filteredDirEntries" :key="entry.path" class="min-w-0">
               <button type="button"
-                class="dir-entry group flex min-h-8 w-full min-w-0 items-center gap-2 rounded px-2.5 py-1 text-left text-sm hover:bg-[var(--limpet-pressed)] active:bg-[var(--limpet-pressed)]"
+                class="dir-entry group flex min-h-8 w-full min-w-0 items-center gap-2 rounded px-2.5 py-1 text-left text-[length:var(--limpet-size-ui)] hover:bg-[var(--limpet-pressed)] active:bg-[var(--limpet-pressed)]"
                 :disabled="dirLoading" @click="browseDir(entry.path)">
                 <AppIcon name="folder" class="size-4 shrink-0 text-[var(--limpet-muted)] group-hover:text-[var(--limpet-accent)]" />
                 <bdi class="min-w-0 flex-1 truncate" dir="ltr">{{ entry.name }}</bdi>
@@ -1249,7 +1265,7 @@ function fmtTime(iso: string) {
           </ul>
         </div>
 
-        <div class="flex justify-end gap-2 text-sm">
+        <div class="flex justify-end gap-2 text-[length:var(--limpet-size-ui)]">
           <button type="button" class="control" @click="closeDirPicker">取消</button>
           <button type="button" class="control control-primary" :disabled="dirLoading" @click="confirmDirPicker">
             选择文件夹
@@ -1258,8 +1274,8 @@ function fmtTime(iso: string) {
       </div>
 
       <div v-else-if="action?.mode === 'details'" class="grid min-w-0 gap-3">
-        <h2 id="session-action-title" class="text-base font-semibold">{{ actionTitle }}</h2>
-        <dl class="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-2 text-sm [&>dt]:text-[var(--limpet-muted)] [&>dd]:wrap-anywhere">
+        <h2 id="session-action-title" class="font-semibold">{{ actionTitle }}</h2>
+        <dl class="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-2 text-[length:var(--limpet-size-ui)] [&>dt]:text-[var(--limpet-muted)] [&>dd]:wrap-anywhere">
           <dt>会话名</dt>
           <dd><bdi>{{ action.snapshot.name }}</bdi></dd>
           <dt>状态</dt>
@@ -1267,7 +1283,7 @@ function fmtTime(iso: string) {
           <dt>工作目录</dt>
           <dd class="flex min-w-0 items-start gap-1">
             <bdi dir="ltr" class="min-w-0 flex-1 py-1.5 [font-family:var(--limpet-mono)]">{{ action.snapshot.cwd || '~' }}</bdi>
-            <button ref="copyDirButton" type="button" class="control sidebar-ghost shrink-0 text-xs" aria-label="复制工作目录"
+            <button ref="copyDirButton" type="button" class="icon-btn shrink-0 text-xs" aria-label="复制工作目录"
               @click="copyText($event, action.snapshot.cwd || '~')">
               <AppIcon name="copy" class="size-4" /> <span aria-live="polite">{{ copyLabel(copyDirButton) }}</span>
             </button>
@@ -1279,51 +1295,51 @@ function fmtTime(iso: string) {
           <dt>会话 ID</dt>
           <dd class="flex min-w-0 items-start gap-1">
             <bdi dir="ltr" class="min-w-0 flex-1 py-1.5 [font-family:var(--limpet-mono)]">{{ action.id }}</bdi>
-            <button ref="copyIdButton" type="button" class="control sidebar-ghost shrink-0 text-xs" aria-label="复制会话 ID"
+            <button ref="copyIdButton" type="button" class="icon-btn shrink-0 text-xs" aria-label="复制会话 ID"
               @click="copyText($event, action.id)">
               <AppIcon name="copy" class="size-4" /> <span aria-live="polite">{{ copyLabel(copyIdButton) }}</span>
             </button>
           </dd>
         </dl>
         <div class="flex justify-end">
-          <button type="button" class="control text-sm" autofocus @click="dialog?.close()">关闭</button>
+          <button type="button" class="control text-[length:var(--limpet-size-ui)]" autofocus @click="dialog?.close()">关闭</button>
         </div>
       </div>
 
       <form v-else-if="action" class="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3" @submit.prevent="submitAction">
-        <h2 id="session-action-title" class="text-base font-semibold">{{ actionTitle }}</h2>
-        <p v-if="action.mode === 'close'" class="min-w-0 wrap-anywhere text-sm text-[var(--limpet-muted)]">
+        <h2 id="session-action-title" class="font-semibold">{{ actionTitle }}</h2>
+        <p v-if="action.mode === 'close'" class="min-w-0 wrap-anywhere text-[length:var(--limpet-size-ui)] text-[var(--limpet-muted)]">
           关闭「{{ action.name }}」会终止其中的进程。
         </p>
         <template v-if="action.mode === 'create'">
-          <fieldset class="grid min-w-0 grid-cols-3 gap-1 text-sm">
+          <fieldset class="segmented min-w-0 justify-self-start">
             <legend class="sr-only">启动预设</legend>
-            <label v-for="preset in presets" :key="preset.id" class="control preset-choice cursor-pointer">
+            <label v-for="preset in presets" :key="preset.id">
               <input v-model="action.preset" type="radio" name="preset" :value="preset.id" class="sr-only" />
               {{ preset.label }}
             </label>
           </fieldset>
           <div class="flex min-w-0 gap-1.5">
             <input v-model="action.cwd" autocomplete="off" spellcheck="false" aria-label="工作目录" placeholder="~"
-              class="min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-3 py-2 text-base focus-visible:outline-[var(--limpet-accent)]"
+              class="min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-3 py-2 focus-visible:outline-[var(--limpet-accent)]"
               @keydown.enter="preventComposingSubmit" />
-            <button type="button" class="control shrink-0 text-sm" @click="openDirPicker">
+            <button type="button" class="control shrink-0 text-[length:var(--limpet-size-ui)]" @click="openDirPicker">
               <AppIcon name="folder" class="size-4" /> 选择
             </button>
           </div>
           <div v-if="workspaceHistory.length" class="flex min-w-0 flex-wrap gap-1">
             <button v-for="path in workspaceHistory" :key="path" type="button"
-              class="control max-w-full justify-start text-xs" @click="action.cwd = path">
+              class="workspace-chip flex max-w-full items-center" @click="action.cwd = path">
               <bdi class="min-w-0 truncate" dir="ltr">{{ path }}</bdi>
             </button>
           </div>
         </template>
         <input v-if="action.mode !== 'close'" v-model="action.name" autofocus autocomplete="off" spellcheck="false" enterkeyhint="done"
-          class="min-w-0 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-3 py-2 text-base focus-visible:outline-[var(--limpet-accent)]"
+          class="min-w-0 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-3 py-2 focus-visible:outline-[var(--limpet-accent)]"
           aria-label="会话名" :placeholder="action.mode === 'create' ? '会话名（留空自动生成）' : '输入新的会话名'"
           @keydown.enter="preventComposingSubmit" />
-        <p v-if="actionError" role="alert" class="wrap-anywhere text-sm text-[var(--limpet-danger)]">{{ actionError }}</p>
-        <div class="flex justify-end gap-2 text-sm">
+        <p v-if="actionError" role="alert" class="wrap-anywhere text-[length:var(--limpet-size-ui)] text-[var(--limpet-danger)]">{{ actionError }}</p>
+        <div class="flex justify-end gap-2 text-[length:var(--limpet-size-ui)]">
           <button v-if="action.mode === 'close'" type="button" class="control" autofocus @click="dialog?.close()">取消</button>
           <button v-else type="button" class="control" @click="dialog?.close()">取消</button>
           <button type="submit" class="control" :class="action.mode === 'close' ? 'control-danger' : 'control-primary'" :disabled="busy">
@@ -1342,7 +1358,7 @@ function fmtTime(iso: string) {
           <span v-else>{{ railSessionStatus(tip.session) }}</span>
           <bdi>{{ tip.group.title }}</bdi>
           <span v-if="tip.session.harness || tip.session.cmd" :data-command="tip.session.harness || tip.session.cmd"
-            class="command-badge rounded border px-1.5 [font-family:var(--limpet-mono)]">{{ tip.session.harness || tip.session.cmd }}</span>
+            class="command-badge [font-family:var(--limpet-mono)]">{{ tip.session.harness || tip.session.cmd }}</span>
           <time :datetime="tip.session.created">{{ fmtTime(tip.session.created) }}</time>
         </div>
       </template>
@@ -1368,54 +1384,21 @@ function fmtTime(iso: string) {
   user-select: none;
 }
 
-@media (min-width: 64rem) {
-  @container sidebar (max-width: 244px) {
-    .session-groups { padding-inline: 2px; }
-    .workspace-items { padding-inline-start: 0; }
-    .session-row { padding-inline: 0; }
-    .session-entry { padding-inline: 4px; }
-    .session-summary, .session-meta { gap: 4px; }
-    .session-meta { padding-inline-start: 10px; }
-    .session-meta time {
-      min-inline-size: 0;
-      flex-shrink: 1;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-  }
+.sidebar-create {
+  height: 32px;
+  padding-inline: 9px;
+  border: 1px solid var(--limpet-line);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--limpet-control) 55%, transparent);
+  color: var(--limpet-text-secondary);
+  font-size: 12.5px;
 }
 
-@media (min-width: 64rem) and (pointer: coarse) {
-  @container sidebar (max-width: 244px) {
-    .session-summary :deep(.session-status-label) {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      overflow: hidden;
-      clip-path: inset(50%);
-      white-space: nowrap;
-    }
-    .session-row { gap: 0; }
-    .session-meta { padding-inline-start: 0; }
-  }
-}
+.sidebar-create:hover { background: var(--limpet-hover); color: var(--limpet-text); }
+.sidebar-footer { font-size: var(--limpet-size-ui); }
 
-.session-list[data-sidebar-mode="rail"] {
-  padding-inline: var(--limpet-safe-left) 0;
-}
-.sidebar-ghost {
-  background: transparent;
-  color: var(--limpet-muted);
-}
-.sidebar-ghost:not(:disabled):hover {
-  background: var(--limpet-hover);
-  color: var(--limpet-text);
-}
-.sidebar-ghost:not(:disabled):active {
-  background: var(--limpet-pressed);
-  color: var(--limpet-text);
-}
+.session-list[data-sidebar-mode="rail"] { padding-inline: var(--limpet-safe-left) 0; }
+
 @media (hover: hover) and (pointer: fine) {
   .sidebar-collapse { opacity: 0; }
   .session-list:hover .sidebar-collapse,
@@ -1435,18 +1418,23 @@ function fmtTime(iso: string) {
   padding-block-start: 6px;
   border-block-start: 1px solid var(--limpet-divider);
 }
-.rail-button {
+.rail-tool, .rail-folder, .rail-session { margin-inline: auto; }
+.rail-tool { inline-size: 36px; block-size: 36px; }
+
+.rail-folder, .rail-session {
   position: relative;
-  margin-inline: auto;
+  display: grid;
+  place-items: center;
   inline-size: 40px;
   block-size: 40px;
-  min-inline-size: 40px;
-  min-block-size: 40px;
-  padding: 0;
+  border-radius: 6px;
 }
-.rail-session {
-  isolation: isolate;
-}
+
+.rail-folder { background: var(--limpet-control); }
+.rail-folder:hover { background: var(--limpet-pressed); }
+.rail-session { isolation: isolate; }
+.rail-session:disabled { opacity: 0.5; }
+
 .rail-monogram {
   font: 600 0.8125rem/1 var(--limpet-mono);
 }
@@ -1478,35 +1466,47 @@ function fmtTime(iso: string) {
 .session-row {
   position: relative;
   isolation: isolate;
-  --row-tint: var(--limpet-surface);
-  --row-background: var(--row-tint);
-  background-color: var(--row-background);
-  transition: background-color 120ms ease;
+  --row-tint: transparent;
+  background: var(--row-tint);
 }
-.session-row-active { --row-tint: var(--limpet-control); }
-.session-row[data-session-status] {
-  --row-tint: color-mix(in srgb, var(--limpet-status-color) 13%, var(--limpet-surface));
+
+.session-row[data-session-status]:not([data-session-status="done"]) {
+  --row-tint: color-mix(in srgb, var(--limpet-status-color) 6.5%, transparent);
 }
-.session-row-active[data-session-status] {
-  --row-tint: color-mix(in srgb, var(--limpet-status-color) 20%, var(--limpet-control));
+
+.session-row.session-row-active { background: var(--limpet-control); }
+.session-row:not(.session-row-active):is(:hover, :has(.session-menu-trigger[aria-expanded="true"])) {
+  background-image: linear-gradient(var(--limpet-hover-soft), var(--limpet-hover-soft));
 }
-.session-row:is(:hover, :has(.session-menu-trigger[aria-expanded="true"])) {
-  --row-background: color-mix(in srgb, var(--limpet-text) 5%, var(--row-tint));
-}
-.session-row:is(.session-row-active, [data-session-status])::before {
+
+.session-row:is(.session-row-active, [data-session-status]:not([data-session-status="done"]))::before {
   position: absolute;
   inset: 0 auto 0 0;
   z-index: 1;
-  width: 3px;
-  border-radius: 0.375rem 0 0 0.375rem;
+  width: 2.5px;
+  border-radius: 6px 0 0 6px;
   background-color: var(--limpet-status-color, var(--limpet-accent));
-  content: '';
+  content: "";
   pointer-events: none;
 }
+
 .session-row.session-row-active::before {
   inset-block: 6px;
+  width: 3px;
   border-radius: 999px;
 }
+
+.session-summary { min-height: 22px; }
+.session-name { font-size: var(--limpet-size-content); color: var(--limpet-text-secondary); }
+.session-row:hover .session-name, .session-row-active .session-name { color: var(--limpet-text); }
+.session-row-active .session-name { font-weight: 600; }
+.session-connection { background: var(--limpet-muted); }
+.session-connection[data-attached] { background: color-mix(in srgb, var(--limpet-accent) 65%, var(--limpet-muted)); }
+.session-meta { font-size: var(--limpet-size-meta); color: var(--limpet-subtle); }
+.session-meta time { font-variant-numeric: tabular-nums; }
+.session-row-active .session-meta { color: var(--limpet-muted); }
+.session-menu-trigger { margin: 4px 6px 0 0; }
+
 .row-effect {
   position: absolute;
   inset: 0 0 0 3px;
@@ -1541,73 +1541,100 @@ function fmtTime(iso: string) {
 }
 @keyframes row-breathe { 50% { opacity: 1; } }
 .workspace-heading {
-  margin-bottom: 0.125rem;
+  min-height: 28px;
+  margin-bottom: 2px;
+  padding-inline: 6px;
+  border-radius: 6px;
   transition: background-color 120ms ease;
 }
+
 .workspace-heading:is(:hover, :has(.workspace-menu-trigger[aria-expanded="true"])) {
-  background-color: var(--limpet-hover-soft);
+  background: var(--limpet-hover-soft);
 }
-.workspace-heading:has(.workspace-toggle:active) {
-  background-color: var(--limpet-hover);
-}
-.workspace-group + .workspace-group {
-  margin-top: 0.625rem;
-  padding-top: 0.625rem;
+
+.workspace-heading:has(.workspace-toggle:active) { background: var(--limpet-hover); }
+.workspace-group + .workspace-group { margin-top: 14px; }
+
+.workspace-group + .workspace-group[data-workspace-key=""] {
+  padding-top: 8px;
   border-top: 1px solid var(--limpet-divider);
 }
+
 .workspace-toggle {
-  background: transparent;
-  color: var(--limpet-heading);
-}
-.workspace-toggle:hover {
-  color: var(--limpet-text);
-}
-.drag-handle {
-  display: none;
-  touch-action: none;
+  min-height: 28px;
+  border-radius: 6px;
   color: var(--limpet-muted);
+  font-size: var(--limpet-size-ui);
 }
+
+.workspace-heading:hover .workspace-toggle { color: var(--limpet-text-secondary); }
+.workspace-count { font-size: var(--limpet-size-meta); }
+.drag-handle { display: none; touch-action: none; color: var(--limpet-muted); }
 .drag-handle[data-disabled] { opacity: 0.5; }
+
+@media (width >= 64rem) {
+  @container sidebar (width <= 244px) {
+    .session-groups { padding-inline: 6px; }
+    .workspace-items { padding-inline-start: 6px; }
+    .session-summary, .session-meta { gap: 4px; }
+    .session-meta { padding-inline-start: 10px; }
+    .session-meta time {
+      min-inline-size: 0;
+      flex-shrink: 1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
+}
+
 @media (pointer: coarse) {
+  .sidebar-create { height: 40px; }
+  .workspace-heading, .workspace-toggle { min-height: 38px; }
+
   .drag-handle {
     display: grid;
     flex: 0 0 36px;
     align-self: stretch;
     place-items: center;
   }
-  .session-entry { min-height: 2.75rem; }
+
+  .session-summary { min-height: 36px; }
+
+  @media (width >= 64rem) {
+    @container sidebar (width <= 244px) {
+      .session-summary :deep(.session-status-label) {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
+
+      .session-connection { background: var(--limpet-status-color, var(--limpet-muted)); }
+      .session-connection[data-attached] { background: var(--limpet-status-color, var(--limpet-accent)); }
+    }
+  }
 }
+
 @media (hover: hover) and (pointer: fine) {
-  .workspace-count {
-    position: absolute;
-    inset-inline: 0;
-    text-align: center;
-    pointer-events: none;
+  .workspace-actions { position: absolute; inset-inline-end: 6px; }
+  .row-action-trigger { opacity: 0; pointer-events: none; }
+  .session-menu-trigger { position: absolute; inset: 4px 6px auto auto; margin: 0; }
+
+  .workspace-heading:is(:hover, :focus-within, :has(.workspace-menu-trigger:is([aria-expanded="true"], [aria-busy="true"]))) {
+    & > h2 { padding-inline-end: 48px; }
+    & .workspace-count { display: none; }
+    & .workspace-actions > button { opacity: 1; pointer-events: auto; }
   }
-  .row-menu-trigger {
-    opacity: 0;
-    pointer-events: none;
-  }
-  .session-menu-trigger {
-    position: absolute;
-    inset-inline-end: 0.125rem;
-    top: 50%;
-    translate: 0 -50%;
-    background: var(--row-background);
-  }
-  .session-menu-trigger:not(:disabled):hover {
-    background: color-mix(in srgb, var(--limpet-text) 9%, var(--row-background));
-  }
-  .session-menu-trigger:not(:disabled):active { background: var(--limpet-pressed); }
-  :is(.workspace-heading, .session-row):is(:hover, :focus-within) .row-menu-trigger,
-  .row-menu-trigger:is([aria-expanded="true"], [aria-busy="true"]) {
-    opacity: 1;
-    pointer-events: auto;
-  }
-  .workspace-heading:is(:hover, :focus-within, :has(.workspace-menu-trigger:is([aria-expanded="true"], [aria-busy="true"]))) .workspace-count {
-    opacity: 0;
+
+  .session-row:is(:hover, :focus-within, :has(.session-menu-trigger[aria-expanded="true"])) {
+    & .session-menu-trigger { opacity: 1; pointer-events: auto; }
+    & :deep(.session-status-label) { opacity: 0; pointer-events: none; }
+    & .session-summary:not(:has(.session-status-label)) { padding-inline-end: 28px; }
   }
 }
+
 .drag-dragging {
   opacity: 0.45;
   user-select: none;
@@ -1623,46 +1650,38 @@ function fmtTime(iso: string) {
   background: var(--limpet-hover-soft);
 }
 .command-badge {
+  --badge-color: #94a3b8;
+  --badge-tint: 10%;
+  border: none;
+  border-radius: 4px;
+  padding: 1px 5px;
+  background-color: color-mix(in srgb, var(--badge-color) var(--badge-tint), transparent);
   color: #cbd5e1;
-  border-color: rgb(148 163 184 / 30%);
-  background-color: rgb(148 163 184 / 12%);
 }
+
 .command-badge:is([data-command="zsh"], [data-command="bash"], [data-command="sh"], [data-command="fish"]) {
+  --badge-color: #38bdf8;
   color: #7dd3fc;
-  background-color: rgb(56 189 248 / 14%);
-  border-color: rgb(56 189 248 / 34%);
 }
-.command-badge[data-command="codex"] {
-  color: #c4b5fd;
-  background-color: rgb(167 139 250 / 16%);
-  border-color: rgb(167 139 250 / 36%);
-}
-.command-badge[data-command="agy"] {
-  color: #fcd34d;
-  background-color: rgb(251 191 36 / 14%);
-  border-color: rgb(251 191 36 / 34%);
-}
-/* 浅色模式：换成较深的饱和文字色配浅色半透明底与边框，避免浅底浅字看不清。 */
+
+.command-badge[data-command="codex"] { --badge-color: #a78bfa; color: #c4b5fd; }
+.command-badge[data-command="agy"] { --badge-color: #fbbf24; color: #fcd34d; }
+
 :where(:root[data-theme="light"]) .command-badge {
+  --badge-color: #64748b;
+  --badge-tint: 9%;
   color: #475569;
-  background-color: rgb(100 116 139 / 14%);
-  border-color: rgb(100 116 139 / 32%);
 }
+
 :where(:root[data-theme="light"]) .command-badge:is([data-command="zsh"], [data-command="bash"], [data-command="sh"], [data-command="fish"]) {
-  color: #0369a1;
-  background-color: rgb(2 132 199 / 12%);
-  border-color: rgb(2 132 199 / 32%);
+  --badge-color: #0284c7;
+  color: #075985;
 }
-:where(:root[data-theme="light"]) .command-badge[data-command="codex"] {
-  color: #6d28d9;
-  background-color: rgb(124 58 237 / 12%);
-  border-color: rgb(124 58 237 / 30%);
-}
-:where(:root[data-theme="light"]) .command-badge[data-command="agy"] {
-  color: #92400e;
-  background-color: rgb(180 83 9 / 12%);
-  border-color: rgb(180 83 9 / 30%);
-}
+
+:where(:root[data-theme="light"]) .command-badge[data-command="codex"] { --badge-color: #7c3aed; color: #5b21b6; }
+:where(:root[data-theme="light"]) .command-badge[data-command="agy"] { --badge-color: #b45309; color: #92400e; }
+.session-row:is(:hover, .session-row-active) .command-badge { --badge-tint: 15%; }
+
 .rail-session[aria-current="true"] {
   background-color: var(--limpet-control);
   outline: 2px solid var(--limpet-accent);
@@ -1677,89 +1696,85 @@ function fmtTime(iso: string) {
   background-image: linear-gradient(var(--limpet-hover), var(--limpet-hover)),
     linear-gradient(var(--rail-status-tint, transparent), var(--rail-status-tint, transparent));
 }
-@media (prefers-reduced-motion: no-preference) {
-  .row-menu-trigger { transition: opacity 120ms ease; }
-}
-.preset-choice:has(input:checked) {
-  color: var(--limpet-accent);
-  background: var(--limpet-pressed);
-}
-.preset-choice:has(input:focus-visible) {
-  outline: 2px solid var(--limpet-accent);
-  outline-offset: -2px;
-}
-.preset-popover, .action-popover {
-  width: min(17rem, calc(100vw - 1rem));
-  max-height: calc(100dvh - 1rem);
-  overflow: auto;
-  padding: 0.375rem;
-  border: 1px solid var(--limpet-line);
-  border-radius: 0.5rem;
-  background: var(--limpet-surface);
-  color: var(--limpet-text);
-  box-shadow: var(--limpet-shadow);
-}
 .action-popover {
   position: fixed;
   inset: auto;
   margin: 0;
+  width: min(14.5rem, calc(100vw - 1rem));
   max-height: calc(100dvh - 16px);
+  overflow: auto;
   overscroll-behavior: contain;
 }
-.action-item { color: var(--limpet-text); }
+
+.workspace-popover { width: min(16rem, calc(100vw - 1rem)); }
+.action-menu-heading { font-size: var(--limpet-size-meta); }
+.action-divider { margin-block: 3px; border-color: var(--limpet-divider); }
+
+.action-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-block-size: 28px;
+  padding-inline: 8px;
+  border-radius: 6px;
+  color: var(--limpet-text-secondary);
+  font-size: var(--limpet-size-ui);
+  text-align: start;
+}
+
+.action-item:hover { background: var(--limpet-hover); color: var(--limpet-text); }
+.action-item:active { background: var(--limpet-pressed); }
+
 .action-danger {
   --action-danger: var(--limpet-danger);
   color: var(--action-danger);
 }
+
 :where(:root[data-theme="light"]) .action-danger { --action-danger: #991b1b; }
-.action-danger:not(:disabled):hover {
-  background: color-mix(in srgb, var(--action-danger) 8%, var(--limpet-surface));
-  color: var(--action-danger);
+.action-danger:hover { color: var(--action-danger); }
+
+@media (pointer: coarse) {
+  .action-item { min-block-size: 40px; }
+  .dir-entry { min-height: 2.75rem; }
 }
-.action-danger:not(:disabled):active {
-  background: color-mix(in srgb, var(--action-danger) 14%, var(--limpet-surface));
-  color: var(--action-danger);
-}
-@supports (position-area: block-end) {
-  .preset-popover {
-    inset: auto;
-    margin: 0;
-    position-area: block-end span-inline-start;
-    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
-  }
-}
+
 .rail-tooltip {
   position: fixed;
   inset: auto;
   margin: 0;
-  padding: 0.375rem 0.5rem;
-  border: 1px solid var(--limpet-line);
-  border-radius: 0.375rem;
-  background: var(--limpet-surface);
-  color: var(--limpet-text);
-  font-size: 0.75rem;
+  padding: 6px 8px;
+  font-size: var(--limpet-size-ui);
   line-height: 1.4;
-  box-shadow: var(--limpet-shadow);
   max-width: min(20rem, calc(100vw - 72px));
   max-height: calc(100dvh - 16px);
   overflow: auto;
   overflow-wrap: anywhere;
 }
-@media (pointer: coarse) {
-  .dir-entry { min-height: 2.75rem; }
-}
+
 .session-dialog {
   margin: auto;
   width: min(29rem, calc(100% - max(1rem, env(safe-area-inset-left)) - max(1rem, env(safe-area-inset-right))));
   max-height: calc(100% - max(1rem, env(safe-area-inset-top)) - max(1rem, env(safe-area-inset-bottom)));
-  padding: 1rem;
   overflow: auto;
-  border: 1px solid var(--limpet-line);
-  border-radius: 0.75rem;
-  background: var(--limpet-surface);
-  color: var(--limpet-text);
+  font-size: var(--limpet-size-ui);
 }
 
-.session-dialog:modal { overscroll-behavior: contain; }
-.session-dialog::backdrop { background: var(--limpet-backdrop); overflow: hidden; overscroll-behavior: contain; }
+.session-dialog h2 { font-size: var(--limpet-size-title); }
+@media (pointer: fine) {
+  .session-dialog input { font-size: 13px; }
+}
+.session-dialog input:focus-visible {
+  outline: 2px solid var(--limpet-accent);
+  outline-offset: -2px;
+}
+.workspace-chip {
+  height: 24px;
+  padding-inline: 6px;
+  border: 1px solid var(--limpet-line);
+  border-radius: 5px;
+  background: var(--limpet-hover-soft);
+  color: var(--limpet-muted);
+  font: var(--limpet-size-meta) var(--limpet-mono);
+}
+.workspace-chip:hover { background: var(--limpet-hover); color: var(--limpet-text); }
 </style>

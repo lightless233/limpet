@@ -19,14 +19,14 @@ defineProps<{ status: HarnessStatus; newCompletion?: number; compact?: boolean }
 </script>
 
 <template>
-  <span class="session-status-label inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs font-medium tabular-nums"
+  <span class="session-status-label inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[length:var(--limpet-size-ui)] font-medium tabular-nums"
     :data-session-status="status.state" :title="status.message || undefined">
     <template v-if="!compact">
-      <AppIcon v-if="status.state === 'working'" name="activity" class="activity-spinner size-3 shrink-0" />
+      <AppIcon v-if="status.state === 'working'" name="activity" class="activity-spinner size-3.5 shrink-0" />
       <span v-else-if="status.state === 'blocked'" class="blocked-dot size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true"></span>
-      <AppIcon v-else-if="status.state === 'done'" :key="newCompletion" name="check" class="size-3 shrink-0"
+      <AppIcon v-else-if="status.state === 'done'" :key="newCompletion" name="check" class="size-3.5 shrink-0"
         :class="{ 'new-check': newCompletion }" />
-      <AppIcon v-else-if="status.state === 'error'" name="alert" class="size-3 shrink-0" />
+      <AppIcon v-else-if="status.state === 'error'" name="alert" class="size-3.5 shrink-0" />
     </template>
     <span class="session-status-text">{{ statusLabel(status) }}</span>
   </span>
