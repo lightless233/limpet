@@ -13,14 +13,17 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ open: [id: string, name: string]; toggleSidebar: [] }>()
 const { sessions, loading, refreshing, loadError, authExpired, request, refresh, order, saveOrder, resetOrder,
-  endSession, unread, completions } = props.store
+  endSession, unread, completions, openWorkspaces, closeWorkspace } = props.store
 const busy = ref(false)
 const closing = ref(new Set<string>())
+const closingWorkspaces = ref(new Set<string>())
 const closeError = ref('')
 const createError = ref('')
 const creating = ref(new Set<string>())
-const workspaces = computed(() => groupSessions(sessions.value, order.value, { includeEmptyTemp: true }))
-const railWorkspaces = computed(() => workspaces.value.filter((group) => group.items.length > 0))
+const workspaces = computed(() => groupSessions(sessions.value, order.value, {
+  includeEmptyTemp: true, openWorkspaces: openWorkspaces.value,
+}))
+const railWorkspaces = computed(() => groupSessions(sessions.value, order.value))
 const sidebar = useTemplateRef<HTMLElement>('sidebar')
 const createButton = useTemplateRef<HTMLButtonElement>('createButton')
 const expandSidebar = useTemplateRef<HTMLButtonElement>('expandSidebar')
@@ -102,10 +105,16 @@ function suppressDragClick(e: PointerEvent) {
   e.stopImmediatePropagation()
 }
 
+function sessionClosing(id: string, key: string) {
+  return closing.value.has(id) || closingWorkspaces.value.has(key)
+}
+
 function dragSourceValid(source: DragVisual) {
   if (props.isRail || authExpired.value) return false
-  if (source.kind === 'workspace') return workspaces.value.some((group) => group.key === source.id)
-  return !closing.value.has(source.id) && !collapsed.value.has(source.groupKey) &&
+  if (source.kind === 'workspace') {
+    return !closingWorkspaces.value.has(source.id) && workspaces.value.some((group) => group.key === source.id)
+  }
+  return !sessionClosing(source.id, source.groupKey) && !collapsed.value.has(source.groupKey) &&
     workspaces.value.some((group) => group.key === source.groupKey && group.items.some((item) => item.id === source.id))
 }
 
@@ -270,10 +279,20 @@ function setCollapsed(key: string, next: boolean) {
     collapsed.value.add(key)
     if (menuTarget.value?.groupKey === key) closeActionMenu()
   } else collapsed.value.delete(key)
+}
+
+watch(collapsed, () => {
   try {
     localStorage.setItem(collapsedKey, JSON.stringify([...collapsed.value]))
   } catch { /* The current page still keeps its collapse state. */ }
-}
+}, { deep: true })
+
+watch(openWorkspaces, () => {
+  const keys = new Set(workspaces.value.map((group) => group.key))
+  for (const key of collapsed.value) {
+    if (!keys.has(key)) setCollapsed(key, false)
+  }
+})
 
 const activeWorkspace = computed(() => sessions.value.find((item) => item.id === props.activeId))
 watch([() => props.activeId, () => activeWorkspace.value && workspaceKey(activeWorkspace.value.cwd)], ([id, key]) => {
@@ -291,14 +310,18 @@ const workspaceHistory = ref<string[]>([])
 const workspaceListId = useId()
 const actionMenuId = useId()
 const actionMenu = useTemplateRef<HTMLDivElement>('actionMenu')
-type MenuTarget = { groupKey: string; sessionId?: string; trigger: HTMLButtonElement }
+type MenuTarget = { groupKey: string; trigger: HTMLButtonElement } &
+  ({ kind: 'session'; sessionId: string } | { kind: 'workspace-create' | 'workspace-actions' })
 const menuTarget = shallowRef<MenuTarget>()
 const menuGroup = computed(() => workspaces.value.find((group) => group.key === menuTarget.value?.groupKey))
-const menuSession = computed(() => menuGroup.value?.items.find((session) => session.id === menuTarget.value?.sessionId))
+const menuSession = computed(() => {
+  const target = menuTarget.value
+  if (target?.kind === 'session') return menuGroup.value?.items.find((session) => session.id === target.sessionId)
+})
 let returnMenuFocus = false
 
-function restoreActionFocus(trigger: HTMLButtonElement) {
-  const destination = [trigger, createButton.value, collapseSidebar.value, expandSidebar.value]
+function restoreActionFocus(trigger: HTMLButtonElement, fallback?: HTMLButtonElement | null) {
+  const destination = [trigger, fallback, createButton.value, collapseSidebar.value, expandSidebar.value]
     .find((button) => button?.isConnected && !button.disabled && button.getClientRects().length)
   destination?.focus({ preventScroll: true })
 }
@@ -332,21 +355,20 @@ function onMenuToggle() {
 }
 
 function openSessionContextMenu(event: MouseEvent, groupKey: string, sessionId: string) {
-  if (!fineHoverPointer.matches || authExpired.value || closing.value.has(sessionId)) return
+  if (!fineHoverPointer.matches || authExpired.value || sessionClosing(sessionId, groupKey)) return
   const trigger = (event.currentTarget as HTMLElement).querySelector<HTMLButtonElement>('.session-menu-trigger')
-  if (trigger) void toggleActionMenu(event, groupKey, sessionId, trigger, { x: event.clientX, y: event.clientY })
+  if (trigger) void toggleActionMenu(event, { kind: 'session', groupKey, sessionId, trigger }, { x: event.clientX, y: event.clientY })
 }
 
-async function toggleActionMenu(event: MouseEvent, groupKey: string, sessionId?: string,
-  trigger = event.currentTarget as HTMLButtonElement, point?: { x: number; y: number }) {
+async function toggleActionMenu(event: MouseEvent, target: MenuTarget, point?: { x: number; y: number }) {
   event.preventDefault()
+  const { trigger } = target
   const el = actionMenu.value!
   if (!point && el.matches(':popover-open') && menuTarget.value?.trigger === trigger) {
     closeActionMenu(true)
     return
   }
   const focusItem = (!point && event.detail === 0) || el.contains(document.activeElement)
-  const target = { groupKey, sessionId, trigger }
   returnMenuFocus = false
   menuTarget.value = target
   hideTip()
@@ -372,11 +394,24 @@ async function toggleActionMenu(event: MouseEvent, groupKey: string, sessionId?:
   if (focusItem) el.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true })
 }
 
+function toggleWorkspaceMenu(event: MouseEvent, groupKey: string, kind: 'workspace-create' | 'workspace-actions') {
+  return toggleActionMenu(event, { kind, groupKey, trigger: event.currentTarget as HTMLButtonElement })
+}
+
+function toggleSessionMenu(event: MouseEvent, groupKey: string, sessionId: string) {
+  return toggleActionMenu(event, { kind: 'session', groupKey, sessionId, trigger: event.currentTarget as HTMLButtonElement })
+}
+
 watch(() => {
   const target = menuTarget.value
-  return target && (props.isRail || authExpired.value || !menuGroup.value ||
-    (target.sessionId ? !menuSession.value || closing.value.has(target.sessionId) || collapsed.value.has(target.groupKey)
-      : creating.value.has(target.groupKey)))
+  const group = menuGroup.value
+  if (!target) return false
+  if (props.isRail || authExpired.value || !group || closingWorkspaces.value.has(target.groupKey)) return true
+  if (target.kind === 'session') {
+    return !menuSession.value || closing.value.has(target.sessionId) || collapsed.value.has(target.groupKey)
+  }
+  return target.kind === 'workspace-create' ? creating.value.has(target.groupKey)
+    : target.groupKey === TEMP_WORKSPACE_KEY && !group.items.length
 }, (invalid) => { if (invalid) closeActionMenu() })
 
 let sidebarObserver: ResizeObserver
@@ -423,7 +458,7 @@ function openCreated(created: CreatedSession) {
 
 async function selectPreset(preset: Preset, cwd: string) {
   closeActionMenu()
-  if (creating.value.has(cwd) || authExpired.value) return
+  if (creating.value.has(cwd) || closingWorkspaces.value.has(cwd) || authExpired.value) return
   creating.value.add(cwd)
   createError.value = ''
   try {
@@ -521,6 +556,7 @@ onBeforeUnmount(() => {
 
 type Action = { mode: 'create'; name: string; cwd: string; preset: Preset } |
   { mode: 'rename' | 'close'; id: string; name: string } |
+  { mode: 'close-workspace'; key: string; title: string } |
   { mode: 'details'; id: string; snapshot: SessionItem }
 const action = ref<Action | null>(null)
 const actionError = ref('')
@@ -531,9 +567,29 @@ const actionTitle = computed(() => {
     case 'create': return '新建会话'
     case 'rename': return '重命名会话'
     case 'close': return '关闭会话'
+    case 'close-workspace': return action.value.key === TEMP_WORKSPACE_KEY ? '关闭全部临时会话' : '关闭工作区'
     case 'details': return '会话详情'
     default: return ''
   }
+})
+const workspaceToClose = computed(() => {
+  const current = action.value
+  if (current?.mode === 'close-workspace') return workspaces.value.find((group) => group.key === current.key)
+})
+const confirmingClose = computed(() => action.value?.mode === 'close' || action.value?.mode === 'close-workspace')
+const workspaceCloseBusy = computed(() => action.value?.mode === 'close-workspace' && closingWorkspaces.value.has(action.value.key))
+const workspaceCloseMessage = computed(() => {
+  const current = action.value
+  if (current?.mode !== 'close-workspace') return ''
+  const group = workspaceToClose.value
+  const count = group?.items.length ?? 0
+  if (current.key === TEMP_WORKSPACE_KEY) {
+    return count ? `关闭临时工作区中的全部 ${count} 个会话会终止其进程，临时工作区本身仍会保留。`
+      : '临时工作区当前没有会话，临时工作区本身仍会保留。'
+  }
+  const title = group?.title ?? current.title
+  return count ? `关闭工作区「${title}」会同时关闭其中的 ${count} 个会话并终止其进程，并从侧边栏移除该工作区。`
+    : `将工作区「${title}」从侧边栏移除？之后在该目录新建会话时会重新显示。`
 })
 const liveDetails = computed(() => {
   const current = action.value
@@ -556,6 +612,14 @@ function selectSessionAction(mode: 'rename' | 'close' | 'details') {
   closeActionMenu(true)
   void openAction(mode === 'details' ? { mode, id: session.id, snapshot: session } :
     { mode, id: session.id, name: session.name }, trigger)
+}
+
+function selectWorkspaceClose() {
+  const group = menuGroup.value
+  const target = menuTarget.value
+  if (!group || target?.kind !== 'workspace-actions' || closingWorkspaces.value.has(group.key)) return
+  closeActionMenu(true)
+  void openAction({ mode: 'close-workspace', key: group.key, title: group.title }, target.trigger)
 }
 
 const copyFeedback = shallowRef<{ button: HTMLButtonElement; text: string }>()
@@ -793,7 +857,7 @@ async function openAction(next: Action, trigger?: HTMLButtonElement) {
 
 function openWorkspaceCreate() {
   const target = menuTarget.value
-  if (!target) return
+  if (target?.kind !== 'workspace-create' || closingWorkspaces.value.has(target.groupKey)) return
   closeActionMenu()
   void openCreate('shell', target.groupKey, target.trigger)
 }
@@ -817,10 +881,19 @@ function onDialogClose() {
   const el = dialog.value
   if (!el || el.open) return
   el.returnValue = ''
+  const trigger = dialogTrigger
+  const fromTemp = action.value?.mode === 'close-workspace' && action.value.key === TEMP_WORKSPACE_KEY
   resetDirBrowser()
   action.value = null
-  if (dialogTrigger) restoreActionFocus(dialogTrigger)
   dialogTrigger = undefined
+  if (trigger) void nextTick(() => {
+    if (authExpired.value || action.value || menuTarget.value ||
+        document.querySelector('dialog[open], [popover]:not([role="tooltip"]):popover-open')) return
+    const tempCreate = fromTemp
+      ? sidebar.value?.querySelector<HTMLButtonElement>('.workspace-group-temporary .workspace-menu-trigger')
+      : undefined
+    restoreActionFocus(trigger, tempCreate)
+  })
 }
 
 watch(authExpired, (expired) => {
@@ -840,6 +913,27 @@ async function submitAction() {
   if (current.mode === 'close') {
     dialog.value?.close()
     await closeSession(current.id)
+    return
+  }
+  if (current.mode === 'close-workspace') {
+    const { key } = current
+    if (closingWorkspaces.value.has(key)) return
+    const expectedIds = workspaceToClose.value?.items.map((session) => session.id) ?? []
+    closingWorkspaces.value.add(key)
+    actionError.value = ''
+    closeError.value = ''
+    try {
+      if (await closeWorkspace(key, expectedIds)) {
+        if (key !== TEMP_WORKSPACE_KEY) setCollapsed(key, false)
+        if (action.value === current) dialog.value?.close()
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (action.value === current && dialog.value?.open) actionError.value = message
+      else closeError.value = message
+    } finally {
+      closingWorkspaces.value.delete(key)
+    }
     return
   }
   if (current.mode === 'rename' && closing.value.has(current.id)) return
@@ -941,7 +1035,7 @@ function fmtTime(iso: string) {
               <button v-for="s in group.items" :key="s.id" type="button" class="rail-session command-badge"
                 :aria-label="`${s.name}，${railSessionStatus(s)}`"
                 :aria-describedby="tip?.kind === 'session' && tip.session.id === s.id ? railTipId : undefined"
-                :aria-current="activeId === s.id ? 'true' : undefined" :disabled="closing.has(s.id)"
+                :aria-current="activeId === s.id ? 'true' : undefined" :disabled="sessionClosing(s.id, group.key)"
                 :data-session-id="s.id" :data-command="s.harness || s.cmd" :data-session-status="rowStatus(s)"
                 @pointerenter="showTip($event, { kind: 'session', group, session: s })" @pointerleave="scheduleHideTip"
                 @focus="showTip($event, { kind: 'session', group, session: s })" @blur="scheduleHideTip"
@@ -1033,11 +1127,19 @@ function fmtTime(iso: string) {
           <div class="workspace-actions flex shrink-0 items-center">
             <button type="button" class="icon-btn-inline row-action-trigger workspace-menu-trigger"
               :aria-label="`在此工作区新建：${group.title}`" :popovertarget="actionMenuId"
-              :aria-expanded="menuTarget?.groupKey === group.key && !menuTarget.sessionId"
-              :aria-busy="creating.has(group.key)" :disabled="creating.has(group.key)"
-              @click="toggleActionMenu($event, group.key)">
+              :aria-expanded="menuTarget?.groupKey === group.key && menuTarget.kind === 'workspace-create'"
+              :aria-busy="creating.has(group.key)" :disabled="creating.has(group.key) || closingWorkspaces.has(group.key)"
+              @click="toggleWorkspaceMenu($event, group.key, 'workspace-create')">
               <AppIcon v-if="creating.has(group.key)" name="activity" :size="14" class="motion-safe:animate-spin" />
               <AppIcon v-else name="add" :size="14" />
+            </button>
+            <button v-if="group.key !== TEMP_WORKSPACE_KEY || group.items.length" type="button"
+              class="icon-btn-inline row-action-trigger workspace-actions-trigger"
+              :aria-label="`工作区操作：${group.title}`" :popovertarget="actionMenuId"
+              :aria-expanded="menuTarget?.groupKey === group.key && menuTarget.kind === 'workspace-actions'"
+              :aria-busy="closingWorkspaces.has(group.key)" :disabled="closingWorkspaces.has(group.key)"
+              @click="toggleWorkspaceMenu($event, group.key, 'workspace-actions')">
+              <AppIcon name="more" :size="14" />
             </button>
           </div>
         </div>
@@ -1057,14 +1159,14 @@ function fmtTime(iso: string) {
               class="row-effect completion-sweep" aria-hidden="true"></span>
             <span v-else-if="s.status?.state === 'working' || s.status?.state === 'blocked'"
               class="row-effect" aria-hidden="true"></span>
-            <span class="drag-handle" :data-disabled="closing.has(s.id) || undefined" aria-hidden="true">
+            <span class="drag-handle" :data-disabled="sessionClosing(s.id, group.key) || undefined" aria-hidden="true">
               <AppIcon name="grip" :size="14" />
             </span>
             <!-- Keep right-clicks inside the native light-dismiss boundary while using the same menu. -->
             <button
               class="session-entry grid min-w-0 flex-1 gap-0.5 rounded-md px-1.5 py-1 text-left disabled:opacity-50"
               :aria-current="activeId === s.id ? 'true' : undefined"
-              :disabled="closing.has(s.id)"
+              :disabled="sessionClosing(s.id, group.key)"
               :popovertarget="menuTarget ? actionMenuId : undefined"
               @click.prevent="closeActionMenu(false); emit('open', s.id, s.name)"
             >
@@ -1081,8 +1183,8 @@ function fmtTime(iso: string) {
               </span>
             </button>
             <button type="button" class="icon-btn-inline row-action-trigger session-menu-trigger"
-              :aria-label="`会话操作：${s.name}`" :aria-expanded="menuTarget?.sessionId === s.id"
-              :popovertarget="actionMenuId" :disabled="closing.has(s.id)" @click="toggleActionMenu($event, group.key, s.id)">
+              :aria-label="`会话操作：${s.name}`" :aria-expanded="menuTarget?.kind === 'session' && menuTarget.sessionId === s.id"
+              :popovertarget="actionMenuId" :disabled="sessionClosing(s.id, group.key)" @click="toggleSessionMenu($event, group.key, s.id)">
               <AppIcon name="more" :size="14" />
             </button>
           </li>
@@ -1113,7 +1215,7 @@ function fmtTime(iso: string) {
           <AppIcon name="close" :size="14" /> 关闭会话
         </button>
       </div>
-      <div v-else-if="menuGroup && !menuTarget?.sessionId" :key="menuGroup.key" class="grid">
+      <div v-else-if="menuGroup && menuTarget?.kind === 'workspace-create'" :key="menuGroup.key" class="grid">
         <button v-for="preset in presets" :key="preset.id" type="button"
           class="action-item min-w-0" @click="selectPreset(preset.id, menuGroup.key)">
           <span class="shrink-0">{{ preset.label }}</span>
@@ -1122,6 +1224,11 @@ function fmtTime(iso: string) {
         <hr class="action-divider" />
         <button type="button" class="action-item" @click="openWorkspaceCreate">
           <AppIcon name="add" :size="14" /> 自定义新建…
+        </button>
+      </div>
+      <div v-else-if="menuGroup && menuTarget?.kind === 'workspace-actions'" class="grid">
+        <button type="button" class="action-item action-danger" @click="selectWorkspaceClose">
+          <AppIcon name="close" :size="14" /> {{ menuGroup.key === TEMP_WORKSPACE_KEY ? '关闭全部临时会话' : '关闭工作区' }}
         </button>
       </div>
     </div>
@@ -1271,6 +1378,9 @@ function fmtTime(iso: string) {
         <p v-if="action.mode === 'close'" class="min-w-0 wrap-anywhere text-[length:var(--limpet-size-ui)] text-[var(--limpet-muted)]">
           关闭「{{ action.name }}」会终止其中的进程。
         </p>
+        <p v-else-if="action.mode === 'close-workspace'" class="min-w-0 wrap-anywhere text-[length:var(--limpet-size-ui)] text-[var(--limpet-muted)]">
+          {{ workspaceCloseMessage }}
+        </p>
         <template v-if="action.mode === 'create'">
           <fieldset class="m-0 min-w-0 border-0 p-0">
             <legend class="sr-only">启动预设</legend>
@@ -1296,16 +1406,16 @@ function fmtTime(iso: string) {
             </button>
           </div>
         </template>
-        <input v-if="action.mode !== 'close'" v-model="action.name" autofocus autocomplete="off" spellcheck="false" enterkeyhint="done"
+        <input v-if="action.mode === 'create' || action.mode === 'rename'" v-model="action.name" autofocus autocomplete="off" spellcheck="false" enterkeyhint="done"
           class="min-w-0 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-3 py-2 focus-visible:outline-[var(--limpet-accent)]"
           aria-label="会话名" :placeholder="action.mode === 'create' ? '会话名（留空自动生成）' : '输入新的会话名'"
           @keydown.enter="preventComposingSubmit" />
         <p v-if="actionError" role="alert" class="wrap-anywhere text-[length:var(--limpet-size-ui)] text-[var(--limpet-danger)]">{{ actionError }}</p>
         <div class="flex justify-end gap-2 text-[length:var(--limpet-size-ui)]">
-          <button v-if="action.mode === 'close'" type="button" class="control" autofocus @click="dialog?.close()">取消</button>
+          <button v-if="confirmingClose" type="button" class="control" autofocus @click="dialog?.close()">取消</button>
           <button v-else type="button" class="control" @click="dialog?.close()">取消</button>
-          <button type="submit" class="control" :class="action.mode === 'close' ? 'control-danger' : 'control-primary'" :disabled="busy">
-            {{ action.mode === 'close' ? '确认关闭' : '确定' }}
+          <button type="submit" class="control" :class="confirmingClose ? 'control-danger' : 'control-primary'" :disabled="busy || workspaceCloseBusy">
+            {{ workspaceCloseBusy ? '关闭中…' : confirmingClose ? '确认关闭' : '确定' }}
           </button>
         </div>
       </form>
@@ -1499,7 +1609,7 @@ function fmtTime(iso: string) {
   transition: background-color 120ms ease;
 }
 
-.workspace-heading:is(:hover, :has(.workspace-menu-trigger[aria-expanded="true"])) {
+.workspace-heading:is(:hover, :has(.workspace-actions > button[aria-expanded="true"])) {
   background: var(--limpet-hover-soft);
 }
 
@@ -1550,6 +1660,9 @@ function fmtTime(iso: string) {
 
   @media (width >= 64rem) {
     @container sidebar (width <= 244px) {
+      .workspace-heading > .drag-handle { flex-basis: 28px; }
+      .workspace-actions > .icon-btn-inline { min-inline-size: 32px; min-block-size: 32px; }
+
       .session-summary :deep(.session-status-label) {
         position: absolute;
         width: 1px;
@@ -1565,14 +1678,14 @@ function fmtTime(iso: string) {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .workspace-actions { position: absolute; inset-inline-end: 6px; }
-  .row-action-trigger { opacity: 0; pointer-events: none; }
-  .session-menu-trigger { position: absolute; inset: 4px 6px auto auto; margin: 0; }
+  .workspace-actions { position: absolute; inset-inline-end: 6px; gap: 2px; opacity: 0; pointer-events: none; }
+  .session-menu-trigger { position: absolute; inset: 4px 6px auto auto; margin: 0; opacity: 0; pointer-events: none; }
 
-  .workspace-heading:is(:hover, :has(:focus-visible), :has(.workspace-menu-trigger:is([aria-expanded="true"], [aria-busy="true"]))) {
+  .workspace-heading:is(:hover, :has(:focus-visible), :has(.workspace-actions > button:is([aria-expanded="true"], [aria-busy="true"]))) {
     & > h2 { padding-inline-end: 26px; }
+    &:has(.workspace-actions-trigger) > h2 { padding-inline-end: 50px; }
     & .workspace-count { display: none; }
-    & .workspace-actions > button { opacity: 1; pointer-events: auto; }
+    & .workspace-actions { opacity: 1; pointer-events: auto; }
   }
 
   .session-row:is(:hover, :has(:focus-visible), :has(.session-menu-trigger[aria-expanded="true"])) {
