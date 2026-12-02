@@ -1,9 +1,9 @@
 # Spec 021：工作区常驻与手动关闭工作区
 
 - 日期：2026-12-02
-- 状态：草案（前置 [Spec 020](020-2026-12-02-sqlite-storage-migration.md) 已上线，待审计）
+- 状态：已定稿（完成静态工程审计收口，待实施）
 - 关联与范围：
-  - **前后端联动**（`server/` + `web/`），建立在 [Spec 020](020-2026-12-02-sqlite-storage-migration.md) 的 `LIMPET_HOME/limpet.db`（SQLite）之上，通过 `PRAGMA user_version = 2` 新增 `open_workspaces` 表；不触碰 worker 进程二进制协议、不破坏既有 `GET /api/workspaces`（新建会话历史目录 chips 接口）与 `GET/PUT /api/order`（手动排序接口）；
+  - **前后端联动**（`server/` + `web/`），建立在 [Spec 020](020-2026-12-02-sqlite-storage-migration.md) 的 `LIMPET_HOME/limpet.db`（SQLite）之上，通过 `PRAGMA user_version = 1 → 2` 新增 `open_workspaces` 表；不触碰 worker 进程二进制协议、不破坏既有 `GET /api/workspaces`（新建会话历史目录 chips 接口）与 `GET/PUT /api/order`（手动排序接口，保持无条件 LWW 语义）、不修改 `web/src/components/TerminalView.vue` 终端重连/尾帧状态机；
   - 完整继承并锁定 [Spec 010](010-2026-11-28-workspace-grouping-and-preset-launch.md)、[Spec 015](015-2026-12-01-resizable-sidebar-and-icon-rail.md)、[Spec 016](016-2026-12-01-session-keepalive-pool.md)、[Spec 019](019-2026-12-02-global-ui-design-system-and-scrollbar-fix.md) 的既有契约与实机视觉锁定项（`@lucide/vue`、`+` 按钮纯新建 4 项菜单、`<dialog closedby="closerequest">` + 右上角 `×` + `Esc` 退栈、`:has(:focus-visible)` 防点击残留、无 `<= 244px` 左边距跳变等）；
   - 完整兼容 `tests/limet-reconnect-browser-test.mjs` 全部 `S1–S10` 回归断言；
   - 严禁触碰正式 `~/.limpet` 与既有 `~/.limpet-dev`。
@@ -15,54 +15,59 @@
 解决当前侧边栏「组内最后一个会话关闭后，整个工作区分组立即消失，下次在同一项目开新会话又要重新选目录」的痛点，并补齐工作区级别的批量清理能力：
 
 1. **工作区常驻（SQLite 持久化、跨端同步）**：除 `/tmp` 临时工作区外，任何创建或恢复过活会话的普通工作区（含主目录 `~`）均由 Go server 持久化到 `LIMPET_HOME/limpet.db` 的 `open_workspaces` 表。组内所有会话关闭或退出后，该工作区仍常驻侧边栏（会话数为 `0`），PC Web 与手机 PWA 自动同步，随时可点 `+` 再次新建会话。
-2. **手动关闭工作区（统一二次确认）**：每个普通工作区头部新增 `···` 操作入口，提供「关闭工作区」；无论组内当前有 `0` 个还是 `N` 个会话，**一律弹出二次确认框**（不做特例）。确认后批量关闭组内全部活会话，并在单条 SQLite 事务中移除该工作区及其排序残留。
+2. **手动关闭工作区（统一二次确认）**：每个普通工作区头部新增 `···` 操作入口，提供「关闭工作区」；无论组内当前有 `0` 个还是 `N` 个会话，**一律弹出二次确认框**（不做特例），并把用户确认时看到的会话集合带给服务端防轮询空窗误杀新会话。确认后批量关闭组内全部活会话，并在单条 SQLite 事务中移除该工作区及其排序残留。
 3. **`/tmp` 临时工作区保护规则**：`/tmp` 临时工作区继续永久沉底、不可移除自身；当其下有 `>= 1` 个会话时，提供 `···` →「关闭全部临时会话」（同样二次确认，仅关闭临时会话并保留临时工作区本身）；当其下有 `0` 个会话时不显示 `···`。
 
 ---
 
 ## 一、工作区 Key 规范与 SQLite Schema 演进（`user_version = 2`）
 
-### 1.1 统一工作区 Key 空间
+### 1.1 统一工作区 Key 空间（前后端归一化优先级一致）
 
-前后端沿用既有 `workspace_order` 与 `web/src/sessions.ts` 的同一套规范化工作区 Key 空间（以下称 `key`）：
+前后端沿用同一套规范化工作区 Key 空间（以下称 `key`），并严格统一**归一化优先级**（先按 `$HOME` 映射 `displayCwd`，再判定 `/tmp`），确保即使在测试环境 `$HOME` 位于 `/tmp/...` 下，前后端对同一路径也永远得出完全一致的 `key`：
 
-| 目录含义 | 规范化 `key` | 说明 |
+| 归一化步骤 / 目录含义 | 规范化 `key` | 说明 |
 |---|---|---|
-| 用户主目录（`~`、`$HOME`、空串 `""`） | `""` | 侧边栏显示为「主目录」，可常驻、可手动关闭 |
-| `/tmp` 及 `/tmp/*` 任意子目录 | `"/tmp"` | 侧边栏显示为「临时工作区」，永久沉底，**绝不写入 `open_workspaces` 表** |
-| `$HOME` 下的子目录（如 `/home/u/program/limpet`） | `"~/program/limpet"` | 与 `displayCwd` 保持一致 |
-| `$HOME` 与 `/tmp` 以外的绝对路径（如 `/opt/limpet`） | `"/opt/limpet"` | 经 `filepath.Clean` 规范化 |
+| 1. `""`、`"~"` 或 `filepath.Clean(cwd) == filepath.Clean(home)` | `""` | 侧边栏显示为「主目录」，可常驻、可手动关闭 |
+| 2. `"~/..."` 或位于 `$HOME/` 下的子目录 | `"~/..."`（经 `filepath.Clean` 展开再 `displayCwd` 归约） | 与前端 `displayCwd` 保持一致（注意若 `"~/.."` 逃出 `$HOME`，按展开后的实际绝对路径继续走后续规则） |
+| 3. 经上述归约后为 `"/tmp"` 或 `"/tmp/*"` | `"/tmp"` | 侧边栏显示为「临时工作区」，永久沉底，**绝不写入 `open_workspaces` 表** |
+| 4. 其他绝对路径（如 `"/opt/limpet"`） | 经 `filepath.Clean` 的绝对路径 | 普通工作区 |
 
-- 后端提供统一的规范化校验：接收 `""`、`"~"`、`"~/..."` 或合法绝对路径并归约为上述规范 `key`；包含 NUL 字符或非法相对路径时返回 `400 Bad Request`。
+- 校验规则：拒绝包含 NUL 字符或非 `""`/`"~"`/`"~/..."`/绝对路径的非法相对路径（返回 `400 Bad Request`）。
+- 未知 `cwd` 保护：冷恢复或探测失败时，若历史注册记录 `reg.Cwd == ""` 且尚未经 worker 探测得知真实工作目录，**不**误将其登记为主目录 `""`，待探测得知 `Cwd`（或确认会话创建目录）后再登记。
 - `POST /api/workspaces/close` **只校验 `key` 语法合法性，绝不调用 `os.Stat` 要求目录在磁盘上仍存在**，确保目录在外部被删除后用户仍能正常关闭并移除该常驻工作区。
 
 ### 1.2 `open_workspaces` 表契约（`PRAGMA user_version: 1 → 2`）
 
-在 `LIMPET_HOME/limpet.db` 中新增 schema migration `1 → 2`：
+在 `LIMPET_HOME/limpet.db` 中冻结 v1 迁移并追加 schema migration `1 → 2`：
 
 ```sql
-CREATE TABLE IF NOT EXISTS open_workspaces (
+CREATE TABLE open_workspaces (
   workspace_key TEXT PRIMARY KEY,
   updated_at    INTEGER NOT NULL -- Unix nanoseconds (UTC)
 );
 ```
 
-- 仅由 server 独占读写，worker 不感知；绝不在持有 `manager.mu` 期间等待 worker 关闭。
-- **自动登记与冷升级规则**：
-  - 仅在 **活会话** 被创建（Web `POST /api/term`）或被发现/恢复（启动 `recoverWorkers` / 运行期 `discover` 纳入 CLI 创建的 worker）时，若其规范 `key != "/tmp"`，通过 upsert 登记/刷新 `open_workspaces`（`updated_at = max(已有值, 会话 createdAt)`）；
-  - **不导入 `sessions` 表中已结束的历史会话目录**，避免老用户升级后侧边栏被大量陈年目录淹没；
-  - 单个会话结束（正常退出、手动关闭单个会话、worker 异常退出）**不会**从 `open_workspaces` 删除对应工作区；
-  - 仅当用户通过 `POST /api/workspaces/close` 成功关闭该普通工作区时，才将其从 `open_workspaces` 删除，并在**同一条 SQLite 事务**中同步清理 `workspace_order` 与 `session_order` 中该 `key` 的残留行（无跨文件不一致问题）。
+- **开库校验与启动装载**：
+  - `openStore` 的核心表完整性校验更新为 6 张表（纳入 `open_workspaces`）；
+  - `newManager()` 在调用 `recoverWorkers()` 之前先从 `open_workspaces` 装载内存缓存 `openWorkspaces`；
+  - 仅由 server 独占读写，worker 与离线 CLI 不感知（延续 Spec 020 前向兼容规则，020 worker 不受 `user_version = 2` 影响）。
+- **活会话自动登记与冷升级规则（同事务、不漏老会话）**：
+  - 在 `create()` 与 `discover()`（覆盖启动 `recoverWorkers` 冷升级恢复既有活 worker 及运行期纳管 CLI worker）**首次纳管活会话**时，只要已得知有效目录且规范 `key != "/tmp"`，即检查是否需要登记或推进该工作区的 `updated_at`（取已有值与会话 `createdAt` 的较大者；若 `createdAt.IsZero()` 则取 `time.Now()`）；
+  - **独立于 `sessions` 是否变更**：即使 v1 → v2 冷升级时活会话在 `sessions` 表中的元数据未变化，也必须执行 `open_workspaces` upsert，确保线上已有活会话的工作区自动进入常驻列表；
+  - **单事务原子性**：当 `sessions` 与 `open_workspaces` 均需写入时，放在同一条 SQLite 事务中提交，提交成功后再更新内存缓存；写库失败沿用既有 `create()` 清理 worker 与 `discover()` 未纳管语义；
+  - **不导入 `sessions` 表中已结束的历史会话目录**，避免升级后侧边栏被大量陈年目录淹没；
+  - 单个会话结束（正常退出、手动关闭单个会话、worker 异常退出）**不会**从 `open_workspaces` 删除对应工作区。
 
 ---
 
 ## 二、后端 HTTP API 契约
 
-保留既有 `GET /api/workspaces`（返回 `[]string`，供「新建会话」弹窗历史目录 chips 使用）语义与路径完全不变，新增以下两个端点：
+保留既有 `GET /api/workspaces`（返回 `[]string`，供「新建会话」弹窗历史目录 chips 使用）与 `GET/PUT /api/order`（保持既有结构与单用户 LWW 语义）完全不变，新增以下两个端点：
 
 ### 2.1 `GET /api/workspaces/open`
 
-- 返回当前常驻的普通工作区列表（不含 `"/tmp"`），纯内存缓存/只读返回，**禁止在读路径执行磁盘 `os.Stat` 或 worker 探测**。
+- 返回当前常驻的普通工作区列表（不含 `"/tmp"`），纯内存只读返回，**禁止在读路径执行磁盘 `os.Stat` 或 worker 探测**。
 - 响应 `200 OK`：
   ```json
   [
@@ -75,14 +80,25 @@ CREATE TABLE IF NOT EXISTS open_workspaces (
 
 - 请求体（上限 4KiB）：
   ```json
-  { "key": "~/program/limpet" }
+  {
+    "key": "~/program/limpet",
+    "expectedSessionIds": ["0123456789abcdef"]
+  }
   ```
-  - 请求体非法 JSON、缺少 `key` 字段或 `key` 非法路径 → `400 Bad Request` (`{"error": "..."}`)；注意 `{"key": ""}` 表示主目录 `~`，属于合法请求（必须用 `*string` 区分字段缺失与空串 `""`）。
-- 执行流程与并发/失败语义：
-  1. 触发一次非恢复态 worker 扫描（确保不漏掉刚刚由 CLI 启动的同工作区活会话），收集当前所有规范工作区 key 等于目标 `key` 的活会话快照（不持 `m.mu` 等待关闭）。
-  2. 并发关闭所有匹配会话（复用既有单会话回收逻辑 `closeSession`）；若某会话在关闭期间已自行结束（`errNotFound`），视为已关闭成功，不记为失败。
-  3. **部分失败语义（严禁吞错与提前移除）**：
-     - 若存在任意会话关闭失败（例如 worker 关闭超时），**不得**将该工作区从 `open_workspaces` 移除，也**不得**清理其排序记录；
+  - `key` 使用 `*string` 校验：缺少 `key` 字段、非法 JSON 或非法路径 → `400 Bad Request` (`{"error": "..."}`)；`{"key": ""}` 表示主目录 `~`，属于合法请求。
+  - `expectedSessionIds`（可选 `*[]string`，Web 端固定传入用户二次确认框中看到的实时会话 ID 列表，空工作区传 `[]`）：用于防止轮询空窗期间另一端或 CLI 刚新建的未确认会话被误杀。
+- **并发预占与严格锁序**：
+  - `create()` 在 `pendingIDs` 阶段同步记录 `pendingWorkspaces[id] = normalizedKey`，使关闭路径能识别正在启动中的同工作区 Web 会话；
+  - 写库与内存发布严格遵守单一锁序 **`m.mu → orderMu → SQLite tx`**（所有事务内 SQL 统一走 `*sql.Tx`；worker 扫描、探测与 `closeSession` 等待均在持锁与事务之外执行）；
+  - 优雅停服沿用 Spec 020 机制：HTTP handler 内等待全部并发关闭子任务完成后再返回，受 `drainServer` 排空保护。
+- **执行流程与失败语义**：
+  1. **完整性扫描**：执行一次非恢复态扫描发现未纳管 worker；若读取 `workersDir` 失败或存在无法归属的未知 socket 非 stale 探测错误，无法确认该工作区已完整枚举，直接返回 `503 Service Unavailable`（`removed: false`、`closedIds: []`）且不移除工作区。
+  2. **收集目标与确认范围校验（第一次 kill 之前）**：在 `m.mu` 下收集属于目标 `key` 的全部活会话（`m.sessions`）、正在启动中的 Web 预占（`pendingWorkspaces`）以及仍在收尾中的同 `key` socket（`drainingSockets`，依据 `m.registry[id].Cwd` 匹配）：
+     - 若存在 `pendingWorkspaces` 命中目标 `key` → 不执行 kill，直接返回 `409 Conflict`（提示「该工作区有新会话正在启动，请稍后重试」，带 `closedIds: []`、`removed: false`、`workspaces`）；
+     - 若调用方传入了 `expectedSessionIds`，检查是否存在不属于 `expectedSessionIds` 的活会话 → 若存在额外未确认的活会话，不执行任何 kill，直接返回 `409 Conflict`（提示「该工作区有新会话启动，请确认最新会话数后重试」，带 `closedIds: []`、`removed: false`、`workspaces`）；已提前自行结束的 ID 允许缺席。
+  3. **并发关闭目标会话**：释放 `m.mu` 后并发对全部目标会话（含匹配 `drainingSockets`）执行 `closeSession`；`errNotFound` 仅在目标已不存在时视为已关闭成功。
+  4. **部分失败语义（严禁吞错与提前移除）**：
+     - 若任意会话关闭失败（例如 worker 超时），**不得**移除 `open_workspaces` 或清理排序；
      - 返回 `503 Service Unavailable`：
        ```json
        {
@@ -94,40 +110,46 @@ CREATE TABLE IF NOT EXISTS open_workspaces (
          "workspaces": [ ... ]
        }
        ```
-     - 调用方重试本接口具备**幂等性**：仅关闭剩余活会话，待全部关闭成功后完成移除。
-  4. **全部关闭成功（含原本 `0` 个活会话的情况）**：
-     - 对普通工作区（`key != "/tmp"`）：再次检查当前是否仍有并发新建的同 `key` 活会话；若仍有并发新建活会话在运行，则保留 `open_workspaces` 记录并返回 `409 Conflict`（提示「关闭期间该工作区有新会话启动，未移除工作区」）；若无活会话，则在**单条 SQLite 事务**中删除 `open_workspaces`、`workspace_order` 与 `session_order` 中该 `key` 的记录（事务失败返回 `500` 且 `removed: false`），并同步更新内存快照。
-     - 对临时工作区（`key == "/tmp"`）：仅关闭全部临时会话，并在事务中清理 `session_order` 中 `workspace_key = '/tmp'` 的残留顺序行，绝不写入或移除 `/tmp` 自身，返回 `removed: false`。
-     - 成功响应 `200 OK`：
-       ```json
-       {
-         "key": "~/program/limpet",
-         "closedIds": ["0123456789abcdef"],
-         "removed": true,
-         "workspaces": [ ... ]
-       }
-       ```
-     - 已不在 `open_workspaces` 且无活会话的普通工作区再次调用本接口：幂等返回 `200 OK`（`closedIds: []`、`removed: true`），避免多标签页/多设备重复点关闭报错。
+     - 重试本接口具备幂等性：再次扫描并仅关闭剩余活会话/待收尾 socket，待全部关闭成功后完成移除。
+  5. **同一临界区最终复查与单事务提交**：
+     - 全部目标关闭成功后，在 **`m.mu → orderMu`** 临界区内复查是否仍有属于目标 `key` 的活会话、Web `pendingWorkspaces` 预占或匹配 `drainingSockets`：
+       - 若仍有并发新建的同 `key` 会话（对普通工作区与 `/tmp` 统一适用）→ 保留工作区与排序，返回 `409 Conflict`（带本次已确认关闭的 `closedIds`、`removed: false`、`workspaces`）；
+       - 若无残留：在**单条 SQLite 事务**中执行：
+         - 普通工作区（`key != "/tmp"`）：删除 `open_workspaces`、`workspace_order` 与 `session_order` 中该 `key` 的记录（提交后同步更新内存 `openWorkspaces` 与 `order` 快照）；
+         - 临时工作区（`key == "/tmp"`）：仅删除 `session_order` 中 `workspace_key = '/tmp'` 的记录（提交后同步更新内存 `order` 快照，绝不写入或移除 `/tmp` 自身）；
+       - 若清理事务失败：返回 `500 Internal Server Error`（仍携带本次已确认关闭的 `closedIds`、`removed: false`、`workspaces`）；
+       - 成功响应 `200 OK`：
+         ```json
+         {
+           "key": "~/program/limpet",
+           "closedIds": ["0123456789abcdef"],
+           "removed": true,
+           "workspaces": [ ... ]
+         }
+         ```
+     - 已不在 `open_workspaces` 且无活会话/预占的普通工作区再次调用本接口：幂等返回 `200 OK`（`closedIds: []`、`removed: true`、`workspaces`）。
+     - （CLI 边界声明：在最终提交之后才被 server 扫描纳管的独立 CLI worker 视为新打开的工作区，自然重新登记。）
 
 ---
 
 ## 三、前端状态同步与分组排序契约（`web/src/sessions.ts`）
 
-### 3.1 跨端同步（无新增独立定时器）
+### 3.1 跨端同步（无新增独立定时器、无服务端修订号膨胀）
 
-- `useSessions` 新增 `openWorkspaces`（`OpenWorkspace[]`，元素为 `{ key: string; updatedAt: string }`）状态与 `closeWorkspace(key: string)` 方法：
-  - 在既有 `refresh()` 中与 `loadOrder()` 并行静默拉取 `GET /api/workspaces/open`（递增单调版本号，防止在途旧响应覆盖刚刚完成的 `closeWorkspace` 本地更新，与 `orderVersion` 机制一致）；
-  - 不新增额外轮询定时器；依赖既有 5s 可见页轮询 + `visibilitychange`/`focus`/`online` 即时刷新 + `POST /api/workspaces/close` 响应即时落库，兼顾 PC Web 与手机 PWA 跨端同步与零轮询风暴；
-  - `closeWorkspace(key)` 收到 `200` 或 `503`/`409` 响应时：
-    - 只要响应包含 `closedIds`，立即对每条 ID 调用 `endSession(id)`（保持 `activeId` 终端平稳进入「会话已结束」且不破坏历史/保活池，非活跃保活槽位正常逐出）；
-    - 只要响应包含 `workspaces` 数组，立即以新版本号更新本地 `openWorkspaces`；
-    - 同步刷新 `order` 与会话列表（静默 `refresh({ silent: true })`）。
+- `useSessions` 新增 `openWorkspaces`（`OpenWorkspace[]`，元素为 `{ key: string; updatedAt: string }`）状态与 `closeWorkspace(key: string, expectedSessionIds: string[])` 方法：
+  - 在既有 `refresh()` 中与 `loadOrder()` 并行静默拉取 `GET /api/workspaces/open`，沿用与 `orderVersion` 相同的单调版本号防竞态；
+  - 维护在途关闭计数（`closingWorkspaceCount > 0` 时暂停 `loadOpenWorkspaces()`，与 `savingOrder` 模式一致），防止关闭请求在途期间旧 GET 覆盖状态，也避免引入服务重启归零风险；
+  - `closeWorkspace(key, expectedSessionIds)` 收到 `200` / `409` / `503` / `500` 响应时：
+    - 只要响应包含 `closedIds`，立即对每条 ID 调用 `endSession(id)`（复用与现有单会话关闭 S7 完全一致的 `TerminalPool` 路径，不改动 `TerminalView.vue`）；
+    - 若为 `200` 且 `removed === true`，立即从本地 `openWorkspaces` 移除 `key` 并推进 `appliedWorkspacesVersion`；
+    - 请求结束后通过 `refetchMissingMetadata()`（复用在途 `pendingRefetch` 机制，**避免 `refresh({ silent: true })` 因已有在途轮询被直接跳过**）触发一次权威收尾刷新，同步最新会话、常驻工作区与排序。
+  - 若 `GET /api/workspaces/open` 或 `POST /api/workspaces/close` 遇到 `opaqueredirect`（鉴权失效），统一复用 `request()` 置位 `authExpired = true`。
 
 ### 3.2 分组、同名消歧、排序与空工作区行为
 
 - `groupSessions(sessions, order, opts)` 扩展可选参数 `openWorkspaces?: OpenWorkspace[]`：
   - 仅侧边栏主列表（`SessionList.vue`）传入 `openWorkspaces` 与 `includeEmptyTemp: true`；
-  - **56px 图标轨（`railWorkspaces`）**与 **终端快速切换面板（`TerminalView.vue`）**保持仅显示 `items.length > 0` 的工作区（无会话可切的工作区不占紧凑切换空间）；
+  - **56px 图标轨（`railWorkspaces`）**与 **终端快速切换面板（`TerminalView.vue`）**保持仅显示 `items.length > 0` 的工作区；
   - **同名目录消歧统一覆盖空工作区**：将 `openWorkspaces` 中无活会话的普通工作区在 `byLeaf` 消歧之前纳入 `groups`，确保例如 `~/work/api`（有会话）与 `~/personal/api`（空常驻）能正确消歧为 `work/api` 与 `personal/api`；
   - **默认时间排序防跳动**：每个普通工作区的 `latest` 取 `Math.max(组内活会话最大 created 时间戳, 对应 openWorkspace.updatedAt 时间戳)`。由此关闭某工作区最后一个会话后，该工作区**原地保留当前排序位置，不会瞬间跳到底部**；
   - **手动拖拽排序完整支持空工作区**：空普通工作区与有会话普通工作区一样可拖拽排序；`/tmp` 临时工作区继续不可拖拽、永久沉底；
@@ -150,12 +172,12 @@ CREATE TABLE IF NOT EXISTS open_workspaces (
 - **像素预算与防挤压约束**：
   - **桌面细指针**（`@media (hover: hover) and (pointer: fine)`）：
     - `.workspace-actions` 绝对定位在右端（`inset-inline-end: 6px`），常态隐藏（`opacity: 0; pointer-events: none`）；
-    - 仅在 `.workspace-heading` 命中 `:hover`、`:has(:focus-visible)` 或任一操作按钮为 `[aria-expanded="true"]` / `[aria-busy="true"]` 时显露（沿用 Spec 019 的 `:has(:focus-visible)` 防鼠标点击残留规则）；
+    - 作为整组显隐规则统一更新：仅在 `.workspace-heading` 命中 `:hover`、`:has(:focus-visible)` 或 `.workspace-actions > button` 中任一按钮为 `[aria-expanded="true"]` / `[aria-busy="true"]` 时显露全部工作区按钮（沿用 Spec 019 的 `:has(:focus-visible)` 防鼠标点击残留规则）；
     - 显露时隐藏 `.workspace-count`，并为 `> h2` 预留精确右侧净空：双按钮工作区（含 `···`）留 `padding-inline-end: 50px`（`22 + 2 + 22 + 4`），仅单 `+` 的空 `/tmp` 留 `padding-inline-end: 26px`，保证标题与按钮零重叠。
   - **粗指针 / 移动端**（`@media (pointer: coarse)`）：
     - 常态可见 `.workspace-actions`（在 flex 流右侧，不重叠标题）；
-    - 常规移动宽（`360px` / `375px`）：双按钮沿用 `36×36px`，工作区标题可分配宽度 `>= 180px`，整行单行无换行、无横向溢出；
-    - 桌面宽屏窄侧栏粗指针降级（`@media (width >= 64rem)` 且 `@container sidebar (width <= 244px)`）：将工作区行内 `.drag-handle` 略收至 `28px`、`.workspace-actions > .icon-btn-inline` 收至 `min-inline-size: 32px; min-block-size: 32px;`，确保即使在 `220px` 极窄粗指针侧栏下标题仍保持可读空间且全行零横向溢出。
+    - 常规移动宽（`360px` / `375px`）：双按钮沿用 `36×36px`，工作区标题槽位（`h2` / `.workspace-toggle`）宽度 `>= 180px`、标题正文 `<bdi>` 展开态 `>= 140px` 且带省略号，整行单行无换行、无横向溢出（`scrollWidth <= clientWidth`）、标题与按钮零重叠；
+    - 桌面宽屏窄侧栏粗指针降级（`@media (width >= 64rem)` 且 `@container sidebar (width <= 244px)`）：将工作区行内 `.drag-handle` 收至 `28px`、`.workspace-actions > .icon-btn-inline` 收至 `min-inline-size: 32px; min-block-size: 32px;`，确保在 `220px` 极窄粗指针侧栏下标题保持可读且全行零横向溢出。
 - **拖拽拦截**：`startDrag` 既有 `.row-action-trigger` 排除逻辑自然覆盖新建 `+` 与新 `···` 两个按钮，防止点击按钮误触拖拽。
 
 ### 4.2 工作区 `···` 弹出菜单
@@ -178,19 +200,21 @@ CREATE TABLE IF NOT EXISTS open_workspaces (
 | 普通工作区（`N === 0`） | `关闭工作区` | `将工作区「${title}」从侧边栏移除？之后在该目录新建会话时会重新显示。` | `确认关闭`（进行中显示 `关闭中…`） |
 | `/tmp` 临时工作区（`N >= 1`） | `关闭全部临时会话` | `关闭临时工作区中的全部 ${N} 个会话会终止其进程，临时工作区本身仍会保留。` | `确认关闭`（进行中显示 `关闭中…`） |
 
-- **提交与错误处理**：
-  - 点击「确认关闭」后进入 `busy` 状态（按钮文案变 `关闭中…` 且禁用重复提交），同时把目标工作区记入 `closingWorkspaces`（禁用该工作区行内 `+`/`···` 与其子会话行操作）；
-  - 成功（`200`）：关闭弹窗，若为普通工作区则同步清除本地 `collapsed` 记录（避免下次重新打开该工作区时沿用旧折叠态），侧边栏即时移除该工作区（`/tmp` 保留为空工作区）；
-  - 部分失败或网络/服务异常（`503` / `409` / `500`）：**保持弹窗打开**并在弹窗内以 `role="alert"` 清晰展示后端错误原因（如已关闭数与失败原因），已成功关闭的会话立即在列表中移除，用户可直接再次点击「确认关闭」重试或点击「取消」退出；
-  - 若打开确认框后目标普通工作区已被另一端关闭且已无会话，仍允许幂等提交并正常收口。
+- **提交、途中退出、错误与焦点归还状态转换**：
+  - 点击「确认关闭」时，取当前实时 `group.items.map(s => s.id)` 作为 `expectedSessionIds` 发起 `POST /api/workspaces/close`，同时进入 `busy`（按钮文案变 `关闭中…` 且禁用重复提交）并把目标工作区记入 `closingWorkspaces`（禁用该工作区行内 `+`/`···` 与其子会话行操作）；
+  - **请求途中用户按 `Esc` 或点 `×`/`取消` 退出弹窗**：允许退出弹窗，但已在途的关闭请求继续执行、`closingWorkspaces` 保持至请求结束释放；若请求失败且弹窗已关闭，错误回落到侧边栏 `closeError` 提示，不吞错；
+  - **`authExpired` 优先**：若触发登录失效，优先关闭弹窗并走既有「登录已失效 / 刷新页面」分支；
+  - **成功（`200`）**：关闭弹窗，若为普通工作区则同步清除本地 `collapsed` 记录（且当权威刷新后普通工作区已从侧边栏消失时也顺带清理孤立折叠记录），侧边栏即时移除该工作区（`/tmp` 保留为空工作区）；
+  - **失败（`409` / `503` / `500` / 网络错误）**：若弹窗仍打开，**保持弹窗打开**并在弹窗内以 `role="alert"` 展示后端错误原因（`409` 时同步刷新后确认文案自动显示最新实时会话数），用户可直接再次点击「确认关闭」重试或点击「取消」退出；
+  - **焦点归还**：弹窗关闭并在 DOM 更新后优先归还仍可用且在文档中的原触发按钮；若普通工作区已被移除则落回全局「新建会话」按钮（`createButton`），若 `/tmp` 的 `···` 已隐藏则落回 `/tmp` 的 `+` 按钮。
 
 ---
 
 ## 五、非目标（Explicit Non-Goals）
 
 - **不包含会话「最近活动时间（`lastActive`）」追踪、相对时间展示及默认排序切为 `lastActive`**：已拆分至后续 **Spec 022**。
-- **不新增「新建空工作区（不启动会话）」的独立入口**：工作区仍由创建/发现会话自然产生，后续如有需要再单独评估。
-- **不改变 `GET /api/workspaces` 历史目录推荐接口的行为与返回结构**，不改动 worker 协议。
+- **不新增「新建空工作区（不启动会话）」的独立入口**：工作区仍由创建/发现会话自然产生。
+- **不改动 `GET /api/workspaces` 历史目录推荐接口、`GET/PUT /api/order`（不加条件修订号）、worker 协议与 `TerminalView.vue` 终端重连/尾帧状态机**。
 - **不在本 Spec 中新增工作区路径复制按钮或工作区重命名功能**。
 
 ---
@@ -198,17 +222,17 @@ CREATE TABLE IF NOT EXISTS open_workspaces (
 ## 六、验收标准
 
 1. **后端 SQLite Schema 升级与 API 合约（`go test ./server/...`）**：
-   - `user_version = 1 → 2` 升级平滑保留既有表数据，新建/恢复普通工作区会话（含主目录 `~`）自动写入 `open_workspaces`，`/tmp` 与 `/tmp/sub` 永不写入；
+   - `user_version = 1 → 2` 升级平滑保留既有表数据，开库校验覆盖全部 6 张核心表；冷升级时已有元数据完整的活会话也能自动写入 `open_workspaces`，`/tmp` 与 `/tmp/sub` 永不写入；`$HOME` 位于 `/tmp/...` 时归一化结果仍与前端完全一致；
    - 关闭组内全部单个会话及重启 server 后，`GET /api/workspaces/open` 仍完整返回该常驻工作区，且不导入 `sessions` 表中已结束的旧历史目录；
-   - `POST /api/workspaces/close` 覆盖：空普通工作区移除、`N` 会话普通工作区批量关闭+单事务原子移除 `open_workspaces`/`workspace_order`/`session_order`、`/tmp` 批量关闭全部 `/tmp` 及 `/tmp/*` 会话且保留 `/tmp`、已从磁盘删除的目录仍可正常关闭、重复关闭幂等返回 `200`、缺少 `key` 字段或非法相对路径返回 `400`、`{"key": ""}` 正确关闭主目录、部分 worker 关闭失败返回 `503` 且**不**移除工作区、并发新建返回 `409` 且不移除、再次重试可成功收敛。
+   - `POST /api/workspaces/close` 覆盖：空普通工作区移除、`N` 会话普通工作区批量关闭+单事务原子移除 `open_workspaces`/`workspace_order`/`session_order`、`/tmp` 批量关闭全部 `/tmp` 及 `/tmp/*` 会话且保留 `/tmp`、已从磁盘删除的目录仍可正常关闭、重复关闭幂等返回 `200`、缺少 `key` 字段或非法相对路径返回 `400`、`{"key": ""}` 正确关闭主目录、传入 `expectedSessionIds` 遇未确认新会话直接返回 `409` 且不 kill 新会话、`pendingWorkspaces` 并发新建返回 `409`、部分 worker 关闭失败返回 `503`（含 `closedIds`/`failedIds` 且不移除工作区）、待收尾 `drainingSockets` 重试收敛。
 2. **前端单测与构建（`npm --prefix web test` & `npm --prefix web run build`）**：
-   - 覆盖 `groupSessions` 合并 `openWorkspaces`（含空工作区保留、同名叶目录与空工作区消歧、关闭末会话后按 `updatedAt` 原地不跳动、`order.workspaces` 手动排序与空工作区兼容、`railWorkspaces` / 快速切换不含空工作区）。
+   - 覆盖 `groupSessions` 合并 `openWorkspaces`（含空工作区保留、同名叶目录与空工作区消歧、关闭末会话后按 `updatedAt` 原地不跳动、`order.workspaces` 手动排序与空工作区兼容、`railWorkspaces` / 快速切换不含空工作区），以及关闭期间防旧 GET 覆盖与 `pendingRefetch` 收尾刷新逻辑。
 3. **浏览器端到端实测与视觉全量审片（独立临时 `LIMPET_HOME`，含深/浅双主题 + 桌面细指针 `288px`/`220px` + 桌面粗指针 `220px` + 移动 `375×812`/`360×800`）**：
    - 组内最后一个会话关闭后，普通工作区仍留在侧边栏原位，刷新页面及重启 server 后依然常驻，点 `+` 可直接恢复新建会话；
-   - 普通工作区（`0` 会话与 `>= 1` 会话）点 `···` →「关闭工作区」**均弹出二次确认框**（含右上角 `×`、`取消` 默认聚焦、禁点空白关闭、`Esc` 关闭）；确认后 `N` 会话全部关闭、若其中包含当前 `activeId` 终端则平稳进入「会话已结束」、普通工作区从侧边栏移除且重启不复活；
+   - 普通工作区（`0` 会话与 `>= 1` 会话）点 `···` →「关闭工作区」**均弹出二次确认框**（含右上角 `×`、`取消` 默认聚焦、禁点空白关闭、`Esc` 关闭）；确认后 `N` 会话全部关闭、激活终端进入「会话已结束」、普通工作区从侧边栏移除且重启不复活、焦点按规则落回；
    - `/tmp` 在 `0` 会话时仅显示 `+` 不显示 `···`；有会话时显示 `···` →「关闭全部临时会话」→ 二次确认后清空所有 `/tmp` 会话并保留 `/tmp` 分组；
-   - 模拟 `POST /api/workspaces/close` 部分失败（`503`）时，弹窗保留展示错误、已关会话移除、工作区不消失、重试后成功关闭；
-   - 布局量化断言：所有测试视口下工作区头部单行无换行、`scrollWidth <= clientWidth`、桌面细指针悬停 `+`/`···` 与标题零重叠且点击后不残留、移动 `360px`/`375px` 标题剩余宽度充足。
+   - 部分失败（`503`）专项用例保证 mock/真实状态一致（1 个会话真实关闭 + 另 1 个模拟失败，后续 `/api/term` 不复活已关行），验证弹窗保留展示错误、工作区不消失、重试后成功关闭；并补充新工作区接口鉴权重定向触发 `authExpired` 定向验证；
+   - 布局量化断言：深/浅双主题下全视口工作区头部单行无换行、`scrollWidth <= clientWidth`、桌面细指针悬停 `+`/`···` 全显且与标题零重叠、点击后不残留、移动 `360px`/`375px` 下 `h2` `>= 180px` 且 `<bdi>` `>= 140px`、桌面粗指针 `220px` 实际命中媒体查询并量测 `28px` 手柄与 `32px` 按钮。
 4. **既有全量回归**：
-   - 使用内嵌前端二进制在独立临时 `LIMPET_HOME` 完整跑通 `tests/limet-reconnect-browser-test.mjs` 全部 `S1–S10`；
+   - 显式传入独立临时 `LIMPET_HOME` 与空闲 `PORT`/`PORT+2`，使用内嵌前端二进制完整跑通 `tests/limet-reconnect-browser-test.mjs` 全部 `S1–S10`；
    - 核对正式服 `~/.limpet` 与既有 `~/.limpet-dev` 未受任何扰动。
