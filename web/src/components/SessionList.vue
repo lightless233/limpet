@@ -813,29 +813,10 @@ async function openCreate(preset: Preset = 'shell', cwd = '', trigger?: HTMLButt
 
 defineExpose({ openCreate })
 
-let outsidePointer: number | null = null
-function isOutside(e: PointerEvent) {
-  const bounds = dialog.value!.getBoundingClientRect()
-  return e.clientX < bounds.left || e.clientX > bounds.right || e.clientY < bounds.top || e.clientY > bounds.bottom
-}
-const lightDismiss = 'closedBy' in HTMLDialogElement.prototype ? {} : {
-  pointerdown(e: PointerEvent) {
-    outsidePointer = e.isPrimary && e.button === 0 && isOutside(e) ? e.pointerId : null
-  },
-  pointerup(e: PointerEvent) {
-    if (outsidePointer === e.pointerId && isOutside(e)) dialog.value?.close()
-    outsidePointer = null
-  },
-  pointercancel() {
-    outsidePointer = null
-  },
-}
-
 function onDialogClose() {
   const el = dialog.value
   if (!el || el.open) return
   el.returnValue = ''
-  outsidePointer = null
   resetDirBrowser()
   action.value = null
   if (dialogTrigger) restoreActionFocus(dialogTrigger)
@@ -1145,20 +1126,20 @@ function fmtTime(iso: string) {
       </div>
     </div>
 
-    <dialog ref="dialog" closedby="any" class="session-dialog" aria-labelledby="session-action-title"
-      @cancel="onDialogCancel" @close="onDialogClose" v-on="lightDismiss">
+    <dialog ref="dialog" closedby="closerequest" class="session-dialog" aria-labelledby="session-action-title"
+      @cancel="onDialogCancel" @close="onDialogClose">
+      <div v-if="action && !dirOpen" class="mb-3 flex min-w-0 items-center justify-between gap-2">
+        <h2 id="session-action-title" class="font-semibold">{{ actionTitle }}</h2>
+        <button type="button" class="icon-btn shrink-0" aria-label="关闭窗口" title="关闭" @click="dialog?.close()">
+          <AppIcon name="close" class="size-4" />
+        </button>
+      </div>
       <div v-if="action?.mode === 'create' && dirOpen" class="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3">
-        <div class="flex min-w-0 items-center justify-between gap-2">
-          <div class="flex min-w-0 items-center gap-1.5">
-            <button type="button" class="icon-btn shrink-0" aria-label="返回新建会话" title="返回" @click="closeDirPicker">
-              <AppIcon name="back" class="size-4" />
-            </button>
-            <h2 id="session-action-title" class="truncate font-semibold">选择文件夹</h2>
-          </div>
-          <button type="button" class="icon-btn shrink-0"
-            aria-label="关闭窗口" title="关闭" @click="dialog?.close()">
-            <AppIcon name="close" class="size-4" />
+        <div class="flex min-w-0 items-center gap-1.5">
+          <button type="button" class="icon-btn shrink-0" aria-label="返回新建会话" title="返回" @click="closeDirPicker">
+            <AppIcon name="back" class="size-4" />
           </button>
+          <h2 id="session-action-title" class="truncate font-semibold">选择文件夹</h2>
         </div>
 
         <form class="flex min-w-0 gap-1.5" @submit.prevent="jumpDir">
@@ -1255,7 +1236,6 @@ function fmtTime(iso: string) {
       </div>
 
       <div v-else-if="action?.mode === 'details'" class="grid min-w-0 gap-3">
-        <h2 id="session-action-title" class="font-semibold">{{ actionTitle }}</h2>
         <dl class="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-2 text-[length:var(--limpet-size-ui)] [&>dt]:text-[var(--limpet-muted)] [&>dd]:wrap-anywhere">
           <dt>会话名</dt>
           <dd><bdi>{{ action.snapshot.name }}</bdi></dd>
@@ -1288,7 +1268,6 @@ function fmtTime(iso: string) {
       </div>
 
       <form v-else-if="action" class="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3" @submit.prevent="submitAction">
-        <h2 id="session-action-title" class="font-semibold">{{ actionTitle }}</h2>
         <p v-if="action.mode === 'close'" class="min-w-0 wrap-anywhere text-[length:var(--limpet-size-ui)] text-[var(--limpet-muted)]">
           关闭「{{ action.name }}」会终止其中的进程。
         </p>
