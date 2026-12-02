@@ -31,10 +31,10 @@
   - `decodeResize` 继续严格要求 `cols` 与 `rows` 显式存在；对非零有效尺寸申报忽略 `restore`，`bridge.go` 仅在 `cols == 0 && rows == 0 && restore == true` 时透传 `restore: true`。
   - `wideDims` 在 `startSession` 以启动尺寸初始化，在锁内 `resize` 实际变更 `curCols/curRows` 后按 `cols >= gridCols || cols >= wideDims.Cols` 更新（纯列数规则，无设备类型判断）。
   - `readViewer` 处理 `ftResize` 时在持有 `inputMu` 下更新 `v.dims`、`v.locked` 与 `s.owner`；仅当 `v.locked && restore` 时，进入单次 `gridMu` 临界区按 Spec §2.2 三级优先级（在线 `>= 80` 最宽未锁定端 → `wideDims` → 在线 `> curCols` 最宽未锁定端，枚举时按 `gridMu → viewersMu`）比较 `target.Cols > curCols` 并直接调用锁内 resize 变更 PTY/网格与广播 `ftSize`（避免自锁与 TOCTOU，绝不把锁定 viewer 设为 `s.owner`）。
-  - `rebuildFor` 在备用屏分支对影子网格排除 `FormatterExtraModes`（阻断主屏 `?2004h` 越屏泄漏），并按真实网格 `Mode(ModeBracketedPaste)` 判定：若为 `true`，在整份快照最开头前置 `\x1b[?2004h`（首块即生效）。
+  - `rebuildFor` 在备用屏分支保留影子网格其余主屏模式（不剔除 `FormatterExtraModes`，保护 CLI `\x1b[?1049l` 退出备用屏时还原 DECOM `?6h` 等状态），仅在 `gridMu` 锁内抑制影子网格自身的 `ModeBracketedPaste` 输出（临时 `SetMode(ModeBracketedPaste, false)` 格式化后恢复），并按真实网格 `Mode(ModeBracketedPaste)` 判定：若为 `true`，在整份快照最开头前置 `\x1b[?2004h`（首块即生效）。
   - 既有 `TestCLIWorkerActiveSize` 中纯 `resizeMsg{}` 保持网格不变。
 - **完成依据**：
-  - `go test -race -count=1 ./server` 全绿，覆盖 Spec §5.1 全部场景（含旧连接在途 `ftInput` 与旧 `restore:true` 乱序收敛断言、CLI owner 保留 `SIGWINCH`、4/4 主备屏 2004 组合在「仅解析首块」与「全量完成」两个节点的一致性、以及 Bridge 过滤）。
+  - `go test -race -count=1 ./server` 全绿，覆盖 Spec §5.1 全部场景（含旧连接窄屏在途 `ftInput` 与旧 `restore:true` 乱序恢复、旧连接 `>= 80` 列晚到输入合法更新 `wideDims` 两种情形、CLI owner 保留 `SIGWINCH`、4/4 主备屏 2004 组合在「仅解析首块」与「全量完成」两个节点的一致性、主屏 DECOM `?6h` 经 `?1049l` 保持断言，以及 Bridge 过滤）。
 
 ---
 
@@ -67,13 +67,13 @@
   - 实时输入框三条入口（`paste`、`beforeinput(insertFromPaste)`、`input(insertFromPaste)` 兜底）共享同一套选区编辑语义（`'\x7f'.repeat(before.length - start)` + `encodePaste(pasted, bracketed)` + `suffix`，仅包裹粘贴片段本身）与 DOM 改写前 IME 基线固定规则：
     - `paste` 拦截单行与多行非空粘贴、`preventDefault()`，先处理挂起组合态（`ended` 同步 flush，未结束取消），再按当前逻辑选区发送并复位镜像；
     - `beforeinput(insertFromPaste)` 在 DOM 改写前先处理挂起组合态（避免后续 `flushComposition` 读到含粘贴 DOM 导致双发），记录编辑前逻辑选区与代次供兜底一次性消费；若事件可取消且携带非空文本，直接 `preventDefault()` 并提交；
-    - `input(insertFromPaste)` 仅在前两层未取消时作为兜底，优先消费 `beforeinput` 记录的选区；若无前置记录，直接取消挂起组合态（严禁再 `flushComposition` 读已改写 DOM），按前后缀还原并在无前置记录且无 `event.data` 的同值替换下安全降级为无操作；明示单行 `<input type="search">` DOM 已丢失换行时仅使用浏览器仍保留的数据。
+    - `input(insertFromPaste)` 仅在前两层未取消时作为兜底，优先消费 `beforeinput` 记录的选区；若无前置记录且挂起组合态（DOM 已混入未提交预编辑文本与粘贴文本），直接取消组合态、熄灭粘性 `Ctrl`、复位镜像并安全降级为无操作（严禁再 `flushComposition` 或差分污染 DOM）；若无前置记录且无挂起组合态，按前后缀还原并在无前置记录且无 `event.data` 的同值替换下安全降级为无操作；明示单行 `<input type="search">` DOM 已丢失换行时仅使用浏览器仍保留的数据。
   - 多行输入条（`sendDraft`）：
     - 保持本地 `<textarea>` 粘贴可编辑及既有 `Enter` / `Shift+Enter` / IME 拦截；
     - 空草稿点「发送」仅发 `\r`；
     - `bracketed === true` 且编码正文非空时，正文全部排队成功后立即清空草稿，再以独立发送调用发送 `\r`；`bracketed === false` 时规范化正文与可选 `\r` 合发；断开或本地发送失败保留草稿。
 - **完成依据**：
-  - `npm --prefix web test` 全绿，覆盖编码、选区替换、同值替换与全部既有移动/桌面输入测试。
+  - `npm --prefix web test` 全绿，覆盖编码、选区替换、同值替换、无前置且挂起 IME 组合态时的混合 DOM 安全复位无操作，以及全部既有移动/桌面输入测试。
 
 ---
 
