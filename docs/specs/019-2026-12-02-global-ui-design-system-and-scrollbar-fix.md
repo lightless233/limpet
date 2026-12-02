@@ -1,7 +1,7 @@
 # Spec 019：全局 UI 设计系统重建、视觉质感精修与锁宽双滚动条根治
 
 - 日期：2026-12-02
-- 状态：定稿（已过工程审计，可实施）
+- 状态：已实施并上线验收通过（`fc67d0c`）
 - 关联与范围：
   - **纯前端**（`web/`：`package.json`、`pnpm-lock.yaml`、`src/style.css`、`src/App.vue`、`src/components/AppIcon.vue`、`src/components/SessionList.vue`、`src/components/SessionStatus.vue`、`src/components/TerminalView.vue`）；依赖通过 `pnpm` 安装并更新 `web/pnpm-lock.yaml`（仓库锁文件为 `pnpm-lock.yaml`，不得另建 `package-lock.json`）；**零后端改动**（`server/`、`go.mod`、`go.sum` 不变），不触碰正式 `~/.limpet`、共享开发 `~/.limpet-dev/settings.json` 与 `~/.limpet-dev/order.json`；
   - **既有功能契约保留与视觉替代声明**：完整保留 [Spec 010](010-2026-11-28-workspace-grouping-and-preset-launch.md)、[Spec 012](012-2026-11-30-harness-status-and-attention-indicators.md)、[Spec 015](015-2026-12-01-resizable-sidebar-and-icon-rail.md)、[Spec 016](016-2026-12-01-session-keepalive-pool.md)、[Spec 018](018-2026-12-02-lock-width-restore-and-mobile-bracketed-paste.md) 的全部核心业务行为；本 Spec 显式替代以下旧视觉/局部实现条款：Spec 010/017 的顶部 `▾` 拆分菜单与工作区 `···` 入口、Spec 012/017 中未选中 `done` 会话的通高左条与重底色、Spec 008 中已冗余的 `.terminal-pan` 镜像横滚轨；

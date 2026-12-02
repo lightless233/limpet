@@ -1,6 +1,6 @@
 # Spec 018：锁定原宽恢复宽屏与移动端双输入框原生 Bracketed Paste
 
-- **状态**：待复审
+- **状态**：已实施并上线验收通过（`3ad352d`）
 - **日期**：2026-12-02
 - **关联文档**：[Spec 006](./006-2026-11-26-local-cli-attach.md)、[Spec 007](./007-2026-11-26-web-ui-pwa-and-lock-width.md)、[Spec 016](./016-2026-12-01-session-keepalive-pool.md)、[Plan 018](../plans/018-2026-12-02-lock-width-restore-and-mobile-bracketed-paste.md)
 

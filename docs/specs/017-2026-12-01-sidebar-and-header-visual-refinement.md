@@ -1,7 +1,7 @@
 # Spec 017：侧边栏与终端顶栏整体视觉与交互精修
 
 - 日期：2026-12-01
-- 状态：定稿（可实施）
+- 状态：已实施并上线验收通过（`bfd0e50`，后续视觉精修见 Spec 019）
 - 关联与范围：
   - 纯前端与既有回归对齐（`web/`、`tests/limet-reconnect-browser-test.mjs` 仅同步 `S10` 新菜单交互）；**零后端改动**：不修改 `server/`、`go.mod`、`go.sum` 及任何 HTTP / WebSocket 协议，不修改共享开发 home 的 `~/.limpet-dev/settings.json` 与 `~/.limpet-dev/order.json`；
   - 保留既有 [Spec 010](010-2026-11-28-workspace-grouping-and-preset-launch.md) 工作区分组/排序/预设新建、[Spec 012](012-2026-11-30-harness-status-and-attention-indicators.md) Harness 状态感知与提示、[Spec 015](015-2026-12-01-resizable-sidebar-and-icon-rail.md) 侧栏自由调宽（`220–480px`）与 `56px` 图标轨、以及 [Spec 016](016-2026-12-01-session-keepalive-pool.md) 6 会话保活池的全部契约。
