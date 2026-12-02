@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  INPUT_SENTINEL, canCommitComposition, canStartPinch, clampFontSize, inputDelta, inputText,
-  multilinePaste, navigationInput, pinchFontSize, readStoredFontSize, stickyControl, syncInput,
+  INPUT_SENTINEL, canCommitComposition, canStartPinch, clampFontSize, encodePaste, inputDelta,
+  inputSelection, inputText, navigationInput, pasteAfterInput, pasteEdit, pinchFontSize,
+  readStoredFontSize, stickyControl, syncInput,
 } from '../src/mobile-input.ts'
 
 test('sync sends only the changed Unicode tail, with deletes and inserts in one payload', () => {
@@ -52,10 +53,49 @@ test('navigation permits browser handling when any modifier is held', () => {
   assert.equal(navigationInput({ key: 'Enter', ...plain }), undefined)
 })
 
-test('paste encodes multiline text and sticky Ctrl accepts only the terminal ASCII range', () => {
-  assert.equal(multilinePaste('abc', true), undefined)
-  assert.equal(multilinePaste('a\r\nb\nc\rd', false), 'a\rb\rc\rd')
-  assert.equal(multilinePaste('a\nb', true), '\x1b[200~a\rb\x1b[201~')
+test('paste encodes single and multiline text in both terminal modes', () => {
+  const wrap = (text) => '\x1b[200~' + text + '\x1b[201~'
+  for (const [text, normalized] of [['abc', 'abc'], ['a\r\nb\nc\rd', 'a\rb\rc\rd']]) {
+    assert.equal(encodePaste(text, false), normalized)
+    assert.equal(encodePaste(text, true), wrap(normalized))
+  }
+  for (const bracketed of [true, false]) assert.equal(encodePaste('', bracketed), '')
+  assert.equal(encodePaste('a' + wrap('b') + 'c', true), wrap('abc'))
+  assert.equal(encodePaste(wrap(''), true), '')
+  assert.equal(encodePaste(wrap('b'), false), wrap('b'))
+})
+
+test('paste editing counts code points and keeps the replayed suffix outside the paste block', () => {
+  const marker = INPUT_SENTINEL
+  assert.deepEqual(inputSelection(marker, true, 1, 1), { start: 0, end: 0 })
+  assert.deepEqual(inputSelection(marker + 'a😀b', true, 2, 4), { start: 1, end: 2 })
+  assert.deepEqual(inputSelection('a😀b' + marker, true, 1, 3), { start: 1, end: 2 })
+  assert.equal(pasteEdit('', { start: 0, end: 0 }, '新', true), '\x1b[200~新\x1b[201~')
+  assert.equal(pasteEdit('a😀', { start: 2, end: 2 }, 'x', true), '\x1b[200~x\x1b[201~')
+  assert.equal(pasteEdit('a😀bc', { start: 1, end: 3 }, 'x\ny', true), '\x7f\x7f\x7f\x1b[200~x\ry\x1b[201~c')
+  assert.equal(pasteEdit('a😀bc', { start: 1, end: 3 }, 'x\ny', false), '\x7f\x7f\x7fx\ryc')
+})
+
+test('input paste consumes its recorded selection or reconstructs the edited interval', () => {
+  const selection = { start: 1, end: 2 }
+  const sameValue = '\x7f\x7f\x1b[200~😀\x1b[201~c'
+  assert.equal(pasteAfterInput('a😀c', 'a😀c', '😀', 2, selection, false, true), sameValue)
+  assert.equal(pasteAfterInput('a😀c', 'a😀c', null, 2, selection, false, true), sameValue)
+  assert.equal(pasteAfterInput('a😀c', 'a😀c', '😀', 2, undefined, false, true), sameValue)
+  assert.equal(pasteAfterInput('abc', 'aXYc', null, 3, selection, false, true), '\x7f\x7f\x1b[200~XY\x1b[201~c')
+  assert.equal(pasteAfterInput('abc', 'aXYc', 'X\nY', 3, selection, false, true), '\x7f\x7f\x1b[200~X\rY\x1b[201~c')
+  assert.equal(pasteAfterInput('a😀c', 'aXYc', null, 3, undefined, false, true), '\x7f\x7f\x1b[200~XY\x1b[201~c')
+  assert.equal(pasteAfterInput('a😀c', 'a😀c', null, 2, undefined, false, true), '')
+  assert.equal(pasteAfterInput('aaba', 'aabba', 'abb', 4, undefined, false, true), '\x7f\x7f\x7f\x1b[200~abb\x1b[201~a')
+})
+
+test('input-only paste discards mixed preedit and pasted text while composition is pending', () => {
+  for (const data of [null, 'paste']) {
+    assert.equal(pasteAfterInput('a', 'a未提交paste', data, 9, undefined, true, true), '')
+  }
+})
+
+test('sticky Ctrl accepts only the terminal ASCII range', () => {
   assert.deepEqual(stickyControl('c'), Uint8Array.of(3))
   assert.deepEqual(stickyControl('C'), Uint8Array.of(3))
   assert.deepEqual(stickyControl('@'), Uint8Array.of(0))

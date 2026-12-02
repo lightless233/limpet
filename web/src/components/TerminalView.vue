@@ -46,8 +46,9 @@ import { visibleStatus, type SessionStatus as SessionStatusFields } from '../att
 import { terminalIme } from '../terminal-ime'
 import { isConnectionTimedOut, type TerminalStatus } from '../terminal-pool'
 import {
-  INPUT_SENTINEL, MAX_FONT_SIZE, MIN_FONT_SIZE, canCommitComposition, clampFontSize, inputText,
-  multilinePaste, navigationInput, pinchFontSize, readStoredFontSize, stickyControl, syncInput,
+  INPUT_SENTINEL, MAX_FONT_SIZE, MIN_FONT_SIZE, canCommitComposition, clampFontSize, encodePaste,
+  inputSelection, inputText, navigationInput, pasteAfterInput, pasteEdit, pinchFontSize,
+  readStoredFontSize, stickyControl, syncInput, type PasteSelection,
 } from '../mobile-input'
 import { clamp, isTouchContextMenu, type ContextGesture } from '../terminal-selection'
 import { terminalCanvasSelection, type CanvasSelection, type SelectionOverlay } from '../terminal-canvas-selection'
@@ -1178,10 +1179,13 @@ function toggleComposer() {
 }
 
 function sendDraft(enter: boolean) {
-  if (sendUserInput(encoder.encode(draft.value + (enter ? '\r' : '')))) {
-    draft.value = ''
-    composerInput.value?.focus({ preventScroll: true })
-  }
+  const bracketed = term.value?.modes.bracketedPasteMode ?? false
+  const body = encodePaste(draft.value, bracketed)
+  const separateEnter = enter && bracketed && !!body
+  if (!sendUserInput(encoder.encode(body + (enter && !separateEnter ? '\r' : '')))) return
+  draft.value = ''
+  if (separateEnter) sendUserInput(encoder.encode('\r'))
+  composerInput.value?.focus({ preventScroll: true })
 }
 
 function composerEnter(e: KeyboardEvent) {
@@ -1197,6 +1201,7 @@ function composerEnter(e: KeyboardEvent) {
 let inputGen = 0
 let synced = ''
 let sentinel = false
+let pendingPaste: (PasteSelection & { gen: number }) | undefined
 type RealtimeComposition = { gen: number; input: HTMLInputElement; ended: boolean }
 let composition: RealtimeComposition | undefined
 let compositionTimer = 0
@@ -1229,6 +1234,7 @@ function realtimeFocus() {
 
 function resetRealtimeInput() {
   inputGen++
+  pendingPaste = undefined
   synced = ''
   sentinel = false
   const input = realtimeInput.value
@@ -1266,6 +1272,7 @@ function startComposition(event: CompositionEvent) {
   const input = realtimeInput.value
   if (!input || input !== event.currentTarget || !realtimeActive()) return
   clearTimeout(compositionTimer)
+  pendingPaste = undefined
   composition = { gen: inputGen, input, ended: false }
 }
 
@@ -1297,7 +1304,20 @@ function realtimeBlur() {
 
 function realtimeBeforeInput(event: InputEvent) {
   const input = realtimeInput.value
-  if (!input || composition?.input === input || event.isComposing || !realtimeActive()) return
+  pendingPaste = undefined
+  if (!input || event.defaultPrevented || !realtimeActive()) return
+  if (event.inputType === 'insertFromPaste') {
+    prepareRealtimePaste()
+    const selection = realtimeSelection(input)
+    pendingPaste = { ...selection, gen: inputGen }
+    const text = event.dataTransfer?.getData('text/plain') || event.data
+    if (event.cancelable && text) {
+      event.preventDefault()
+      finishRealtimePaste(pasteEdit(synced, selection, text, term.value?.modes.bracketedPasteMode ?? false))
+    }
+    return
+  }
+  if (composition?.input === input || event.isComposing) return
   if (event.cancelable && event.inputType === 'deleteContentBackward' && sentinel && input.value === INPUT_SENTINEL) {
     event.preventDefault()
     if (!sendUserInput(Uint8Array.of(0x7f))) resetRealtimeInput()
@@ -1313,8 +1333,24 @@ function sendStickyControl(bytes: Uint8Array) {
 
 function realtimeEdit(event: InputEvent) {
   const input = realtimeInput.value
-  if (!input || event.currentTarget !== input || composition?.input === input) return
+  if (!input || event.currentTarget !== input) return
+  const selection = pendingPaste?.gen === inputGen ? pendingPaste : undefined
+  pendingPaste = undefined
   const type = event.inputType ?? ''
+  if (type === 'insertFromPaste' && realtimeActive()) {
+    ctrlSticky.value = false
+    const payload = pasteAfterInput(
+      synced, inputText(input.value, sentinel, input.selectionEnd), event.data,
+      realtimeSelection(input).end, selection, !!composition, term.value?.modes.bracketedPasteMode ?? false,
+    )
+    if (!selection && composition) {
+      clearTimeout(compositionTimer)
+      composition = undefined
+    }
+    finishRealtimePaste(payload)
+    return
+  }
+  if (composition?.input === input) return
   if (event.isComposing || type === 'insertCompositionText' || type === 'deleteCompositionText') return
   if (!realtimeActive()) {
     resetRealtimeInput()
@@ -1328,15 +1364,33 @@ function realtimeEdit(event: InputEvent) {
   syncRealtime(input)
 }
 
-function realtimePaste(event: ClipboardEvent) {
+function realtimeSelection(input: HTMLInputElement): PasteSelection {
+  const start = input.selectionStart ?? input.value.length
+  return inputSelection(input.value, sentinel, start, input.selectionEnd ?? start)
+}
+
+function prepareRealtimePaste() {
   ctrlSticky.value = false
-  const text = event.clipboardData?.getData('text/plain')
-  if (text === undefined) return
-  const payload = multilinePaste(text, term.value?.modes.bracketedPasteMode ?? false)
-  if (payload === undefined) return
-  event.preventDefault()
-  sendUserInput(encoder.encode(payload))
+  if (composition?.ended) flushComposition(composition)
+  else if (composition) {
+    clearTimeout(compositionTimer)
+    composition = undefined
+  }
+}
+
+function finishRealtimePaste(payload: string) {
+  if (payload) sendUserInput(encoder.encode(payload))
   resetRealtimeInput()
+}
+
+function realtimePaste(event: ClipboardEvent) {
+  const input = realtimeInput.value
+  if (!input || event.defaultPrevented || !realtimeActive()) return
+  const text = event.clipboardData?.getData('text/plain')
+  if (!text) return
+  event.preventDefault()
+  prepareRealtimePaste()
+  finishRealtimePaste(pasteEdit(synced, realtimeSelection(input), text, term.value?.modes.bracketedPasteMode ?? false))
 }
 
 function sendRealtimeControl(bytes: string, syncTail = false): boolean {
