@@ -106,6 +106,18 @@ func TestStoreOpenAndReaders(t *testing.T) {
 			t.Fatalf("running=%t: scrollback = %d: %v", running, got, err)
 		}
 	}
+
+	// 模拟人工 cp 恢复的 0644 数据库文件：应自动收紧为 0600 并正常打开。
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reopened := testStore(t, dir)
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("reopened database permissions = %v, %v; want 0600", info, err)
+	}
+	if got, err := queryScrollback(ctx, reopened.db); err != nil || got != 23456 {
+		t.Fatalf("reopened scrollback = %d: %v", got, err)
+	}
 }
 
 func TestStoreMigration(t *testing.T) {

@@ -85,8 +85,12 @@ func openStore(path string) (_ *store, err error) {
 	}
 	if info, err := os.Stat(path); err != nil {
 		return nil, err
-	} else if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-		return nil, fmt.Errorf("数据库须为权限 0600 的普通文件（当前 %v）", info.Mode())
+	} else if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("数据库路径须为普通文件（当前 %v）", info.Mode())
+	} else if info.Mode().Perm() != 0o600 {
+		if err := os.Chmod(path, 0o600); err != nil {
+			return nil, fmt.Errorf("修正数据库权限为 0600: %w", err)
+		}
 	}
 	dsn, err := sqliteDSN(path, "busy_timeout(5000)", "foreign_keys(ON)", "synchronous(NORMAL)")
 	if err != nil {
