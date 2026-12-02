@@ -246,9 +246,7 @@ onBeforeUnmount(() => {
             <AppIcon name="terminal" :size="20" />
           </span>
           <p>选择一个会话开始</p>
-          <button v-if="!store.authExpired.value" type="button"
-            class="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[var(--limpet-line)] bg-[color-mix(in_srgb,var(--limpet-control)_55%,transparent)] px-3 text-[12.5px] text-[var(--limpet-text-secondary)] hover:bg-[var(--limpet-hover)] hover:text-[var(--limpet-text)] active:bg-[var(--limpet-pressed)]"
-            @click="list?.openCreate()">
+          <button v-if="!store.authExpired.value" type="button" class="btn-surface" @click="list?.openCreate()">
             <AppIcon name="add" /> 新建会话
           </button>
         </div>

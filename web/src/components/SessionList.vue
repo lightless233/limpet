@@ -978,7 +978,7 @@ function fmtTime(iso: string) {
     </header>
 
     <button v-if="!isRail && !authExpired" ref="createButton" type="button"
-      class="sidebar-create mx-3 mt-2.5 mb-1 flex shrink-0 items-center gap-1.5 whitespace-nowrap"
+      class="sidebar-create btn-surface mx-3 mt-2.5 mb-1 flex shrink-0 whitespace-nowrap"
       @click="openCreate()">
       <AppIcon name="add" /> 新建会话
     </button>
@@ -1024,7 +1024,7 @@ function fmtTime(iso: string) {
             <button type="button" class="workspace-toggle flex w-full min-w-0 items-center gap-1.5 text-left font-medium"
               :aria-expanded="!collapsed.has(group.key)" :aria-controls="workspaceListId + '-' + index"
               @click="setCollapsed(group.key, !collapsed.has(group.key))">
-              <AppIcon name="down" :size="14" class="shrink-0 text-[var(--limpet-subtle)] motion-safe:transition-transform" :class="{ '-rotate-90': collapsed.has(group.key) }" />
+              <AppIcon :name="collapsed.has(group.key) ? 'folder' : 'folderOpen'" :size="14" class="workspace-folder shrink-0 text-[var(--limpet-subtle)]" />
               <bdi class="min-w-0 flex-1 truncate" dir="ltr" :title="group.key || '~'">{{ group.title }}</bdi>
               <span v-if="collapsed.has(group.key)" class="workspace-count shrink-0 tabular-nums text-[var(--limpet-subtle)]"
                 aria-hidden="true">{{ group.items.length }}</span>
@@ -1346,18 +1346,6 @@ function fmtTime(iso: string) {
   user-select: none;
 }
 
-.sidebar-create {
-  height: 32px;
-  padding-inline: 9px;
-  border: 1px solid var(--limpet-line);
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--limpet-control) 55%, transparent);
-  color: var(--limpet-text-secondary);
-  font-size: 12.5px;
-}
-
-.sidebar-create:hover { background: var(--limpet-hover); color: var(--limpet-text); }
-.sidebar-create:active { background: var(--limpet-pressed); }
 .sidebar-footer { font-size: var(--limpet-size-ui); }
 
 .session-list[data-sidebar-mode="rail"] { padding-inline: var(--limpet-safe-left) 0; }
@@ -1531,6 +1519,7 @@ function fmtTime(iso: string) {
 }
 
 .workspace-heading:hover .workspace-toggle { color: var(--limpet-text-secondary); }
+.workspace-heading:hover .workspace-folder { color: var(--limpet-muted); }
 .workspace-count { font-size: var(--limpet-size-meta); }
 .drag-handle { display: none; touch-action: none; color: var(--limpet-muted); }
 .drag-handle[data-disabled] { opacity: 0.5; }
@@ -1548,7 +1537,6 @@ function fmtTime(iso: string) {
 }
 
 @media (pointer: coarse) {
-  .sidebar-create { height: 40px; }
   .workspace-heading, .workspace-toggle { min-height: 38px; }
 
   .drag-handle {
@@ -1581,13 +1569,13 @@ function fmtTime(iso: string) {
   .row-action-trigger { opacity: 0; pointer-events: none; }
   .session-menu-trigger { position: absolute; inset: 4px 6px auto auto; margin: 0; }
 
-  .workspace-heading:is(:hover, :focus-within, :has(.workspace-menu-trigger:is([aria-expanded="true"], [aria-busy="true"]))) {
+  .workspace-heading:is(:hover, :has(:focus-visible), :has(.workspace-menu-trigger:is([aria-expanded="true"], [aria-busy="true"]))) {
     & > h2 { padding-inline-end: 26px; }
     & .workspace-count { display: none; }
     & .workspace-actions > button { opacity: 1; pointer-events: auto; }
   }
 
-  .session-row:is(:hover, :focus-within, :has(.session-menu-trigger[aria-expanded="true"])) {
+  .session-row:is(:hover, :has(:focus-visible), :has(.session-menu-trigger[aria-expanded="true"])) {
     & .session-menu-trigger { opacity: 1; pointer-events: auto; }
     & :deep(.session-status-label) { opacity: 0; pointer-events: none; }
     & .session-summary:not(:has(.session-status-label)) { padding-inline-end: 28px; }
