@@ -1,7 +1,7 @@
 # Spec 020：SQLite 本地存储底座迁移（统一收口 JSON 状态文件）
 
 - 日期：2026-12-02
-- 状态：已定稿（待实施）
+- 状态：已实施并上线验收通过（`8a49d0b`）
 - 关联与范围：
   - **纯后端存储层迁移**（`server/`、`go.mod`、`go.sum`），将当前分散在 `LIMPET_HOME` 下的 3 份本地持久化 JSON 状态文件（`sessions.json`、`settings.json`、`order.json`）统一迁移并收口到单一 SQLite 数据库 `LIMPET_HOME/limpet.db`；
   - **零前端改动**（`web/` 不变）、**零对外 HTTP 正常/业务契约破坏**（`GET/PUT /api/settings`、`GET/PUT /api/order`、`GET/POST /api/term`、`GET /api/workspaces`、`GET/POST /api/dirs`、`GET /api/ws/*` 全部请求/响应格式保持向后兼容）、**零 worker 通信帧协议变更**（`proto.go` 不变）；
