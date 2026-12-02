@@ -1,6 +1,6 @@
 # Spec 018：锁定原宽恢复宽屏与移动端双输入框原生 Bracketed Paste
 
-- **状态**：待复审
+- **状态**：已定稿（待实施）
 - **日期**：2026-12-02
 - **关联文档**：[Spec 006](./006-2026-11-26-local-cli-attach.md)、[Spec 007](./007-2026-11-26-web-ui-pwa-and-lock-width.md)、[Spec 016](./016-2026-12-01-session-keepalive-pool.md)、[Plan 018](../plans/018-2026-12-02-lock-width-restore-and-mobile-bracketed-paste.md)
 
@@ -68,9 +68,10 @@
      1. 前端**先在即将关闭的旧 WebSocket 上发送 `{"type":"resize","cols":0,"rows":0,"restore":true}`**，随后关闭旧连接并重建新连接；
      2. 新连接在 `onopen` **同样发送一次幂等的 `{"type":"resize","cols":0,"rows":0,"restore":true}`**。
    - 时序与收敛保证：
-     - WebSocket 在同连接内严格 FIFO 且 `close()` 保留已排队帧：旧连接此前发出的任何在途 `ftInput` 必然排在旧连接的 `restore:true` 之前；即使新连接抢先完成恢复后旧连接的晚到 `ftInput` 才到达并短暂压窄 PTY，紧随其后的旧连接 `restore:true` 也会立刻把 PTY 拉回宽屏并锁死旧 viewer（此后旧连接关闭，不再有新输入）；
-     - 若旧连接在关闭瞬间因输出突发或网络半死被提前中断，旧连接不再执行后续输入，由新连接的 `restore:true` 完成宽屏恢复；
-     - 若旧连接已先完成恢复，新连接的 `restore:true` 命中 `target.Cols <= curCols` 为幂等无操作，不产生重复 `SIGWINCH`。
+     - WebSocket 在同连接内严格 FIFO 且 `close()` 保留已排队帧：在旧连接正常交付排队帧的前提下，旧连接此前发出的任何在途 `ftInput` 必排在旧连接的 `restore:true` 之前——即使新连接抢先完成恢复后旧连接的晚到 `ftInput` 短暂压窄 PTY，紧随其后的旧连接 `restore:true` 也会立刻把 PTY 拉回宽屏并锁死旧 viewer；
+     - 若旧连接在关闭前即已失效或被突发输出提前中断（未再交付后续旧输入），由新连接的 `restore:true` 兜底完成宽屏恢复；
+     - 若旧连接已先完成恢复，新连接的 `restore:true` 命中 `target.Cols <= curCols` 为幂等无操作，不产生重复 `SIGWINCH`；
+     - **已知传输异常边界**：为避免引入跨层 `viewerId` 交接令牌与额外握手复杂度，不处理「旧连接恰好在最后一刻 `ftInput` 已送达、紧跟其后的旧 `restore:true` 尚未送达之间突发断链」的极端传输故障；若发生该极端情况，用户再次切换「锁定原宽」即可恢复。
    - 该恢复意图仅绑定本次用户主动切换（`false → true`）发起的连接代次，不写入 `localStorage`；保活池（Spec 016）命中复用、后台会话切回因偏好变化触发的被动重连、页面刷新重进与断线自动重连，在锁定模式下均只发纯锁定帧 `{"type":"resize","cols":0,"rows":0}`。
    - 当用户将「锁定原宽」从 `true` 切回 `false`（切回自适应），维持既有重连后自适应 `fit` 流程不变。
 2. **帧序与布局刷新**：
@@ -90,8 +91,11 @@
      - 当 `bracketedPasteMode === true` 时：先剥离正文内部夹带的 `\x1b[200~` 与 `\x1b[201~]`，若剩余非空则包装为 `\x1b[200~` + 正文 + `\x1b[201~]`；若为空则不发送空粘贴帧；
      - 当 `bracketedPasteMode === false` 时：规范化后非空则直接输出（不加转义包裹），为空则不发送。
    - **清理旧路径**：移除原有「仅多行才视为粘贴」的旧分支，不再保留单行/多行分叉。
-2. **备用屏快照 `?2004l` 校准（服务端）**：
-   - 在 `rebuildFor` 的备用屏分支（主屏影子网格 `sh` + `\x1b[?1049h` + 备用屏真实网格 `rt`）中，查询真实网格当前 `ModeBracketedPaste` 状态：若真实网格未开启 2004，在备用屏回放片段末尾补写 `\x1b[?2004l`，防止主屏曾开启 `?2004h` 污染备用屏模式（覆盖主/备屏 2004 开关全部 4 种组合）。
+2. **备用屏快照 `?2004` 首块生效与隔离（服务端）**：
+   - 在 `rebuildFor` 的备用屏分支（主屏影子网格 `sh` + `\x1b[?1049h` + 备用屏真实网格 `rt`）中：
+     1. 影子网格 `sh` 序列化时排除 `FormatterExtraModes`（与 Spec 011 归档策略一致，保留文本、滚动历史、样式与光标供退出备用屏时还原，但从源头阻断主屏的 `?2004h` 等 DEC 模式越过 `\x1b[?1049h` 泄漏到备用屏）；
+     2. 查询真实网格当前 `Mode(ModeBracketedPaste)`：若为 `true`，在整份快照字节流的最开头（首块第 0 字节，位于 `sh` 之前）前置 `\x1b[?2004h`；若为 `false`，因 `sh` 与 `rt` 均不发出 `?2004h`，整份快照自首块至末尾全程保持 `2004` 关闭。
+   - 由此保证主/备屏 2004 开关全部 4 种组合，无论在**仅解析完首块时**还是**全量回放结束后**，前端 `bracketedPasteMode` 均与真实网格一致，且无须新增协议帧。
 
 ### 3.2 底部「实时输入」单行框（`realtimeInput`）行为
 
@@ -102,16 +106,17 @@
      - 保留后缀 `suffix = before.slice(end).join('')`；
      - 需要从 PTY 尾部删除的字符数 `deletes = before.length - start`；
      - 发送序列按序为：① 若 `deletes > 0` 发送 `'\x7f'.repeat(deletes)`；② 发送按 §3.1 编码后的 `pasted`（**只包裹实际粘贴片段，绝不把 `suffix` 混入 `\x1b[200~...\x1b[201~]`**）；③ 若 `suffix` 非空发送 `suffix`（位于粘贴块之外）。
-   - 该语义同时覆盖空输入、光标在末尾、替换中间选区以及**用相同文本替换选区**，三入口结果完全一致。
-2. **统一 IME 组合态与状态清理**：
-   - 任一粘贴入口接管前，若当前输入框存在待处理的 IME 组合态：
-     - 若 `composition.ended === true`（`compositionend` 已触发、仅在等待零延时 `flushComposition`），先**同步提交**该已结束的组合态（使刚上屏的文字进入 `synced` 并选区更新到末尾），清除定时器，再执行粘贴；
-     - 若 `composition.ended === false`（组合尚未结束），立即取消该组合态与定时器，避免延后 `flushComposition` 把粘贴当裸文本重发或误吞。
-   - 接管粘贴时统一熄灭粘性 `Ctrl`；发送后调用 `resetRealtimeInput()` 复位镜像与哨兵光标。
+   - 该语义覆盖空输入、光标在末尾、替换中间选区；在可获取编辑前选区或事件文本的路径（`paste` 与有 `beforeinput` 前置记录的路径）下同样覆盖**用相同文本替换选区**。
+2. **统一 IME 组合态与状态清理（DOM 改写前固定基线）**：
+   - 凡在浏览器改写 DOM **之前**触发的入口（`paste` 与 `beforeinput(insertFromPaste)`）：若存在待处理的 IME 组合态，先处理组合态再读取基线与选区——
+     - 若 `composition.ended === true`（`compositionend` 已触发、等待零延时 `flushComposition`），先**同步提交**该已结束的组合态（此时 DOM 仍为粘贴前内容，安全并入 `synced`），清除定时器，再记录/使用粘贴前逻辑选区；
+     - 若 `composition.ended === false`（组合尚未结束），立即取消该组合态与定时器，避免延后 `flushComposition` 误把粘贴当裸文本发出或吞掉。
+   - 若少数 WebView 跳过 `beforeinput` 直接触发 `input(insertFromPaste)` 且当时仍挂着待提交组合态：此时 DOM 已被粘贴改写，**严禁**再调 `flushComposition → syncRealtime`（否则会从已含粘贴的 DOM 把正文裸发一次），必须直接取消该组合态与定时器，仅从可信的 `synced` 基线与 `event.data`/新值还原并包裹发送。
+   - 接管粘贴时统一熄灭粘性 `Ctrl`；发送后调用 `resetRealtimeInput()` 复位镜像与哨兵光标并清除临时选区记录。
 3. **三条入口的衔接与防重发**：
-   - **入口 1：原生 `paste` 事件**：读取 `clipboardData.getData('text/plain')`（保留换行），非空时调用 `preventDefault()` 阻止后续 `beforeinput`/`input`，取当前逻辑选区走统一编辑语义发送；空字符串时忽略。
-   - **入口 2：`beforeinput`（`inputType === 'insertFromPaste'`）**：若未被上游 `paste` 拦截，先记录当前编辑前逻辑选区 `[start, end]`（附当前输入代次）供入口 3 兜底；若事件 `cancelable` 且 `dataTransfer?.getData('text/plain') || event.data` 非空，立即 `preventDefault()` 并走统一编辑语义发送（避免单行 `<input>` 剥离换行或触发 `input`）。
-   - **入口 3：`input`（`inputType === 'insertFromPaste'`）兜底**：仅当前两层均未取消默认插入时进入；结合入口 2 记录的编辑前逻辑选区（若无前置 `beforeinput`，按 `synced` 与当前逻辑文本的最长公共前缀 + 最长公共后缀还原 `[start, end]`）与 `event.data` 或新值切片提取 `pasted`，走同一套编辑语义发送并复位镜像。注：若浏览器绕过 `paste` 与 `dataTransfer` 直接写入单行 `<input type="search">`，按 HTML 规范 DOM 值中的换行已被浏览器剥离，本兜底仅使用浏览器仍提供的数据。
+   - **入口 1：原生 `paste` 事件**：读取 `clipboardData.getData('text/plain')`（保留换行），非空时调用 `preventDefault()` 阻止后续 `beforeinput`/`input`，按步骤 2 固定基线后取当前逻辑选区走统一编辑语义发送；空字符串时忽略。
+   - **入口 2：`beforeinput`（`inputType === 'insertFromPaste'`）**：若未被上游 `paste` 拦截，先按步骤 2 固定基线并记录当前编辑前逻辑选区 `[start, end]`（附输入代次，供入口 3 一次性消费）；若事件 `cancelable` 且 `dataTransfer?.getData('text/plain') || event.data` 非空，立即 `preventDefault()` 并走统一编辑语义发送（避免单行 `<input>` 剥离换行或触发 `input`）。
+   - **入口 3：`input`（`inputType === 'insertFromPaste'`）兜底**：仅当前两层均未取消默认插入时进入；若存在匹配的入口 2 前置记录，消费该 `[start, end]` 与 `event.data` 或新值切片提取 `pasted` 走统一编辑语义；若无前置 `beforeinput` 记录，则取消挂起组合态，按 `synced` 与当前逻辑文本的最长公共前缀 + 最长公共后缀还原 `[start, end]`（若既无前置记录、又无 `event.data` 且新旧值完全相同，无法数学区分替换区间，安全降级为无操作）。注：若浏览器绕过 `paste` 与 `dataTransfer` 直接写入单行 `<input type="search">`，按 HTML 规范 DOM 值中的换行已被浏览器剥离，本兜底仅使用浏览器仍提供的数据。
 4. **普通输入不受影响**：
    - 非粘贴的普通打字、中文 IME 组合上屏、语音输入、哨兵退格发 `\x7f`、粘性 `Ctrl` 单字母组合与方向/控制键均维持原有行为不变。
 
@@ -136,7 +141,8 @@
 - **向后兼容**：不破坏 Spec 006 CLI viewer 尺寸所有权语义、Spec 007 纯锁定语义（`TestCLIWorkerActiveSize`）与旧版 worker 兼容性；不修改 `AGENTS.md` 或现有正式会话持久格式。
 - **交付与模式边界（明确接受的已知权衡）**：
   - `sendInput` 继续沿用 64 KiB 分片与本地 WS 排队语义，不引入跨端确认/重传协议（连接传输中途断开时 PTY 可能只收到前缀，多 viewer 输入可能在分片间交错）。
-  - 服务端 `formatVT` 将 `?2004h` 置于快照头部，`rebuildFor` 亦保证备用屏末尾校准 `?2004l`；不额外引入 `ftSnapshotEnd` 协议帧或前端延迟粘贴队列——`ready` 到达至快照首块在 xterm 解析完成之间的极短窗口（通常数十毫秒，用户尚未看到提示符）作为可接受边界，不为此增加跨层协议复杂度。
+  - 服务端 `formatVT`（主屏）与 `rebuildFor` 备用屏前置策略均将真实 `?2004` 状态落在快照首块（第 0 字节起生效），不额外引入 `ftSnapshotEnd` 协议帧或前端延迟粘贴队列；`ready` 到达至快照首块在 xterm 解析完成之间的极短窗口作为可接受边界。
+  - 旧连接关闭与新连接建立并发时，若旧连接恰好在最后一次 `ftInput` 送达后、紧跟其后的旧 `restore:true` 送达前突发断链，属于可接受的传输故障边界（不为此引入跨层 `viewerId` 交接令牌），用户可再次点击「锁定原宽」恢复。
   - 另一个未锁定端后续发出的真实用户输入仍按既有规则晋升并调整 PTY 尺寸。
 - **明确不处理（Non-goals）**：
   - 不将移动端默认改为自动开启「锁定原宽」（方案 A）；
@@ -157,7 +163,7 @@
      - `wideDims` 纯列数规则：桌面 `160×48` → `120×40` 更新为 `120×40`；`>= 80` 存在时手机 `42×30` ↔ `72×20` 不覆写 `wideDims`；CLI 初始 `60×30` 压窄到 `42×30` 后若被 `72×20` 覆盖则记录 `72×20`；
      - 竞态与幂等：刻意扣住旧连接一帧在途 `ftInput`，旧连接紧随其后发 `restore:true` 且新连接先发 `restore:true`，最终 PTY 尺寸收敛到宽屏；已宽时 `restore:true` 不变窄且幂等；纯 `cols=0, rows=0` 不触发恢复；非零有效尺寸携带 `restore:true` 忽略 `restore`；
      - `bridge.go` 仅对 `(0, 0, restore=true)` 透传 `restore`，对非零尺寸剥离 `restore`；
-   - 备用屏 2004 校准覆盖：主屏开+备屏开、主屏开+备屏关、主屏关+备屏开、主屏关+备屏关 4/4 组合回放后的最终 `ModeBracketedPaste` 均与真实网格一致。
+   - 备用屏 2004 回放覆盖：主屏开+备屏开、主屏开+备屏关、主屏关+备屏开、主屏关+备屏关 4/4 组合，同时验证**仅解析首块**（扣住后续快照分块）与**全量回放完成**两个节点上的 `ModeBracketedPaste` 均与真实网格一致。
 2. **前端单测（`npm --prefix web test`）**：
    - 统一粘贴编码单测覆盖：单行/多行、`bracketed` 开/关、CRLF/LF 规范化、空串、内嵌 `\x1b[200~`/`\x1b[201~]` 剥离与剥离后为空；
    - 实时输入统一粘贴选区编辑逻辑覆盖：空输入、末尾追加、中间选区替换（仅粘贴片段被包裹、后缀保留在粘贴块外）、同值替换与无 `beforeinput` 时的前后缀还原。

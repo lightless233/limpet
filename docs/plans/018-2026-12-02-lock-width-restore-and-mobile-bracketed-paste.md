@@ -31,10 +31,10 @@
   - `decodeResize` 继续严格要求 `cols` 与 `rows` 显式存在；对非零有效尺寸申报忽略 `restore`，`bridge.go` 仅在 `cols == 0 && rows == 0 && restore == true` 时透传 `restore: true`。
   - `wideDims` 在 `startSession` 以启动尺寸初始化，在锁内 `resize` 实际变更 `curCols/curRows` 后按 `cols >= gridCols || cols >= wideDims.Cols` 更新（纯列数规则，无设备类型判断）。
   - `readViewer` 处理 `ftResize` 时在持有 `inputMu` 下更新 `v.dims`、`v.locked` 与 `s.owner`；仅当 `v.locked && restore` 时，进入单次 `gridMu` 临界区按 Spec §2.2 三级优先级（在线 `>= 80` 最宽未锁定端 → `wideDims` → 在线 `> curCols` 最宽未锁定端，枚举时按 `gridMu → viewersMu`）比较 `target.Cols > curCols` 并直接调用锁内 resize 变更 PTY/网格与广播 `ftSize`（避免自锁与 TOCTOU，绝不把锁定 viewer 设为 `s.owner`）。
-  - `rebuildFor` 在备用屏分支查询真实网格 `Mode(ModeBracketedPaste)`，若为 `false` 则在回放片段末尾补写 `\x1b[?2004l`。
+  - `rebuildFor` 在备用屏分支对影子网格排除 `FormatterExtraModes`（阻断主屏 `?2004h` 越屏泄漏），并按真实网格 `Mode(ModeBracketedPaste)` 判定：若为 `true`，在整份快照最开头前置 `\x1b[?2004h`（首块即生效）。
   - 既有 `TestCLIWorkerActiveSize` 中纯 `resizeMsg{}` 保持网格不变。
 - **完成依据**：
-  - `go test -race -count=1 ./server` 全绿，覆盖 Spec §5.1 全部场景（含刻意扣住旧连接在途 `ftInput` 后的最终尺寸收敛断言、CLI owner 保留 `SIGWINCH`、4/4 主备屏 2004 组合回放与 Bridge 过滤）。
+  - `go test -race -count=1 ./server` 全绿，覆盖 Spec §5.1 全部场景（含旧连接在途 `ftInput` 与旧 `restore:true` 乱序收敛断言、CLI owner 保留 `SIGWINCH`、4/4 主备屏 2004 组合在「仅解析首块」与「全量完成」两个节点的一致性、以及 Bridge 过滤）。
 
 ---
 
@@ -64,10 +64,10 @@
   - `web/tests/mobile-input.test.mjs`：更新并扩充粘贴编码与选区编辑单测
 - **关键边界与既有契约**：
   - 统一编码规范化 `\r\n` / `\n` → `\r`；`bracketed === true` 时先剥离内嵌 `\x1b[200~` / `\x1b[201~]`，非空再包裹 `\x1b[200~...\x1b[201~]`。
-  - 实时输入框三条入口（`paste`、`beforeinput(insertFromPaste)`、`input(insertFromPaste)` 兜底）共享同一套选区编辑语义（`'\x7f'.repeat(before.length - start)` + `encodePaste(pasted, bracketed)` + `suffix`，仅包裹粘贴片段本身）与 IME 组合态接管规则（`composition.ended` 先同步 flush 再粘贴，未结束则取消组合态与定时器；统一熄灭粘性 `Ctrl` 并复位哨兵）：
-    - `paste` 拦截单行与多行非空粘贴并 `preventDefault()`；
-    - `beforeinput(insertFromPaste)` 始终记录编辑前逻辑选区（附代次），可取消且有非空文本时直接 `preventDefault()` 并提交；
-    - `input(insertFromPaste)` 仅在前两层未取消时作为兜底，优先按记录选区还原粘贴片段（无记录时按前后缀还原），明示单行 `<input type="search">` DOM 已丢失换行时仅使用浏览器仍保留的数据。
+  - 实时输入框三条入口（`paste`、`beforeinput(insertFromPaste)`、`input(insertFromPaste)` 兜底）共享同一套选区编辑语义（`'\x7f'.repeat(before.length - start)` + `encodePaste(pasted, bracketed)` + `suffix`，仅包裹粘贴片段本身）与 DOM 改写前 IME 基线固定规则：
+    - `paste` 拦截单行与多行非空粘贴、`preventDefault()`，先处理挂起组合态（`ended` 同步 flush，未结束取消），再按当前逻辑选区发送并复位镜像；
+    - `beforeinput(insertFromPaste)` 在 DOM 改写前先处理挂起组合态（避免后续 `flushComposition` 读到含粘贴 DOM 导致双发），记录编辑前逻辑选区与代次供兜底一次性消费；若事件可取消且携带非空文本，直接 `preventDefault()` 并提交；
+    - `input(insertFromPaste)` 仅在前两层未取消时作为兜底，优先消费 `beforeinput` 记录的选区；若无前置记录，直接取消挂起组合态（严禁再 `flushComposition` 读已改写 DOM），按前后缀还原并在无前置记录且无 `event.data` 的同值替换下安全降级为无操作；明示单行 `<input type="search">` DOM 已丢失换行时仅使用浏览器仍保留的数据。
   - 多行输入条（`sendDraft`）：
     - 保持本地 `<textarea>` 粘贴可编辑及既有 `Enter` / `Shift+Enter` / IME 拦截；
     - 空草稿点「发送」仅发 `\r`；
