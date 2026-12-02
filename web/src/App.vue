@@ -241,10 +241,12 @@ onBeforeUnmount(() => {
         @back="back"
       />
       <main v-if="!activeId" class="hidden h-full place-items-center lg:grid">
-        <div class="grid justify-items-center gap-4 text-sm text-[var(--limpet-muted)]">
-          <AppIcon name="terminal" />
-          <p>选择会话以打开终端</p>
-          <button v-if="!store.authExpired.value" class="control" @click="list?.openCreate()">
+        <div class="grid justify-items-center gap-3 text-[13px] text-[var(--limpet-muted)]">
+          <span class="grid size-11 place-items-center rounded-lg border border-[var(--limpet-line)] bg-[var(--limpet-hover-soft)]">
+            <AppIcon name="terminal" :size="20" />
+          </span>
+          <p>选择一个会话开始</p>
+          <button v-if="!store.authExpired.value" class="icon-btn text-[12.5px]" @click="list?.openCreate()">
             <AppIcon name="add" /> 新建会话
           </button>
         </div>

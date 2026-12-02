@@ -102,8 +102,6 @@ const draftId = idPrefix + '-terminal-draft'
 const terminalPage = useTemplateRef('terminalPage')
 const terminalFrame = useTemplateRef('terminalFrame')
 const terminalHost = useTemplateRef('terminalHost')
-const rail = useTemplateRef('rail')
-const horizontalRange = ref(0)
 const composerInput = useTemplateRef('composerInput')
 const realtimeInput = useTemplateRef('realtimeInput')
 const canvasOverlay = useTemplateRef('canvasOverlay')
@@ -163,7 +161,10 @@ const lockedWidth = ref(false)
 const coarsePointer = matchMedia('(pointer: coarse)')
 const finePointerAvailable = matchMedia('(any-pointer: fine)')
 const defaultFontSize = () => matchMedia('(min-width: 768px)').matches ? 13 : 11
-const fontSize = ref(readStoredFontSize(localStorage.getItem('limpet.font-size'), defaultFontSize()))
+const fontSizeKey = 'limpet.font-size'
+const initialFontSize = localStorage.getItem(fontSizeKey)
+const fontSize = ref(readStoredFontSize(initialFontSize, defaultFontSize()))
+const fontSizeOverridden = ref(initialFontSize !== null)
 const pinchLabel = ref(false)
 let pinching: { distance: number; size: number; pastDeadZone: boolean } | undefined
 let pinchLabelTimer = 0
@@ -263,7 +264,6 @@ function disposeConnection() {
   }
   term.value?.dispose()
   term.value = undefined
-  horizontalRange.value = 0
   if (terminalHost.value) {
     terminalHost.value.replaceChildren()
     terminalHost.value.style.removeProperty('width')
@@ -863,7 +863,9 @@ async function reconcileActive() {
   if (checkLiveness()) return
   const targetScrollback = props.scrollback
   const targetLockWidth = localStorage.getItem('limpet.lock-width') === 'true'
-  const targetFontSize = readStoredFontSize(localStorage.getItem('limpet.font-size'), defaultFontSize())
+  const savedFontSize = localStorage.getItem(fontSizeKey)
+  fontSizeOverridden.value = savedFontSize !== null
+  const targetFontSize = readStoredFontSize(savedFontSize, defaultFontSize())
   const current = connection
   const terminal = term.value
   if (current && status.value === 'connected' &&
@@ -890,6 +892,7 @@ async function reconcileActive() {
   }
   const focus = document.activeElement
   if (!coarsePointer.matches && focus !== realtimeInput.value && focus !== composerInput.value &&
+      focus !== terminalFrame.value &&
       !focus?.closest('button[popovertarget], .sidebar-resizer') && !document.querySelector(OPEN_OVERLAY)) {
     terminal.focus()
   }
@@ -1049,16 +1052,6 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
       lastHeight = clientHeight
       followOuter()
     }
-    const overflow = frame.scrollWidth - frame.clientWidth
-    const range = overflow > 1 ? overflow : 0
-    if (horizontalRange.value !== range) {
-      horizontalRange.value = range
-      void nextTick(() => {
-        if (props.active && connection === current) syncRail()
-      })
-    } else {
-      syncRail()
-    }
   }
   if (locked) current.syncLockedLayout = syncLockedLayout
   const observer = new ResizeObserver((entries) => {
@@ -1087,7 +1080,6 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
       const atBottom = frame.scrollHeight - frame.clientHeight - frame.scrollTop <= 1
       following = atBottom || (!locked && frame.scrollTop >= followedTop - 1)
     }
-    if (locked) syncRail()
     selection.refresh()
   }, { passive: true, signal })
 
@@ -1105,19 +1097,6 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     observer.disconnect()
     listeners.abort()
   }
-}
-
-function syncRail() {
-  const frame = terminalFrame.value
-  const bar = rail.value
-  if (frame && bar && bar.scrollLeft !== frame.scrollLeft) bar.scrollLeft = frame.scrollLeft
-}
-
-function panTerminal() {
-  if (!props.active) return
-  const frame = terminalFrame.value
-  const bar = rail.value
-  if (frame && bar && frame.scrollLeft !== bar.scrollLeft) frame.scrollLeft = bar.scrollLeft
 }
 
 function scrollToBottom() {
@@ -1145,8 +1124,9 @@ function applyFontSize(size: number) {
 
 function setFontSize(size?: number) {
   applyFontSize(size === undefined ? defaultFontSize() : clampFontSize(size))
-  if (size === undefined) localStorage.removeItem('limpet.font-size')
-  else localStorage.setItem('limpet.font-size', String(fontSize.value))
+  if (size === undefined) localStorage.removeItem(fontSizeKey)
+  else localStorage.setItem(fontSizeKey, String(fontSize.value))
+  fontSizeOverridden.value = size !== undefined
   if (connection) scheduleFit(connection, true)
 }
 
@@ -1155,7 +1135,10 @@ function endPinch(settle = true) {
   pinching = undefined
   clearTimeout(pinchLabelTimer)
   const changed = gesture !== undefined && fontSize.value !== gesture.size
-  if (changed) localStorage.setItem('limpet.font-size', String(fontSize.value))
+  if (changed) {
+    localStorage.setItem(fontSizeKey, String(fontSize.value))
+    fontSizeOverridden.value = true
+  }
   if (settle && gesture) {
     if (changed && connection) connection.pendingFit = true
     flushPendingFit(false)
@@ -1579,33 +1562,34 @@ function reloadPage() {
     :data-terminal-active="String(active)" :data-session-id="sessionId"
     :inert="!active" :aria-hidden="!active || undefined"
     :style="{ height: viewportHeight === undefined ? '100%' : viewportHeight + 'px', marginTop: viewportTop + 'px' }">
-    <header class="terminal-header flex shrink-0 items-center gap-1 border-b border-[var(--limpet-line)] bg-[var(--limpet-surface)] text-sm">
-      <button class="control shrink-0 lg:hidden" aria-label="返回会话列表" title="返回会话列表" @click="emit('back')">
+    <header class="terminal-header flex shrink-0 items-center gap-1 border-b border-[var(--limpet-line)] bg-[var(--limpet-surface)]">
+      <button class="icon-btn lg:hidden" aria-label="返回会话列表" title="返回会话列表" @click="emit('back')">
         <AppIcon name="back" />
       </button>
       <div class="terminal-breadcrumb me-auto hidden min-w-0 items-center gap-2 px-2 lg:flex">
         <template v-if="workspaceTitle">
           <bdi class="min-w-0 truncate text-[var(--limpet-muted)]" :title="workspaceTitle" dir="ltr">{{ workspaceTitle }}</bdi>
-          <span class="shrink-0 text-[var(--limpet-muted)]" aria-hidden="true">/</span>
+          <span class="shrink-0 text-[var(--limpet-subtle)]" aria-hidden="true">/</span>
         </template>
-        <bdi class="min-w-0 truncate font-semibold" :title="sessionName">{{ sessionName }}</bdi>
+        <bdi class="terminal-title min-w-0 truncate font-semibold" :title="sessionName">{{ sessionName }}</bdi>
       </div>
-      <button class="control min-w-0 me-auto justify-start bg-transparent text-left hover:bg-[var(--limpet-pressed)] active:bg-[var(--limpet-pressed)] lg:hidden" :popovertarget="switchId"
+      <button class="icon-btn me-auto min-w-0 flex-[0_1_auto] justify-start text-left lg:hidden" :popovertarget="switchId"
         aria-label="切换会话" :title="sessionName">
-        <span class="min-w-0 truncate font-semibold">{{ sessionName }}</span><AppIcon name="down" class="shrink-0" />
+        <span class="terminal-title min-w-0 truncate font-semibold">{{ sessionName }}</span><AppIcon name="down" class="shrink-0" />
       </button>
-      <span class="terminal-status shrink-0 text-xs" :data-status="status" role="status">{{ statusText[status] }}</span>
+      <span class="terminal-status inline-flex shrink-0 items-center gap-1.5" :data-status="status" role="status">{{ statusText[status] }}</span>
       <button v-if="status === 'error'" class="control shrink-0 text-xs" @click="connect()">重新连接</button>
       <button v-else-if="status === 'authExpired'" class="control shrink-0 text-xs" @click="reloadPage">刷新页面</button>
-      <button class="control terminal-header-ghost shrink-0" aria-label="滚到底部" title="滚到底部" :disabled="!term" @click="scrollToBottom">
+      <span class="terminal-header-divider" aria-hidden="true"></span>
+      <button class="icon-btn" aria-label="滚到底部" title="滚到底部" :disabled="!term" @click="scrollToBottom">
         <AppIcon name="bottom" />
       </button>
-      <button class="control terminal-header-ghost terminal-lock shrink-0" :aria-pressed="lockedWidth" aria-label="锁定原宽"
+      <button class="icon-btn" :aria-pressed="lockedWidth" aria-label="锁定原宽"
         :title="supportsLockWidth === false ? '旧版 worker 不支持锁定原宽' : '锁定原宽'"
         :disabled="status !== 'connected' || !supportsLockWidth" @click="toggleLockWidth">
-        <AppIcon name="lock" />
+        <AppIcon :name="lockedWidth ? 'lock' : 'lockOpen'" />
       </button>
-      <button class="control terminal-header-ghost shrink-0" aria-label="终端工具" title="终端工具" :popovertarget="toolsId">
+      <button class="icon-btn" aria-label="终端工具" title="终端工具" :popovertarget="toolsId">
         <AppIcon name="more" />
       </button>
     </header>
@@ -1621,10 +1605,10 @@ function reloadPage() {
         </p>
         <p v-else-if="sessionsLoading && !sessions.length" class="text-sm text-[var(--limpet-muted)]">加载中…</p>
         <section v-for="group in workspaces" :key="group.key" class="mb-2 min-w-0">
-          <h2 class="truncate px-2 py-1 text-xs text-[var(--limpet-muted)]">{{ group.title }}</h2>
+          <h2 class="terminal-setting-hint truncate px-2 py-1 text-[var(--limpet-muted)]">{{ group.title }}</h2>
           <ul class="grid gap-1">
             <li v-for="session in group.items" :key="session.id" class="min-w-0">
-              <button class="control w-full min-w-0 justify-start text-left" :aria-current="session.id === sessionId ? 'true' : undefined"
+              <button class="terminal-menu-row terminal-switch-item w-full min-w-0" :aria-current="session.id === sessionId ? 'true' : undefined"
                 :data-session-status="switchStatus(session)"
                 :disabled="session.id === sessionId" @click="emit('openSession', session.id, session.name)">
                 <span class="size-1.5 shrink-0 rounded-full" aria-hidden="true"
@@ -1637,60 +1621,68 @@ function reloadPage() {
           </ul>
         </section>
       </template>
-      <button class="control mt-2 w-full justify-start" @click="emit('back')">
-        <AppIcon name="back" /> 返回会话列表
-      </button>
+      <div class="terminal-popover-section">
+        <button class="terminal-menu-row w-full" @click="emit('back')">
+          <AppIcon name="back" :size="14" /> 返回会话列表
+        </button>
+      </div>
     </nav>
 
     <div :id="toolsId" class="terminal-popover terminal-tools" aria-label="终端工具" popover
       @toggle="refreshTerminalTools">
-      <div class="flex items-center gap-1 text-sm">
-        <button class="control" aria-label="减小字号" title="减小字号" :disabled="fontSize <= MIN_FONT_SIZE" @click="setFontSize(fontSize - 1)">
-          <AppIcon name="minus" />
-        </button>
-        <output aria-label="终端字号" class="min-w-6 text-center tabular-nums">{{ fontSize }}</output>
-        <button class="control" aria-label="增大字号" title="增大字号" :disabled="fontSize >= MAX_FONT_SIZE" @click="setFontSize(fontSize + 1)">
-          <AppIcon name="add" />
-        </button>
-        <button class="control" @click="setFontSize()">重置字号</button>
-        <button class="control" aria-label="重载页面" title="重载页面" @click="reloadPage">
-          <AppIcon name="refresh" />
-        </button>
-      </div>
-      <div class="mt-2 flex min-w-0 items-center gap-1 border-t border-[var(--limpet-line)] pt-2" role="group"
-        aria-label="界面主题">
-        <span class="shrink-0 text-sm text-[var(--limpet-muted)]">主题</span>
-        <div class="ml-auto flex min-w-0 gap-1">
-          <button v-for="m in THEME_MODES" :key="m.id" class="control text-xs"
-            :class="themeMode === m.id ? 'text-[var(--limpet-accent)]' : ''"
-            :aria-pressed="themeMode === m.id" @click="setThemeMode(m.id)">{{ m.label }}</button>
+      <div class="terminal-setting">
+        <span>字号</span>
+        <div class="flex items-center gap-2">
+          <div class="segmented" role="group" aria-label="字号">
+            <button aria-label="减小字号" :disabled="fontSize <= MIN_FONT_SIZE" @click="setFontSize(fontSize - 1)">
+              <AppIcon name="minus" :size="14" />
+            </button>
+            <output aria-label="终端字号" class="min-w-8 text-center tabular-nums">{{ fontSize }}px</output>
+            <button aria-label="增大字号" :disabled="fontSize >= MAX_FONT_SIZE" @click="setFontSize(fontSize + 1)">
+              <AppIcon name="add" :size="14" />
+            </button>
+          </div>
+          <button class="terminal-font-reset" :disabled="!fontSizeOverridden" @click="setFontSize()">重置</button>
         </div>
       </div>
-      <form class="terminal-scrollback mt-2 grid gap-1 border-t border-[var(--limpet-line)] pt-2" novalidate
-        @submit.prevent="submitScrollback">
-        <label :for="scrollbackId" class="text-sm">回滚行数</label>
-        <div class="flex min-w-0 gap-2">
-          <input :id="scrollbackId" ref="scrollbackInput" type="number" inputmode="numeric" min="0"
-            :max="MAX_SCROLLBACK" step="1" required
-            class="min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-2 text-base tabular-nums"
-            :value="scrollbackDraft" :aria-invalid="scrollbackInvalid"
-            :aria-describedby="scrollbackInvalid ? scrollbackHintId + ' ' + scrollbackErrorId : scrollbackHintId"
-            @input="editScrollback" />
-          <button class="control shrink-0" type="submit" :disabled="scrollbackSaving || authExpired">应用</button>
+      <div class="terminal-setting mt-2">
+        <span>主题</span>
+        <div class="segmented" role="group" aria-label="界面主题">
+          <button v-for="m in THEME_MODES" :key="m.id" :aria-pressed="themeMode === m.id"
+            @click="setThemeMode(m.id)">{{ m.label }}</button>
         </div>
-        <p :id="scrollbackHintId" class="min-w-0 text-xs wrap-anywhere"
+      </div>
+      <form class="terminal-scrollback terminal-popover-section grid gap-1" novalidate @submit.prevent="submitScrollback">
+        <div class="terminal-setting">
+          <label :for="scrollbackId">回滚行数</label>
+          <div class="flex min-w-0 gap-1.5">
+            <input :id="scrollbackId" ref="scrollbackInput" type="number" inputmode="numeric" min="0"
+              :max="MAX_SCROLLBACK" step="1" required
+              class="rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-2 tabular-nums"
+              :value="scrollbackDraft" :aria-invalid="scrollbackInvalid"
+              :aria-describedby="scrollbackInvalid ? scrollbackHintId + ' ' + scrollbackErrorId : scrollbackHintId"
+              @input="editScrollback" />
+            <button class="terminal-scroll-apply" type="submit" :disabled="scrollbackSaving || authExpired">应用</button>
+          </div>
+        </div>
+        <p :id="scrollbackHintId" class="terminal-setting-hint min-w-0 wrap-anywhere"
           :class="scrollback === 0 || (scrollbackDraft !== '' && Number(scrollbackDraft) === 0)
-            ? 'text-[var(--limpet-warn)]' : 'text-[var(--limpet-muted)]'">
-          0 表示近似无限（浏览器上限 100 万行）；设为无限且历史过多时，可能导致内存升高、重连变慢或页面卡顿
+            ? 'text-[var(--limpet-warn)]' : 'text-[var(--limpet-subtle)]'">
+          0 表示不限（上限 100 万行）；历史过大可能影响内存与重连速度
         </p>
-        <p v-if="scrollbackError" :id="scrollbackErrorId" role="alert" class="text-xs wrap-anywhere text-[var(--limpet-danger)]">
+        <p v-if="scrollbackError" :id="scrollbackErrorId" role="alert" class="wrap-anywhere text-[var(--limpet-danger)]">
           {{ scrollbackError }}
         </p>
-        <p v-if="scrollbackFeedback" role="status" class="text-xs wrap-anywhere text-[var(--limpet-muted)]">
+        <p v-if="scrollbackFeedback" role="status" class="wrap-anywhere text-[var(--limpet-muted)]">
           {{ scrollbackFeedback }}
         </p>
       </form>
-      <p v-if="supportsLockWidth === false" role="status" class="mt-2 text-xs text-[var(--limpet-muted)]">
+      <div class="terminal-popover-section">
+        <button class="terminal-menu-row w-full" @click="reloadPage">
+          <AppIcon name="refresh" :size="14" /> 重载页面
+        </button>
+      </div>
+      <p v-if="supportsLockWidth === false" role="status" class="terminal-setting-hint mt-2 text-[var(--limpet-subtle)]">
         旧版 worker 不支持锁定原宽
       </p>
     </div>
@@ -1702,12 +1694,10 @@ function reloadPage() {
       <div v-else class="terminal-viewport relative isolate flex min-h-0 min-w-0 flex-1 flex-col"
         :class="{ 'terminal-locked': lockedWidth }">
         <div class="flex min-h-0 min-w-0 flex-1 flex-col" :inert="status === 'connecting' || status === 'reconnecting'">
-          <div ref="terminalFrame" class="terminal-frame min-h-0 min-w-0 flex-1">
+          <div ref="terminalFrame" class="terminal-frame min-h-0 min-w-0 flex-1"
+            :tabindex="lockedWidth ? 0 : undefined" :role="lockedWidth ? 'region' : undefined"
+            :aria-label="lockedWidth ? '横向滚动终端' : undefined">
             <div ref="terminalHost" class="terminal-host"></div>
-          </div>
-          <div v-show="lockedWidth && horizontalRange" ref="rail" class="terminal-pan shrink-0"
-            role="region" tabindex="0" aria-label="横向滚动终端" @scroll.passive="panTerminal">
-            <div :style="{ width: 'calc(100% + ' + horizontalRange + 'px)' }"></div>
           </div>
           <output v-if="pinchLabel" class="terminal-pinch-size">{{ fontSize }} px</output>
           <output v-if="copyFeedback" class="terminal-copy-feedback text-sm" role="status">{{ copyFeedback }}</output>
