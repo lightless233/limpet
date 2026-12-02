@@ -1315,12 +1315,14 @@ function fmtTime(iso: string) {
           关闭「{{ action.name }}」会终止其中的进程。
         </p>
         <template v-if="action.mode === 'create'">
-          <fieldset class="segmented min-w-0 justify-self-start">
+          <fieldset class="m-0 min-w-0 border-0 p-0">
             <legend class="sr-only">启动预设</legend>
-            <label v-for="preset in presets" :key="preset.id">
-              <input v-model="action.preset" type="radio" name="preset" :value="preset.id" class="sr-only" />
-              {{ preset.label }}
-            </label>
+            <div class="segmented grid w-full grid-cols-3">
+              <label v-for="preset in presets" :key="preset.id" class="min-h-7">
+                <input v-model="action.preset" type="radio" name="preset" :value="preset.id" class="sr-only" />
+                {{ preset.label }}
+              </label>
+            </div>
           </fieldset>
           <div class="flex min-w-0 gap-1.5">
             <input v-model="action.cwd" autocomplete="off" spellcheck="false" aria-label="工作目录" placeholder="~"
