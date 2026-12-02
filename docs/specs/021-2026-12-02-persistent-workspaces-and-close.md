@@ -1,7 +1,7 @@
 # Spec 021：工作区常驻与手动关闭工作区
 
 - 日期：2026-12-02
-- 状态：已定稿（完成静态工程审计收口，待实施）
+- 状态：已实施并上线验收通过（`906b132`）
 - 关联与范围：
   - **前后端联动**（`server/` + `web/`），建立在 [Spec 020](020-2026-12-02-sqlite-storage-migration.md) 的 `LIMPET_HOME/limpet.db`（SQLite）之上，通过 `PRAGMA user_version = 1 → 2` 新增 `open_workspaces` 表；不触碰 worker 进程二进制协议、不破坏既有 `GET /api/workspaces`（新建会话历史目录 chips 接口）与 `GET/PUT /api/order`（手动排序接口，保持无条件 LWW 语义）、不修改 `web/src/components/TerminalView.vue` 终端重连/尾帧状态机；
   - 完整继承并锁定 [Spec 010](010-2026-11-28-workspace-grouping-and-preset-launch.md)、[Spec 015](015-2026-12-01-resizable-sidebar-and-icon-rail.md)、[Spec 016](016-2026-12-01-session-keepalive-pool.md)、[Spec 019](019-2026-12-02-global-ui-design-system-and-scrollbar-fix.md) 的既有契约与实机视觉锁定项（`@lucide/vue`、`+` 按钮纯新建 4 项菜单、`<dialog closedby="closerequest">` + 右上角 `×` + `Esc` 退栈、`:has(:focus-visible)` 防点击残留、无 `<= 244px` 左边距跳变等）；
