@@ -1,16 +1,11 @@
 package main
 
-// 会话手动排序的持久化：单独落盘 order.json。绝不写进 settings.json——worker 侧对
-// settings.json 有严格解析（校验 scrollback 值，坏文件会让同步失败），排序数据塞进去
-// 会破坏这份契约。order.json 只由 server 读写，worker 不感知。
-
 import (
 	"encoding/json"
-	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"slices"
 )
 
@@ -54,28 +49,6 @@ func normalizeSessionOrder(order sessionOrder) sessionOrder {
 	return sessionOrder{Workspaces: workspaces, Sessions: sessions}
 }
 
-// loadOrder 在启动时读取 order.json。文件缺失用默认空值；损坏只记日志并回退默认，
-// 不阻塞服务启动（排序丢了可以重拖，服务起不来才是事故）。
-func (m *manager) loadOrder() {
-	m.orderMu.Lock()
-	defer m.orderMu.Unlock()
-	m.order = sessionOrder{Workspaces: []string{}, Sessions: map[string][]string{}}
-	data, err := os.ReadFile(m.orderPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return
-	}
-	if err != nil {
-		log.Printf("读取会话排序 %s 失败: %v", m.orderPath, err)
-		return
-	}
-	var parsed sessionOrder
-	if err := json.Unmarshal(data, &parsed); err != nil {
-		log.Printf("解析会话排序 %s 失败: %v", m.orderPath, err)
-		return
-	}
-	m.order = normalizeSessionOrder(parsed)
-}
-
 func (m *manager) currentOrder() sessionOrder {
 	m.orderMu.Lock()
 	defer m.orderMu.Unlock()
@@ -88,8 +61,8 @@ func (m *manager) saveOrder(order sessionOrder) (sessionOrder, error) {
 	cleaned := normalizeSessionOrder(order)
 	m.orderMu.Lock()
 	defer m.orderMu.Unlock()
-	if err := atomicWrite(m.orderPath, mustJSON(cleaned)); err != nil {
-		return cleaned, err
+	if err := m.store.saveOrder(cleaned); err != nil {
+		return cleaned, fmt.Errorf("写入 %s: %w", m.store.path, err)
 	}
 	m.order = cleaned
 	return cleaned, nil

@@ -11,14 +11,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"syscall"
+	"time"
 )
 
 // version 是构建时写入的版本（提交号），见 deploy/install.sh；开发构建为 dev。
@@ -50,9 +51,9 @@ func main() {
 			log.Fatal(err)
 		}
 		paths := sessionPaths{
-			histDir:      filepath.Join(base, "history"),
-			socketDir:    filepath.Join(base, "workers"),
-			settingsPath: filepath.Join(base, "settings.json"),
+			histDir:   filepath.Join(base, "history"),
+			socketDir: filepath.Join(base, "workers"),
+			dbPath:    filepath.Join(base, dbFilename),
 		}
 		if err := runWorker(args[1], paths); err != nil {
 			log.Fatal(err)
@@ -92,42 +93,74 @@ func runServer() error {
 	if err != nil {
 		return err
 	}
-	lock, err := lockServer(base)
+	releaseLock, err := lockServer(base)
 	if err != nil {
 		return err
 	}
-	// Leave the lock held until process exit, including for handlers
-	// unwinding after the HTTP listener closes.
-	defer runtime.KeepAlive(lock)
 	m, err := newManager(launch)
 	if err != nil {
-		return fmt.Errorf("初始化失败: %w", err)
+		return errors.Join(fmt.Errorf("初始化失败: %w", err), releaseLock())
 	}
 
 	control, err := listenControl(base)
 	if err != nil {
-		return fmt.Errorf("启动本机控制通道: %w", err)
+		return errors.Join(fmt.Errorf("启动本机控制通道: %w", err), m.close(), releaseLock())
 	}
-	defer control.Close()
-	go m.serveControl(control)
-	m.reconcileWorkers()
-	go m.watchWorkers(ctx, reconcileInterval)
-
-	srv := &http.Server{Addr: addr, Handler: m.handler()}
-
-	// server 停止路径只关闭自己的监听器。
+	controlDone := make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		log.Printf("server 停止（worker 不受影响）")
-		_ = control.Close()
-		_ = srv.Close()
+		defer close(controlDone)
+		m.serveControl(control)
+	}()
+	m.reconcileWorkersContext(ctx)
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		m.watchWorkers(watchCtx, reconcileInterval)
 	}()
 
+	srv := &http.Server{Addr: addr, Handler: m.handler()}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.ListenAndServe() }()
 	log.Printf("limpet-server %s 监听 %s", version, addr)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		return err
+	var serveErr error
+	select {
+	case <-ctx.Done():
+		log.Printf("server 停止（worker 不受影响）")
+	case err := <-serveDone:
+		if !errors.Is(err, http.ErrServerClosed) {
+			serveErr = err
+		}
 	}
-	return nil
+
+	cancelWatch()
+	controlErr := control.Close()
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelDrain()
+	if !drainServer(drainCtx, srv, controlDone, watchDone) {
+		// The OS releases the directory lock with the remaining connections.
+		return errors.Join(serveErr, controlErr)
+	}
+	return errors.Join(serveErr, controlErr, m.close(), releaseLock())
+}
+
+func drainServer(ctx context.Context, srv *http.Server, controlDone, watchDone <-chan struct{}) bool {
+	err := srv.Shutdown(ctx)
+	if err == nil {
+		for _, done := range []<-chan struct{}{controlDone, watchDone} {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
+		}
+	}
+	if err != nil {
+		log.Printf("停服未排空 DB 使用者，保留 SQLite 连接至进程退出: %v", errors.Join(err, srv.Close()))
+		return false
+	}
+	return true
 }
 
 func (m *manager) handler() http.Handler {

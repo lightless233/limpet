@@ -23,9 +23,9 @@ func TestControlDirectoryOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Close()
+	defer lock()
 	if second, err := lockServer(dir); err == nil {
-		_ = second.Close()
+		_ = second()
 		t.Fatal("第二个 server 取得同一数据目录锁")
 	}
 

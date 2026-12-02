@@ -94,10 +94,13 @@ func TestWebPresetLaunchAndRecover(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(m.workersDir, id+".launch.json")); !os.IsNotExist(err) {
 			t.Fatalf("launch file not consumed: %v", err)
 		}
-		// Simulate startup with a registry missing this live worker.
+		// Recover into an independent store that has never seen this worker.
+		isolatedDir := t.TempDir()
+		recoveredStore := testStore(t, isolatedDir)
 		recovered := &manager{
-			workersDir: m.workersDir, regPath: filepath.Join(filepath.Dir(m.regPath), "recovered.json"),
+			workersDir: m.workersDir, store: recoveredStore,
 			registry: map[string]regEntry{}, sessions: map[string]*workerHandle{},
+			pendingRegistrySync: map[string]struct{}{},
 		}
 		recovered.recoverWorkers()
 		got := recovered.registry[id]
@@ -105,6 +108,14 @@ func TestWebPresetLaunchAndRecover(t *testing.T) {
 			t.Fatalf("recover from probe = %+v", got)
 		}
 		if err := recovered.renameSession(id, "renamed"); err != nil {
+			t.Fatal(err)
+		}
+		if err := recovered.close(); err != nil {
+			t.Fatal(err)
+		}
+		recovered.store = testStore(t, isolatedDir)
+		recovered.registry, err = queryRegistry(t.Context(), recovered.store.db)
+		if err != nil {
 			t.Fatal(err)
 		}
 		clear(recovered.sessions)
@@ -295,8 +306,9 @@ func TestWorkspaceHistory(t *testing.T) {
 func TestWebCreateRegistryRollback(t *testing.T) {
 	m := testManager(t)
 	bin := loginFixture(t)
-	// Rename of the temporary registry file over a directory fails.
-	if err := os.Mkdir(m.regPath, 0o700); err != nil {
+	// Fail registration only after the worker has really started.
+	if _, err := m.store.db.Exec(`CREATE TRIGGER fail_registration BEFORE INSERT ON sessions
+		BEGIN SELECT RAISE(ABORT, 'fixture registration failure'); END`); err != nil {
 		t.Fatal(err)
 	}
 	writeLaunchFixture(t, filepath.Join(bin, "codex"), "#!/bin/sh\ntrap '' HUP TERM\nexec sleep 30\n", 0o700)
@@ -343,6 +355,9 @@ func TestWebCreateRegistryRollback(t *testing.T) {
 	if files, err := filepath.Glob(filepath.Join(m.workersDir, "*.sock")); err != nil || len(files) != 0 {
 		t.Fatalf("socket after rollback = %v, %v", files, err)
 	}
+	if reg, err := queryRegistry(t.Context(), m.store.db); err != nil || len(reg) != 0 {
+		t.Fatalf("registration after rollback = %v, %v", reg, err)
+	}
 }
 
 func TestWebLaunchKeepsWebSessionMode(t *testing.T) {
@@ -353,7 +368,7 @@ func TestWebLaunchKeepsWebSessionMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := &workerConfig{Argv: []string{"/bin/sh", "-c", "exec sleep 30"}, Cwd: web.Cwd, Dims: viewerDims{Cols: gridCols, Rows: gridRows}}
-	s, err := startSession(sessionPaths{histDir: home, settingsPath: filepath.Join(home, "settings.json")}, newID(), config, nil, nil)
+	s, err := startSession(sessionPaths{histDir: home, dbPath: filepath.Join(home, dbFilename)}, newID(), config, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -70,9 +70,9 @@ func (v *viewer) closeWith(code int, reason string) {
 // sessionPaths 是 worker 需要的文件系统位置。histDir 不在启动时创建：
 // 由录制写盘路径按需 MkdirAll，目录异常只降级录制（spec 011）。
 type sessionPaths struct {
-	histDir      string
-	socketDir    string
-	settingsPath string
+	histDir   string
+	socketDir string
+	dbPath    string
 }
 
 // session 是 worker 进程的全部状态：PTY、双网格、录制与 viewer 集合。
@@ -114,6 +114,9 @@ type session struct {
 	stop      chan struct{}
 }
 
+// Test workers can synchronize around the real SQLite read in TestMain.
+var workerScrollbackReader = readScrollback
+
 // startSession prepares both grids and registers the launching viewer before
 // starting the command. Only that viewer starts at byte zero without replay.
 func startSession(paths sessionPaths, id string, config *workerConfig, first *viewer,
@@ -154,7 +157,7 @@ func startSession(paths sessionPaths, id string, config *workerConfig, first *vi
 			reportStartFailure(err)
 		}
 	}()
-	s.scrollback, err = readScrollback(paths.settingsPath)
+	s.scrollback, err = workerScrollbackReader(paths.dbPath)
 	if err != nil {
 		log.Printf("读取 worker %s 的回滚设置失败，采用默认值: %v", id, err)
 		s.scrollback, err = defaultScrollback, nil
@@ -219,7 +222,7 @@ func (s *session) syncScrollback(path string, expected *int) error {
 	if s.ending.Load() || s.grid == nil || s.shadow == nil || s.gridFrozen {
 		return errors.New("会话正在结束")
 	}
-	lines, err := readScrollback(path)
+	lines, err := workerScrollbackReader(path)
 	if err != nil {
 		return fmt.Errorf("读取回滚设置失败: %w", err)
 	}

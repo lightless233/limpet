@@ -607,7 +607,7 @@ func TestSessionFrozenGridRejectsWrites(t *testing.T) {
 	// 冻结窗口内：handleOutput / resize / syncScrollback 一律拒收（网格仍然存活）。
 	s.handleOutput([]byte("frozen-mark-2v9d"))
 	s.resize(100, 30)
-	if err := s.syncScrollback(filepath.Join(dir, "settings.json"), nil); err == nil {
+	if err := s.syncScrollback(filepath.Join(dir, dbFilename), nil); err == nil {
 		t.Error("冻结后 syncScrollback 应被拒收")
 	}
 	if fed := s.fedBytes.Load(); fed != int64(len(before)) {
@@ -639,11 +639,11 @@ func TestSessionSyncScrollbackMarksDirty(t *testing.T) {
 	if !waitFlushedGen(s.rec, 1, 2*time.Second) {
 		t.Fatal("首次检查点未落盘")
 	}
-	settings := filepath.Join(dir, "settings.json")
-	if err := os.WriteFile(settings, []byte(`{"scrollback":500}`), 0o600); err != nil {
+	store := testStore(t, dir)
+	if err := writeScrollback(store.db, 500); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.syncScrollback(settings, nil); err != nil {
+	if err := s.syncScrollback(store.path, nil); err != nil {
 		t.Fatalf("syncScrollback = %v", err)
 	}
 	if !waitFlushedGen(s.rec, 2, 2*time.Second) {
@@ -702,6 +702,7 @@ func TestNewManagerHistoryBlockedStillStarts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("history 被占坑时 newManager 失败: %v", err)
 	}
+	defer m.close()
 	if info, err := os.Stat(m.workersDir); err != nil || !info.IsDir() {
 		t.Errorf("workers 目录未创建: %v", err)
 	}

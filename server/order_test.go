@@ -3,8 +3,8 @@ package main
 import (
 	"encoding/json"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -23,28 +23,19 @@ func requireOrder(t *testing.T, m *manager, want sessionOrder) {
 	if err := json.Unmarshal(reply.Body.Bytes(), &got); reply.Code != 200 || err != nil {
 		t.Fatalf("GET /api/order: status=%d body=%s err=%v", reply.Code, reply.Body, err)
 	}
-	if len(got.Workspaces) != len(want.Workspaces) || len(got.Sessions) != len(want.Sessions) {
+	if !reflect.DeepEqual(got, normalizeSessionOrder(want)) {
 		t.Fatalf("GET /api/order = %s, want %+v", reply.Body, want)
-	}
-	for i, key := range want.Workspaces {
-		if got.Workspaces[i] != key {
-			t.Fatalf("GET /api/order workspaces = %v, want %v", got.Workspaces, want.Workspaces)
-		}
-	}
-	for key, ids := range want.Sessions {
-		if gotIDs, ok := got.Sessions[key]; !ok || len(gotIDs) != len(ids) {
-			t.Fatalf("GET /api/order sessions[%q] = %v, want %v", key, got.Sessions[key], ids)
-		}
 	}
 }
 
 func TestSessionOrderPersistence(t *testing.T) {
 	m := testManager(t)
 
-	// 默认空值：文件不存在时不落盘，GET 返回空结构。
-	requireOrder(t, m, sessionOrder{})
-	if _, err := os.Stat(m.orderPath); !os.IsNotExist(err) {
-		t.Fatalf("GET created order.json: %v", err)
+	empty := normalizeSessionOrder(sessionOrder{})
+	requireOrder(t, m, empty)
+	var changes int
+	if err := m.store.db.QueryRow("SELECT total_changes()").Scan(&changes); err != nil {
+		t.Fatal(err)
 	}
 
 	// 非法 JSON 一律 400，且不改动磁盘。
@@ -53,7 +44,11 @@ func TestSessionOrderPersistence(t *testing.T) {
 			t.Fatalf("invalid PUT %q returned %d: %s", invalid, reply.Code, reply.Body)
 		}
 	}
-	requireOrder(t, m, sessionOrder{})
+	requireOrder(t, m, empty)
+	var after int
+	if err := m.store.db.QueryRow("SELECT total_changes()").Scan(&after); err != nil || after != changes {
+		t.Fatalf("GET or invalid PUT wrote to store: %d → %d: %v", changes, after, err)
+	}
 
 	// PUT 后 GET 持久化：响应与磁盘均为规范化形态（0600 权限）。
 	put := orderRequest(m, "PUT", `{"workspaces":["/tmp","/home/u/a","/home/u/a",""],
@@ -77,27 +72,16 @@ func TestSessionOrderPersistence(t *testing.T) {
 	if ids := saved.Sessions[""]; len(ids) != 2 || ids[0] != "s1" || ids[1] != "s2" {
 		t.Fatalf("PUT reply kept junk ids: %+v", ids)
 	}
-	info, err := os.Stat(m.orderPath)
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("order file: %v %v", info, err)
-	}
 	requireOrder(t, m, saved)
-
-	// 模拟重启：同一 orderPath 重新 loadOrder 后数据仍在。
-	restarted := &manager{orderPath: m.orderPath}
-	restarted.loadOrder()
-	requireOrder(t, restarted, saved)
-
-	// 磁盘损坏：记日志、回退默认空值，不阻塞启动，也不改写坏文件。
-	if err := os.WriteFile(m.orderPath, []byte("{oops"), 0o600); err != nil {
+	if err := m.close(); err != nil {
 		t.Fatal(err)
 	}
-	corrupt := &manager{orderPath: m.orderPath}
-	corrupt.loadOrder()
-	requireOrder(t, corrupt, sessionOrder{})
-	if data, err := os.ReadFile(m.orderPath); err != nil || string(data) != "{oops" {
-		t.Fatalf("corrupt file was touched: %q %v", data, err)
+	m.store = testStore(t, filepath.Dir(m.store.path))
+	got, err := m.store.loadOrder()
+	if err != nil || !reflect.DeepEqual(got, saved) {
+		t.Fatalf("reopened database order = %+v, want %+v: %v", got, saved, err)
 	}
+	requireOrder(t, &manager{store: m.store, order: got}, saved)
 
 	// 超过 64KiB 上限的请求体 400。
 	big := `{"workspaces":["` + strings.Repeat("w", maxOrderBody) + `"]}`
@@ -105,13 +89,19 @@ func TestSessionOrderPersistence(t *testing.T) {
 		t.Fatalf("oversized PUT returned %d", reply.Code)
 	}
 
-	// 写入失败（目录缺失）返回 500，内存快照不变。
-	broken := &manager{orderPath: filepath.Join(t.TempDir(), "missing-dir", "order.json")}
-	broken.order = saved
-	if reply := orderRequest(broken, "PUT", `{"workspaces":["/x"]}`); reply.Code != 500 {
+	// Fail after both DELETEs and the new workspace insert have run.
+	if _, err := m.store.db.Exec(`CREATE TRIGGER fail_order BEFORE INSERT ON session_order
+		BEGIN SELECT RAISE(ABORT, 'fixture order failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if reply := orderRequest(m, "PUT", `{"workspaces":["/x"],"sessions":{"/x":["id"]}}`); reply.Code != 500 {
 		t.Fatalf("write failure returned %d: %s", reply.Code, reply.Body)
 	}
-	requireOrder(t, broken, saved)
+	requireOrder(t, m, saved)
+	got, err = m.store.loadOrder()
+	if err != nil || !reflect.DeepEqual(got, saved) {
+		t.Fatalf("failed transaction changed order = %+v: %v", got, err)
+	}
 }
 
 func TestSessionOrderConcurrentAccess(t *testing.T) {
@@ -136,15 +126,12 @@ func TestSessionOrderConcurrentAccess(t *testing.T) {
 	concurrent.Wait()
 	// orderMu 串行化落盘与内存更新：最终磁盘与内存一致，且只含规范化数据。
 	requireOrder(t, m, m.currentOrder())
-	data, err := os.ReadFile(m.orderPath)
-	if err != nil {
-		t.Fatal(err)
+	onDisk, err := m.store.loadOrder()
+	if err != nil || !reflect.DeepEqual(onDisk, m.currentOrder()) {
+		t.Fatalf("disk order %+v differs from live order %+v: %v", onDisk, m.currentOrder(), err)
 	}
-	var onDisk sessionOrder
-	if err := json.Unmarshal(data, &onDisk); err != nil {
-		t.Fatalf("disk JSON: %v (%s)", err, data)
-	}
-	if len(onDisk.Workspaces) != 1 || len(onDisk.Sessions) != 1 {
-		t.Fatalf("disk order after concurrent PUTs: %s", data)
+	if len(onDisk.Workspaces) != 1 || len(onDisk.Sessions[""]) != 1 ||
+		onDisk.Workspaces[0] != "/w"+strings.TrimPrefix(onDisk.Sessions[""][0], "s") {
+		t.Fatalf("disk order mixed different PUTs: %+v", onDisk)
 	}
 }

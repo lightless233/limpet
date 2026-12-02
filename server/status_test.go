@@ -199,7 +199,7 @@ func TestStatusQueue(t *testing.T) {
 
 func startStatusSession(t *testing.T, dir string, argv ...string) *session {
 	t.Helper()
-	s, err := startSession(sessionPaths{histDir: dir, settingsPath: filepath.Join(dir, "settings.json")},
+	s, err := startSession(sessionPaths{histDir: dir, dbPath: filepath.Join(dir, dbFilename)},
 		newID(), &workerConfig{Argv: argv, Cwd: dir, Dims: viewerDims{Cols: 80, Rows: 24}}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -399,7 +399,7 @@ func TestStatusSingleFlight(t *testing.T) {
 	}
 	id := newID()
 	s, err := startSession(sessionPaths{histDir: base, socketDir: filepath.Join(base, "workers"),
-		settingsPath: filepath.Join(base, "settings.json")}, id,
+		dbPath: filepath.Join(base, dbFilename)}, id,
 		&workerConfig{Argv: []string{"/bin/sleep", "30"}, Cwd: base, Dims: viewerDims{Cols: 80, Rows: 24}}, nil, nil)
 	if err != nil {
 		t.Fatal(err)

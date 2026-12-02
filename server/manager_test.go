@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -24,9 +25,10 @@ import (
 func TestMain(tests *testing.M) {
 	if len(os.Args) == 3 && os.Args[1] == "worker" {
 		if dir := os.Getenv("LIMPET_TEST_WORKER_HOME"); dir != "" {
+			installTestWorkerScrollbackReader()
 			paths := sessionPaths{
 				histDir: filepath.Join(dir, "history"), socketDir: filepath.Join(dir, "workers"),
-				settingsPath: filepath.Join(dir, "settings.json"),
+				dbPath: filepath.Join(dir, dbFilename),
 			}
 			if err := runWorker(os.Args[2], paths); err != nil {
 				log.Fatal(err)
@@ -54,23 +56,22 @@ func testManager(t *testing.T) *manager {
 	t.Setenv("SHELL", "/bin/sh")
 	t.Setenv("ENV", "")
 	m := &manager{
-		sessions:      make(map[string]*workerHandle),
-		creating:      make(map[string]struct{}),
-		pendingIDs:    make(map[string]struct{}),
-		registry:      make(map[string]regEntry),
-		workersDir:    filepath.Join(dir, "workers"),
-		regPath:       filepath.Join(dir, "sessions.json"),
-		settingsPath:  filepath.Join(dir, "settings.json"),
-		orderPath:     filepath.Join(dir, "order.json"),
-		scrollback:    defaultScrollback,
-		exePath:       os.Args[0],
-		launch:        launchDirect,
-		reconcileWake: make(chan struct{}, 1),
+		sessions:            make(map[string]*workerHandle),
+		creating:            make(map[string]struct{}),
+		pendingIDs:          make(map[string]struct{}),
+		registry:            make(map[string]regEntry),
+		workersDir:          filepath.Join(dir, "workers"),
+		store:               testStore(t, dir),
+		pendingRegistrySync: make(map[string]struct{}),
+		order:               normalizeSessionOrder(sessionOrder{}),
+		scrollback:          defaultScrollback,
+		exePath:             os.Args[0],
+		launch:              launchDirect,
+		reconcileWake:       make(chan struct{}, 1),
 	}
 	if err := os.Mkdir(m.workersDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	m.loadOrder()
 	t.Cleanup(func() {
 		for id := range m.sessions {
 			if err := m.closeSession(id); err != nil {
@@ -472,8 +473,11 @@ func TestDrainCrash(t *testing.T) {
 			h := &workerHandle{uuid: id, socketPath: path}
 			m.sessions[id] = h
 			m.registry[id] = regEntry{Name: id, CreatedAt: time.Now()}
+			if err := upsertSession(m.store.db, id, m.registry[id]); err != nil {
+				t.Fatal(err)
+			}
 			sub, _ := m.subscribeEvents()
-			m.reconcileWorkers()
+			m.reconcileWorkersContext(t.Context())
 			waitForEndEvent(t, sub, id)
 			m.unsubscribeEvents(sub)
 			if err := cmd.Process.Signal(syscall.SIGKILL); err != nil {
@@ -487,9 +491,16 @@ func TestDrainCrash(t *testing.T) {
 			}
 			if scan {
 				t.Setenv("LIMPET_HOME", filepath.Dir(m.workersDir))
+				if err := m.close(); err != nil {
+					t.Fatal(err)
+				}
 				restarted, err := newManager(launchDirect)
-				if err != nil || restarted.get(id) != nil || len(restarted.drainingSockets) != 0 {
-					t.Fatalf("启动扫描未清理残留或复活已结束会话: %v", err)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer restarted.close()
+				if restarted.get(id) != nil || len(restarted.drainingSockets) != 0 || restarted.registry[id].EndedAt == nil {
+					t.Fatal("启动扫描未清理残留、缺少已落库结束时间或复活已结束会话")
 				}
 			} else {
 				runTestWorkerWatch(t, m)
@@ -536,5 +547,137 @@ func TestReconcileClear(t *testing.T) {
 			t.Fatalf("无订阅者时巡检未补齐最后一条 clear: %+v", got)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRegistryReconcileWritesLatestState(t *testing.T) {
+	m := testManager(t)
+	id := newID()
+	h := &workerHandle{uuid: id}
+	m.sessions[id] = h
+	m.registry[id] = regEntry{Name: "original", CreatedAt: time.Now()}
+	if err := upsertSession(m.store.db, id, m.registry[id]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.store.db.Exec(`CREATE TRIGGER fail_registry BEFORE UPDATE ON sessions
+		BEGIN SELECT RAISE(ABORT, 'fixture registry failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"new", "latest"} {
+		w := httptest.NewRecorder()
+		m.handler().ServeHTTP(w, httptest.NewRequest("POST", "/api/term/"+id+"/rename", strings.NewReader(fmt.Sprintf(`{"name":%q}`, name))))
+		if w.Code != http.StatusOK {
+			t.Fatalf("rename lost existing HTTP behavior: %d %s", w.Code, w.Body)
+		}
+	}
+	m.mu.Lock()
+	m.markEnded(id, h)
+	ended := m.registry[id].EndedAt
+	m.mu.Unlock()
+	if ended == nil || m.get(id) != nil || !m.needsReconcile() {
+		t.Fatal("logical end or pending reconciliation was lost")
+	}
+	if reg, err := queryRegistry(t.Context(), m.store.db); err != nil || reg[id].Name != "original" || reg[id].EndedAt != nil {
+		t.Fatalf("failed write changed database: %v %v", reg, err)
+	}
+	if _, err := m.store.db.Exec("DROP TRIGGER fail_registry"); err != nil {
+		t.Fatal(err)
+	}
+	runTestWorkerWatch(t, m)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		reg, err := queryRegistry(t.Context(), m.store.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reg[id].Name == "latest" && reg[id].EndedAt != nil && reg[id].EndedAt.Equal(*ended) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reconciliation did not persist latest complete entry: %+v", reg[id])
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestServerDrainsInFlightWrite(t *testing.T) {
+	if os.Getenv("LIMPET_TEST_DRAIN_HTTP") == "1" {
+		if err := runServer(); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	base := testSocketHome(t)
+	reservation, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := reservation.Addr().String()
+	if err := reservation.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestServerDrainsInFlightWrite$")
+	cmd.Env = append(os.Environ(), "LIMPET_HOME="+base, "LIMPET_ADDR="+addr, "LIMPET_WORKER_LAUNCH=direct", "LIMPET_TEST_DRAIN_HTTP=1")
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-done:
+		case <-time.After(12 * time.Second):
+			t.Error("test server did not exit on SIGTERM")
+		}
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	var c net.Conn
+	for {
+		c, err = net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(4 * time.Second))
+	const body = `{"scrollback":678}`
+	if _, err := fmt.Fprintf(c, "PUT /api/settings HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n", addr, len(body)); err != nil {
+		t.Fatal(err)
+	}
+	r := bufio.NewReader(c)
+	interim, err := http.ReadResponse(r, nil)
+	if err != nil || interim.StatusCode != http.StatusContinue {
+		t.Fatalf("handler did not start reading the request: %v %v", interim, err)
+	}
+	_ = interim.Body.Close()
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	waitWorkerSocketGone(t, filepath.Join(base, "server.sock"), 2*time.Second)
+	if _, err := c.Write([]byte(body)); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := http.ReadResponse(r, nil)
+	if err != nil || reply.StatusCode != http.StatusOK {
+		t.Fatalf("in-flight write did not finish: %v %v", reply, err)
+	}
+	_ = reply.Body.Close()
+	select {
+	case err := <-done:
+		done <- err
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("server did not finish draining")
+	}
+	if got, err := readScrollback(filepath.Join(base, dbFilename)); err != nil || got != 678 {
+		t.Fatalf("write was not persisted through shutdown: %d %v", got, err)
 	}
 }

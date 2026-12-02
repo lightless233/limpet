@@ -167,7 +167,7 @@ func (m *manager) wakeReconcile() {
 func (m *manager) needsReconcile() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.eventSubscribers) > 0 || len(m.drainingSockets) > 0 {
+	if len(m.eventSubscribers) > 0 || len(m.drainingSockets) > 0 || len(m.pendingRegistrySync) > 0 {
 		return true
 	}
 	for _, h := range m.sessions {
@@ -200,7 +200,7 @@ func (m *manager) watchWorkers(ctx context.Context, interval time.Duration) {
 		if !m.needsReconcile() {
 			continue
 		}
-		m.reconcileWorkers()
+		m.reconcileWorkersContext(ctx)
 		m.mu.Lock()
 		draining := make(map[string]string, len(m.drainingSockets))
 		for id, path := range m.drainingSockets {
@@ -208,6 +208,9 @@ func (m *manager) watchWorkers(ctx context.Context, interval time.Duration) {
 		}
 		m.mu.Unlock()
 		for id, path := range draining {
+			if ctx.Err() != nil {
+				return
+			}
 			m.reconcileDraining(id, path)
 		}
 	}

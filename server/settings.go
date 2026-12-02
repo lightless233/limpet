@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -32,38 +35,28 @@ func parseScrollback(data []byte) (int, error) {
 	return *settings.Scrollback, nil
 }
 
-func (m *manager) loadSettings() error {
-	m.scrollback = defaultScrollback
-	data, err := os.ReadFile(m.settingsPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("读取设置失败: %w", err)
-	}
-	lines, err := parseScrollback(data)
-	if err == nil {
-		m.scrollback = lines
-		return nil
-	}
-	backup := fmt.Sprintf("%s.corrupt-%d", m.settingsPath, time.Now().UnixNano())
-	log.Printf("解析设置 %s 失败: %v", m.settingsPath, err)
-	if err := os.Rename(m.settingsPath, backup); err != nil {
-		return fmt.Errorf("备份损坏的设置失败: %w", err)
-	}
-	log.Printf("已备份损坏的设置至 %s", backup)
-	return nil
-}
-
 func readScrollback(path string) (int, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return defaultScrollback, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	return parseScrollback(data)
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	return readStoreValue(ctx, path, 500*time.Millisecond,
+		func(ctx context.Context, tx *sql.Tx) (int, error) {
+			return queryScrollback(ctx, tx)
+		},
+		func() (int, error) {
+			legacy := filepath.Join(filepath.Dir(path), "settings.json")
+			data, err := os.ReadFile(legacy)
+			if errors.Is(err, os.ErrNotExist) {
+				return defaultScrollback, nil
+			}
+			if err != nil {
+				return 0, err
+			}
+			lines, err := parseScrollback(data)
+			if err != nil {
+				return 0, fmt.Errorf("解析 %s: %w", legacy, err)
+			}
+			return lines, nil
+		})
 }
 
 type scrollbackSetting struct {
@@ -111,8 +104,8 @@ func (m *manager) saveScrollback(lines int) (settingsResult, error) {
 	m.settingsMu.Lock()
 	defer m.settingsMu.Unlock()
 	result := settingsResult{scrollbackSetting: scrollbackSetting{Scrollback: lines}}
-	if err := atomicWrite(m.settingsPath, mustJSON(result.scrollbackSetting)); err != nil {
-		return result, err
+	if err := writeScrollback(m.store.db, lines); err != nil {
+		return result, fmt.Errorf("写入 %s: %w", m.store.path, err)
 	}
 	m.mu.Lock()
 	m.scrollback = lines

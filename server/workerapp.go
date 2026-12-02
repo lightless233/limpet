@@ -308,7 +308,7 @@ func (w *workerHost) handleConn(fc *frameConn) {
 		case s == nil:
 			ack.Reason = "会话尚未就绪"
 		default:
-			if err := s.syncScrollback(w.paths.settingsPath, req.Scrollback); err != nil {
+			if err := s.syncScrollback(w.paths.dbPath, req.Scrollback); err != nil {
 				ack.Reason = err.Error()
 			} else {
 				ack.OK = true
@@ -340,7 +340,7 @@ func (w *workerHost) handleConn(fc *frameConn) {
 		go w.waitSession(s)
 		if stopping {
 			go s.shutdown()
-		} else if err := s.syncScrollback(w.paths.settingsPath, nil); err != nil {
+		} else if err := s.syncScrollback(w.paths.dbPath, nil); err != nil {
 			log.Printf("worker %s 在 CLI 接入前重检回滚设置失败: %v", w.id, err)
 		}
 		ack.OK = true

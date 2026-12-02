@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -136,13 +137,26 @@ func cliSessions(base string) ([]listedSession, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取 worker 目录: %w", err)
 	}
-	var registry map[string]regEntry
-	data, err := os.ReadFile(filepath.Join(base, "sessions.json"))
-	if err == nil {
-		if err := json.Unmarshal(data, &registry); err != nil {
-			return nil, fmt.Errorf("解析会话注册表: %w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	registry, err := readStoreValue(context.Background(), filepath.Join(base, dbFilename), 2*time.Second,
+		func(ctx context.Context, tx *sql.Tx) (map[string]regEntry, error) {
+			return queryRegistry(ctx, tx)
+		},
+		func() (map[string]regEntry, error) {
+			path := filepath.Join(base, "sessions.json")
+			data, err := os.ReadFile(path)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			var registry map[string]regEntry
+			if err := json.Unmarshal(data, &registry); err != nil {
+				return nil, fmt.Errorf("解析 %s: %w", path, err)
+			}
+			return registry, nil
+		})
+	if err != nil {
 		return nil, fmt.Errorf("读取会话注册表: %w", err)
 	}
 	var items []listedSession

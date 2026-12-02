@@ -28,7 +28,7 @@ func startTestCLIWorker(t *testing.T, dir, cwd string, argv ...string) (paths se
 	t.Helper()
 	paths = sessionPaths{
 		histDir: filepath.Join(dir, "history"), socketDir: filepath.Join(dir, "workers"),
-		settingsPath: filepath.Join(dir, "settings.json"),
+		dbPath: filepath.Join(dir, dbFilename),
 	}
 	id = newID()
 	socket = filepath.Join(paths.socketDir, id+".sock")
@@ -1009,7 +1009,7 @@ func widthTestSession(t *testing.T, dims viewerDims) (*session, func(viewerDims)
 	} else {
 		t.Setenv("SHELL", "/bin/sh")
 	}
-	s, err := startSession(sessionPaths{histDir: dir, socketDir: dir, settingsPath: filepath.Join(dir, "settings.json")},
+	s, err := startSession(sessionPaths{histDir: dir, socketDir: dir, dbPath: filepath.Join(dir, dbFilename)},
 		newID(), config, nil, nil)
 	if err != nil {
 		t.Fatal(err)

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -31,19 +32,19 @@ type controlReply struct {
 	Error    string          `json:"error,omitempty"`
 }
 
-func lockServer(base string) (*os.File, error) {
+func lockServer(base string) (func() error, error) {
 	if err := os.MkdirAll(base, 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(base, "server.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	fd, err := syscall.Open(filepath.Join(base, "server.lock"), syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = f.Close()
+	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = syscall.Close(fd)
 		return nil, fmt.Errorf("无法独占 Limpet 数据目录 %s: %w", base, err)
 	}
-	return f, nil
+	return func() error { return syscall.Close(fd) }, nil
 }
 
 // Caller owns the directory lock before touching the control socket.
@@ -80,12 +81,14 @@ func listenControl(base string) (net.Listener, error) {
 }
 
 func (m *manager) serveControl(l net.Listener) {
+	var handlers sync.WaitGroup
+	defer handlers.Wait()
 	for {
 		c, err := l.Accept()
 		if err != nil {
 			return
 		}
-		go m.handleControl(c)
+		handlers.Go(func() { m.handleControl(c) })
 	}
 }
 

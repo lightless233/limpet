@@ -1,9 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"net/http/httptest"
@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,40 +55,49 @@ func TestScrollbackSettingsPersistence(t *testing.T) {
 		}
 	}
 	get(defaultScrollback)
-	if _, err := os.Stat(m.settingsPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("invalid PUT changed disk: %v", err)
+	var keyCount int
+	if err := m.store.db.QueryRow("SELECT count(*) FROM settings WHERE key='scrollback'").Scan(&keyCount); err != nil || keyCount != 0 {
+		t.Fatalf("invalid PUT or GET stored scrollback: %d %v", keyCount, err)
 	}
 
 	requireScrollbackPut(t, m, 0)
-	file, err := os.Stat(m.settingsPath)
-	if err != nil || file.Mode().Perm() != 0o600 {
-		t.Fatalf("settings file: %v %v", file, err)
+	info, err := os.Stat(m.store.path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("database permissions: %v %v", info, err)
 	}
-	restarted := &manager{settingsPath: m.settingsPath}
-	if err := restarted.loadSettings(); err != nil || restarted.currentScrollback() != 0 {
-		t.Fatalf("restart lost explicit zero: %v", err)
+	if err := m.close(); err != nil {
+		t.Fatal(err)
+	}
+	m.store = testStore(t, filepath.Dir(m.store.path))
+	if lines, err := readScrollback(m.store.path); err != nil || lines != 0 {
+		t.Fatalf("restart lost explicit zero: %d %v", lines, err)
 	}
 
-	m.settingsPath = filepath.Join(t.TempDir(), "missing-directory", "settings.json")
+	if _, err := m.store.db.Exec(`CREATE TRIGGER fail_settings BEFORE INSERT ON settings
+		BEGIN SELECT RAISE(ABORT, 'fixture settings failure'); END`); err != nil {
+		t.Fatal(err)
+	}
 	if resp := putScrollback(m, `{"scrollback":2}`); resp.Code != 500 {
 		t.Fatalf("write failure returned %d: %s", resp.Code, resp.Body)
 	}
 	get(0)
+	if lines, err := readScrollback(m.store.path); err != nil || lines != 0 {
+		t.Fatalf("failed write changed disk: %d %v", lines, err)
+	}
 
 	for _, invalid := range []string{`{}`, `{"scrollback":null}`, `{"scrollback":1.5}`, `{"scrollback":-1}`, `{"scrollback":1000001}`, `{"scrollback":0}x`} {
-		path := filepath.Join(t.TempDir(), "settings.json")
-		if err := os.WriteFile(path, []byte(invalid), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := readScrollback(path); err == nil {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "settings.json")
+		writeStoreFixture(t, path, invalid)
+		if _, err := readScrollback(filepath.Join(dir, dbFilename)); err == nil {
 			t.Fatalf("worker accepted corrupt settings %q", invalid)
 		}
 		if data, err := os.ReadFile(path); err != nil || string(data) != invalid {
 			t.Fatalf("worker changed corrupt file: %q, %v", data, err)
 		}
-		restarted := &manager{settingsPath: path}
-		if err := restarted.loadSettings(); err != nil || restarted.currentScrollback() != defaultScrollback {
-			t.Fatalf("server did not recover default: %v", err)
+		restarted := testStore(t, dir)
+		if got, err := queryScrollback(t.Context(), restarted.db); err != nil || got != defaultScrollback {
+			t.Fatalf("server did not recover default: %d %v", got, err)
 		}
 		backups, err := filepath.Glob(path + ".corrupt-*")
 		if err != nil || len(backups) != 1 {
@@ -98,22 +107,19 @@ func TestScrollbackSettingsPersistence(t *testing.T) {
 			t.Fatalf("corrupt backup = %q, %v", data, err)
 		}
 	}
-	if err := (&manager{settingsPath: t.TempDir()}).loadSettings(); err == nil {
-		t.Fatal("server ignored a settings I/O error")
-	}
-	// A valid source name too long for the added backup suffix forces rename to fail.
-	path := filepath.Join(t.TempDir(), strings.Repeat("x", 250))
-	if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "settings.json"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&manager{settingsPath: path}).loadSettings(); err == nil {
-		t.Fatal("server ignored a settings backup error")
+	if _, err := openStore(filepath.Join(dir, dbFilename)); err == nil {
+		t.Fatal("server ignored a settings I/O error")
 	}
+
 }
 
 func TestSessionScrollbackGridsAndRPC(t *testing.T) {
 	dir := t.TempDir()
-	paths := sessionPaths{histDir: dir, settingsPath: filepath.Join(dir, "settings.json")}
+	paths := sessionPaths{histDir: dir, dbPath: filepath.Join(dir, dbFilename)}
 	config := &workerConfig{Argv: []string{"/bin/sh", "-c", "exec sleep 30"}, Cwd: dir, Dims: viewerDims{Cols: 80, Rows: 24}}
 	s, err := startSession(paths, newID(), config, nil, nil)
 	if err != nil {
@@ -121,9 +127,9 @@ func TestSessionScrollbackGridsAndRPC(t *testing.T) {
 	}
 	t.Cleanup(s.shutdown)
 
-	host := &workerHost{id: s.id, paths: paths, session: s}
 	rpc := func(lines *int) handshakeAck {
 		t.Helper()
+		host := &workerHost{id: s.id, paths: paths, session: s}
 		server, client := net.Pipe()
 		defer client.Close()
 		go host.handleConn(newFrameConn(server))
@@ -169,9 +175,10 @@ func TestSessionScrollbackGridsAndRPC(t *testing.T) {
 			}
 		}
 	}
+	var store *store
 	apply := func(lines int) {
 		t.Helper()
-		if err := atomicWrite(paths.settingsPath, mustJSON(scrollbackSetting{Scrollback: lines})); err != nil {
+		if err := writeScrollback(store.db, lines); err != nil {
 			t.Fatal(err)
 		}
 		if ack := rpc(&lines); !ack.OK {
@@ -196,6 +203,7 @@ func TestSessionScrollbackGridsAndRPC(t *testing.T) {
 		t.Fatalf("missing-file default rejected matching RPC: %+v", ack)
 	}
 
+	store = testStore(t, dir)
 	apply(200)
 	check(200, 1, 1000, "history-002000", "history-000001")
 	writeLines(2001, 1000)
@@ -206,18 +214,13 @@ func TestSessionScrollbackGridsAndRPC(t *testing.T) {
 	if ack := rpc(&missing); ack.OK || ack.Reason != "配置已过期" {
 		t.Fatalf("late RPC accepted: %+v", ack)
 	}
-	if err := os.WriteFile(paths.settingsPath, []byte("{}"), 0o600); err != nil {
+	if _, err := store.db.Exec("UPDATE settings SET value='invalid' WHERE key='scrollback'"); err != nil {
 		t.Fatal(err)
 	}
 	if ack := rpc(&missing); ack.OK || !strings.Contains(ack.Reason, "读取回滚设置失败") {
 		t.Fatalf("corrupt settings permitted an update: %+v", ack)
 	}
-	if err := os.Remove(paths.settingsPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(paths.settingsPath, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	paths.dbPath = dir // A directory where SQLite expects a file.
 	if ack := rpc(&missing); ack.OK || !strings.Contains(ack.Reason, "读取回滚设置失败") {
 		t.Fatalf("settings I/O failure permitted an update: %+v", ack)
 	}
@@ -292,31 +295,85 @@ func TestScrollbackBroadcastClassificationAndOrdering(t *testing.T) {
 	if len(m.sessions) != 4 {
 		t.Fatalf("rejected replies dropped handles: %d/4 left", len(m.sessions))
 	}
-	lines, err := readScrollback(m.settingsPath)
+	lines, err := readScrollback(m.store.path)
 	if err != nil || lines != m.currentScrollback() {
 		t.Fatalf("disk and manager differ: %d %d %v", lines, m.currentScrollback(), err)
 	}
 	assertWorkerHistory(t, h.socketPath, h.uuid, nil, lines == 0)
 }
 
-// waitSettingsReader opens a FIFO writer only once a real worker is reading it.
-// Renaming a new settings file over the path then leaves that exact read pending.
-func waitSettingsReader(t *testing.T, path string) *os.File {
-	t.Helper()
-	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
-		fd, err := syscall.Open(path, syscall.O_WRONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-		if err == nil {
-			writer := os.NewFile(uintptr(fd), path)
-			t.Cleanup(func() { _ = writer.Close() })
-			return writer
+const testScrollbackSocketEnv = "LIMPET_TEST_SCROLLBACK_SOCKET"
+
+// Installed only in the test worker process, before it starts serving.
+func installTestWorkerScrollbackReader() {
+	socket := os.Getenv(testScrollbackSocketEnv)
+	if socket == "" {
+		return
+	}
+	var calls atomic.Int32
+	syncPoint := func(stage string, value int) error {
+		c, err := net.DialTimeout("unix", socket, 2*time.Second)
+		if err != nil {
+			return err
 		}
-		if !errors.Is(err, syscall.ENXIO) {
+		defer c.Close()
+		if err := c.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(c, "%s %d\n", stage, value); err != nil {
+			return err
+		}
+		_, err = c.Read(make([]byte, 1))
+		return err
+	}
+	workerScrollbackReader = func(path string) (int, error) {
+		call := calls.Add(1)
+		if call == 1 {
+			if err := syncPoint("before-first", 0); err != nil {
+				return 0, err
+			}
+		}
+		lines, err := readScrollback(path)
+		if err != nil || call > 2 {
+			return lines, err
+		}
+		return lines, syncPoint(fmt.Sprintf("read-%d", call), lines)
+	}
+}
+
+func listenTestScrollback(t *testing.T, dir string) *net.UnixListener {
+	t.Helper()
+	socket := filepath.Join(dir, "scrollback-test.sock")
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	t.Setenv(testScrollbackSocketEnv, socket)
+	return l
+}
+
+func waitTestScrollback(t *testing.T, l *net.UnixListener, wantStage string, wantValue int) func() {
+	t.Helper()
+	_ = l.SetDeadline(time.Now().Add(3 * time.Second))
+	c, err := l.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	line, err := bufio.NewReader(c).ReadString('\n')
+	want := fmt.Sprintf("%s %d\n", wantStage, wantValue)
+	if err != nil || line != want {
+		t.Fatalf("worker read sync point = %q, want %q: %v", line, want, err)
+	}
+	return func() {
+		t.Helper()
+		if _, err := c.Write([]byte{1}); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(5 * time.Millisecond)
+		_ = c.Close()
 	}
-	t.Fatalf("worker never opened %s", path)
-	return nil
 }
 
 const historyCommand = "i=1; while [ \"$i\" -le 2500 ]; do printf 'SCROLL-LINE-%06d\\n' \"$i\"; i=$((i+1)); done; printf 'SCROLL-FINISHED\\n'"
@@ -365,12 +422,7 @@ func assertWorkerHistory(t *testing.T, socket, id string, first *frameConn, keep
 func TestWebCreateScrollbackABA(t *testing.T) {
 	m := testManager(t)
 	requireScrollbackPut(t, m, 200)
-	if err := os.Remove(m.settingsPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Mkfifo(m.settingsPath, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	l := listenTestScrollback(t, filepath.Dir(m.store.path))
 	type created struct {
 		handle *workerHandle
 		err    error
@@ -380,36 +432,40 @@ func TestWebCreateScrollbackABA(t *testing.T) {
 		h, err := createTestShell(m, "aba")
 		createdWorker <- created{h, err}
 	}()
-	writer := waitSettingsReader(t, m.settingsPath)
-	// Both broadcasts finish while create is still pending. Its blocked file
-	// descriptor observes the middle value even after both atomic replacements.
-	for _, lines := range []int{0, 200} {
+	assertPendingPut := func(lines int) {
+		t.Helper()
 		result := requireScrollbackPut(t, m, lines)
 		if result.Applied+result.Unsupported+result.Failed != 0 {
 			t.Fatalf("pending worker was in broadcast: %+v", result)
 		}
 	}
-	if _, err := writer.WriteString(`{"scrollback":0}`); err != nil {
-		t.Fatal(err)
+	first := waitTestScrollback(t, l, "before-first", 0)
+	assertPendingPut(0)
+	first()
+	readMiddle := waitTestScrollback(t, l, "read-1", 0)
+	assertPendingPut(200)
+	readMiddle()
+	waitTestScrollback(t, l, "read-2", 200)()
+	select {
+	case result := <-createdWorker:
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		assertWorkerHistory(t, result.handle.socketPath, result.handle.uuid, nil, false)
+	case <-time.After(6 * time.Second):
+		t.Fatal("Web create did not complete")
 	}
-	_ = writer.Close()
-	result := <-createdWorker
-	if result.err != nil {
-		t.Fatal(result.err)
-	}
-	assertWorkerHistory(t, result.handle.socketPath, result.handle.uuid, nil, false)
 }
 
 func TestCLIStartRechecksScrollbackUnderGridLock(t *testing.T) {
 	m := testManager(t)
-	dir := filepath.Dir(m.settingsPath)
+	dir := filepath.Dir(m.store.path)
+	l := listenTestScrollback(t, dir)
+	requireScrollbackPut(t, m, 200)
 	paths, id, socket := startTestCLIWorker(t, dir, dir, "/bin/sh", "-i")
 	lines := defaultScrollback
 	if ack, err := workerOp(socket, handshakeReq{Op: scrollbackOp, UUID: id, Scrollback: &lines}, frameBudget); err != nil || ack.OK || ack.Reason != "会话尚未就绪" {
 		t.Fatalf("pre-start ack: %+v %v", ack, err)
-	}
-	if err := syscall.Mkfifo(paths.settingsPath, 0o600); err != nil {
-		t.Fatal(err)
 	}
 	conn, err := net.Dial("unix", socket)
 	if err != nil {
@@ -421,29 +477,29 @@ func TestCLIStartRechecksScrollbackUnderGridLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	initial := waitSettingsReader(t, paths.settingsPath)
-	next := paths.settingsPath + ".next"
-	if err := syscall.Mkfifo(next, 0o600); err != nil {
+	waitTestScrollback(t, l, "before-first", 0)()
+	initial := waitTestScrollback(t, l, "read-1", 200)
+	if err := writeScrollback(m.store.db, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(next, paths.settingsPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := initial.WriteString(`{"scrollback":200}`); err != nil {
-		t.Fatal(err)
-	}
-	_ = initial.Close()
-	recheck := waitSettingsReader(t, paths.settingsPath)
-	defer recheck.Close()
+	initial()
+	recheck := waitTestScrollback(t, l, "read-2", 0)
 	if ack, err := probeWorker(socket, id); err != nil || !ack.readyFor(id) {
 		t.Fatalf("CLI recheck happened before publication: %+v %v", ack, err)
 	}
 	saved := make(chan *httptest.ResponseRecorder, 1)
 	go func() { saved <- putScrollback(m, `{"scrollback":200}`) }()
-	for deadline := time.Now().Add(frameBudget); time.Now().Before(deadline); {
-		stat, err := os.Stat(paths.settingsPath)
-		if err == nil && stat.Mode().IsRegular() {
+	deadline := time.Now().Add(frameBudget)
+	for {
+		got, err := readScrollback(paths.dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == 200 {
 			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("PUT did not commit while CLI recheck held gridMu")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -452,14 +508,15 @@ func TestCLIStartRechecksScrollbackUnderGridLock(t *testing.T) {
 		t.Fatalf("PUT broadcast bypassed the recheck lock: %s", reply.Body)
 	case <-time.After(100 * time.Millisecond):
 	}
-	if _, err := recheck.WriteString(`{"scrollback":0}`); err != nil {
-		t.Fatal(err)
-	}
-	_ = recheck.Close()
-	reply := <-saved
-	var result settingsResult
-	if reply.Code != 200 || json.Unmarshal(reply.Body.Bytes(), &result) != nil || result.Applied != 1 {
-		t.Fatalf("PUT after recheck: %d %s", reply.Code, reply.Body)
+	recheck()
+	select {
+	case reply := <-saved:
+		var result settingsResult
+		if reply.Code != 200 || json.Unmarshal(reply.Body.Bytes(), &result) != nil || result.Applied != 1 {
+			t.Fatalf("PUT after recheck: %d %s", reply.Code, reply.Body)
+		}
+	case <-time.After(frameBudget):
+		t.Fatal("PUT did not finish after recheck")
 	}
 	for _, want := range []frameType{ftHandshakeAck, ftReady} {
 		if kind, body, err := readFrameDeadline(conn, frameBudget); kind != want || err != nil {
@@ -467,4 +524,32 @@ func TestCLIStartRechecksScrollbackUnderGridLock(t *testing.T) {
 		}
 	}
 	assertWorkerHistory(t, socket, id, first, false)
+}
+
+func TestLegacySettingsBackupFailure(t *testing.T) {
+	store := testStore(t, t.TempDir())
+	if _, err := store.db.Exec("DELETE FROM store_meta"); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for len(dir) < 4074 {
+		componentLen := min(200, 4075-len(dir)-1)
+		dir = filepath.Join(dir, strings.Repeat("x", componentLen))
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, "settings.json")
+	writeStoreFixture(t, path, "{}")
+	conn, err := store.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := migrateLegacy(t.Context(), conn, dir); err == nil || !strings.Contains(err.Error(), "备份损坏文件") {
+		t.Fatalf("expected backup error after importing, got %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "{}" {
+		t.Fatalf("backup failure lost the original file: %q %v", got, err)
+	}
 }

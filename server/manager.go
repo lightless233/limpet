@@ -6,9 +6,9 @@ package main
 // 多视图（spec 004）：一个 worker 可带 N 个 viewer。
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -60,30 +60,29 @@ type regEntry struct {
 }
 
 type manager struct {
-	mu         sync.Mutex
-	sessions   map[string]*workerHandle
-	creating   map[string]struct{} // worker 就绪前预占的名称
-	pendingIDs map[string]struct{} // Web create owns admission until it completes
-	workersDir string              // socket 与 worker 日志的所在目录（0700）
-	regPath    string
-	registry   map[string]regEntry
-	exePath    string
-	launch     launchMode // worker 启动方式（spec 005，见 launch.go）
+	mu                  sync.Mutex
+	sessions            map[string]*workerHandle
+	creating            map[string]struct{} // worker 就绪前预占的名称
+	pendingIDs          map[string]struct{} // Web create owns admission until it completes
+	workersDir          string              // socket 与 worker 日志的所在目录（0700）
+	store               *store
+	registry            map[string]regEntry
+	pendingRegistrySync map[string]struct{}
+	exePath             string
+	launch              launchMode // worker 启动方式（spec 005，见 launch.go）
 
 	drainingSockets  map[string]string
 	eventSubscribers map[*eventSubscriber]struct{}
 	reconcileWake    chan struct{}
 
-	settingsPath string
-	settingsMu   sync.Mutex // serializes persistence and broadcast
-	scrollback   int        // guarded by mu
+	settingsMu sync.Mutex // serializes persistence and broadcast
+	scrollback int        // guarded by mu
 
-	orderPath string
-	orderMu   sync.Mutex // serializes order.json persistence (independent of settings)
-	order     sessionOrder
+	orderMu sync.Mutex // serializes order persistence and publication
+	order   sessionOrder
 }
 
-func newManager(launch launchMode) (*manager, error) {
+func newManager(launch launchMode) (_ *manager, err error) {
 	base, err := limpetHome()
 	if err != nil {
 		return nil, err
@@ -93,69 +92,51 @@ func newManager(launch launchMode) (*manager, error) {
 		return nil, err
 	}
 	m := &manager{
-		sessions:      map[string]*workerHandle{},
-		creating:      map[string]struct{}{},
-		pendingIDs:    map[string]struct{}{},
-		workersDir:    filepath.Join(base, "workers"),
-		regPath:       filepath.Join(base, "sessions.json"),
-		registry:      map[string]regEntry{},
-		exePath:       exe,
-		launch:        launch,
-		settingsPath:  filepath.Join(base, "settings.json"),
-		orderPath:     filepath.Join(base, "order.json"),
-		reconcileWake: make(chan struct{}, 1),
+		sessions:            map[string]*workerHandle{},
+		creating:            map[string]struct{}{},
+		pendingIDs:          map[string]struct{}{},
+		workersDir:          filepath.Join(base, "workers"),
+		pendingRegistrySync: make(map[string]struct{}),
+		exePath:             exe,
+		launch:              launch,
+		reconcileWake:       make(chan struct{}, 1),
 	}
 	// history/ 目录不再在启动路径创建（spec 011）：它由录制写盘路径按需创建，
 	// 目录异常只降级录制，不阻断服务启动。
 	if err := os.MkdirAll(m.workersDir, 0o700); err != nil {
 		return nil, err
 	}
-	if err := m.loadRegistry(); err != nil {
+	m.store, err = openStore(filepath.Join(base, dbFilename))
+	if err != nil {
 		return nil, err
 	}
-	if err := m.loadSettings(); err != nil {
-		return nil, err
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, m.close())
+		}
+	}()
+	ctx := context.Background()
+	m.registry, err = queryRegistry(ctx, m.store.db)
+	if err != nil {
+		return nil, fmt.Errorf("读取会话注册表 %s: %w", m.store.path, err)
 	}
-	m.loadOrder()
+	m.scrollback, err = queryScrollback(ctx, m.store.db)
+	if err != nil {
+		return nil, fmt.Errorf("读取设置 %s: %w", m.store.path, err)
+	}
+	m.order, err = m.store.loadOrder()
+	if err != nil {
+		return nil, fmt.Errorf("读取会话排序 %s: %w", m.store.path, err)
+	}
 	m.recoverWorkers()
 	return m, nil
 }
 
-func (m *manager) loadRegistry() error {
-	b, err := os.ReadFile(m.regPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("读取会话注册表失败: %w", err)
-	}
-
-	var registry map[string]regEntry
-	if err := json.Unmarshal(b, &registry); err != nil {
-		backup := fmt.Sprintf("%s.corrupt-%d", m.regPath, time.Now().UnixNano())
-		log.Printf("解析会话注册表 %s 失败: %v", m.regPath, err)
-		if err := os.Rename(m.regPath, backup); err != nil {
-			return fmt.Errorf("备份损坏的会话注册表失败: %w", err)
-		}
-		log.Printf("已备份损坏的会话注册表至 %s", backup)
-	} else if registry != nil {
-		m.registry = registry
+func (m *manager) close() error {
+	if err := m.store.db.Close(); err != nil {
+		return fmt.Errorf("关闭 SQLite %s: %w", m.store.path, err)
 	}
 	return nil
-}
-
-// saveRegistry 原子写（tmp + rename），调用方持 m.mu。注册表单写者是 server。
-func (m *manager) saveRegistry() (err error) {
-	defer func() {
-		if err != nil {
-			log.Printf("保存会话注册表 %s 失败: %v", m.regPath, err)
-		}
-	}()
-	b, err := json.MarshalIndent(m.registry, "", "  ")
-	if err != nil {
-		return err
-	}
-	return atomicWrite(m.regPath, b)
 }
 
 func atomicWrite(path string, data []byte) error {
@@ -181,8 +162,21 @@ func (m *manager) registryEndLocked(id string) {
 		now := time.Now()
 		e.EndedAt = &now
 		m.registry[id] = e
-		m.saveRegistry()
+		m.syncRegistryEntryLocked(id)
 	}
+}
+
+// Caller holds m.mu, so a retry cannot overwrite a newer rename or end.
+func (m *manager) syncRegistryEntryLocked(id string) {
+	if err := upsertSession(m.store.db, id, m.registry[id]); err != nil {
+		log.Printf("写入注册表 %s（待对账补写）: %v", m.store.path, err)
+		if _, pending := m.pendingRegistrySync[id]; !pending {
+			m.pendingRegistrySync[id] = struct{}{}
+			m.wakeReconcile()
+		}
+		return
+	}
+	delete(m.pendingRegistrySync, id)
 }
 
 // recoverWorkers is startup-only. A missing socket marks a previously
@@ -319,13 +313,13 @@ func (m *manager) discover(id, name string, recovering bool) (*workerHandle, err
 	if !registered || m.registry[id] != reg {
 		previous := m.registry[id]
 		m.registry[id] = reg
-		if err := m.saveRegistry(); err != nil {
+		if err := upsertSession(m.store.db, id, m.registry[id]); err != nil {
 			if registered {
 				m.registry[id] = previous
 			} else {
 				delete(m.registry, id)
 			}
-			return nil, fmt.Errorf("登记会话失败: %w", err)
+			return nil, fmt.Errorf("登记会话失败 (%s): %w", m.store.path, err)
 		}
 	}
 	h := &workerHandle{
@@ -473,13 +467,13 @@ func (m *manager) create(name string, config *webLaunchConfig, autoName bool) (*
 	}
 	m.mu.Lock()
 	m.registry[id] = regEntry{Name: name, CreatedAt: h.createdAt, Cwd: config.Cwd, Cmd: config.Cmd}
-	if err := m.saveRegistry(); err != nil {
+	if err := upsertSession(m.store.db, id, m.registry[id]); err != nil {
 		delete(m.registry, id)
 		m.mu.Unlock()
 		if stopErr := stopWorkerAndWait(sockPath, id); stopErr != nil {
 			err = errors.Join(err, stopErr, abortWorker())
 		}
-		return nil, fmt.Errorf("登记会话失败: %w", err)
+		return nil, fmt.Errorf("登记会话失败 (%s): %w", m.store.path, err)
 	}
 	m.sessions[id] = h
 	delete(m.pendingIDs, id)
@@ -705,14 +699,24 @@ func (m *manager) reconcileWorker(h *workerHandle) {
 	}
 }
 
-func (m *manager) reconcileWorkers() {
+func (m *manager) reconcileWorkersContext(ctx context.Context) {
 	m.mu.Lock()
+	for id := range m.pendingRegistrySync {
+		if ctx.Err() != nil {
+			m.mu.Unlock()
+			return
+		}
+		m.syncRegistryEntryLocked(id)
+	}
 	workers := make([]*workerHandle, 0, len(m.sessions))
 	for _, h := range m.sessions {
 		workers = append(workers, h)
 	}
 	m.mu.Unlock()
 	for _, h := range workers {
+		if ctx.Err() != nil {
+			return
+		}
 		m.reconcileWorker(h)
 	}
 }
@@ -873,6 +877,6 @@ func (m *manager) renameSession(id, name string) error {
 	}
 	e.Name = name
 	m.registry[id] = e
-	m.saveRegistry()
+	m.syncRegistryEntryLocked(id)
 	return nil
 }
