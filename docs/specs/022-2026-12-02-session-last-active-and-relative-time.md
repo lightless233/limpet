@@ -29,7 +29,7 @@
   - 在 `startSession` 启动 PTY 读循环之前初始化为 `s.createdAt.UnixMilli()`；
   - 提供无锁单调更新方法 `touchActivity()`（CAS 循环保证 `lastActive` 严格单调不减，不会因并发竞争或系统时钟回拨倒退到 `createdAt` 之前）。
 - **严格限定仅两处真实活动路径触发 `touchActivity()`**：
-  1. **用户输入**（`server/workerapp.go` `writeViewerInput`）：仅在过滤后的非空 `payload` 满足 `!isTerminalReportOnly(payload)` 且 `s.ptmx.Write(payload)` **成功返回后**触发（独立于现有的 `s.status.noteActivity()`，自动排除终端能力查询应答如 DA/OSC/CPR/Focus 等）；
+  1. **用户输入**（`server/workerapp.go` `writeViewerInput`）：在已有 `s.inputMu` 临界区内，仅在过滤后的非空 `payload` 满足 `!isTerminalReportOnly(payload)` 且 `s.ptmx.Write(payload)` **成功返回后**触发（独立于现有的 `s.status.noteActivity()`，自动排除终端能力查询应答如 DA/OSC/CPR/Focus 等）；
   2. **PTY 实际输出**（`server/session.go` `handleOutput`）：在 `s.gridMu` 临界区内通过 `len(batch) > 0 && s.grid != nil && !s.gridFrozen` 检查后触发。
 - **明确不触发 `touchActivity()` 的内部/控制路径**：`writeQueryReplies`（自动查询回复）、`ftResize`（窗口尺寸变化）、WS 心跳 `ping`/`pong`、`probe`、`attach`、`set_scrollback`。
 
@@ -40,7 +40,7 @@
   LastActive int64 `json:"lastActive,omitempty"`
   ```
 - **运行中探测**：`workerHost.handleConn` 处理 `case "probe"` 且 `ready` 时赋值 `ack.LastActive = s.lastActive.Load()`。
-- **退出尾活动不丢失**：worker 在 PTY 读循环结束排空且不再接收新输入后，经既有本机 `ended` 控制通知（`controlRequest{Op: "ended", UUID: ..., LastActive: s.lastActive.Load()}`）把最终 `lastActive` 送达 server；若 worker 已失联（如 `kill -9`）则 server 保留最后确认值。
+- **退出尾活动不丢失**：worker 置位 `s.ending`、排空 PTY 输出并关闭 `ptmx` 后，通过一次 `s.inputMu` 同步屏障等待在途 `writeViewerInput` 完成记账，再经既有本机 `ended` 控制通知（`controlRequest{Op: "ended", UUID: ..., LastActive: s.lastActive.Load()}`）把最终 `lastActive` 送达 server；若 worker 已失联（如 `kill -9`）则 server 保留最后确认值。
 - 老版本 worker 不输出该字段（解码后 `LastActive == 0`），server 据此精确区分「新版上报的真实活动时间（`> 0`）」与「老版本无此能力（`== 0`）」。
 
 ### 1.3 Server 聚合、API 输出与常驻工作区防跳底
