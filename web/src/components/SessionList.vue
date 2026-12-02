@@ -1120,10 +1120,10 @@ function fmtTime(iso: string) {
     <div :id="actionMenuId" ref="actionMenu" popover="auto" class="action-popover"
       @beforetoggle="onMenuBeforeToggle" @toggle="onMenuToggle">
       <div v-if="menuSession" :key="menuSession.id" class="grid gap-1">
-        <button type="button" class="control sidebar-ghost justify-start text-sm" @click="selectSessionAction('rename')">
+        <button type="button" class="control sidebar-ghost action-item justify-start text-sm" @click="selectSessionAction('rename')">
           <AppIcon name="edit" /> 重命名
         </button>
-        <button type="button" class="control sidebar-ghost justify-start text-sm" @click="selectSessionAction('details')">
+        <button type="button" class="control sidebar-ghost action-item justify-start text-sm" @click="selectSessionAction('details')">
           <AppIcon name="info" /> 会话详情
         </button>
         <hr class="border-[var(--limpet-line)]" />
@@ -1141,7 +1141,7 @@ function fmtTime(iso: string) {
         </div>
         <hr class="border-[var(--limpet-line)]" />
         <button v-for="preset in presets" :key="preset.id" type="button"
-          class="control sidebar-ghost min-w-0 justify-start text-left text-sm" @click="selectPreset(preset.id, menuGroup.key)">
+          class="control sidebar-ghost action-item min-w-0 justify-start text-left text-sm" @click="selectPreset(preset.id, menuGroup.key)">
           <span class="shrink-0">{{ preset.label }}</span>
           <span v-if="preset.flag" class="min-w-0 wrap-anywhere text-xs text-[var(--limpet-muted)] [font-family:var(--limpet-mono)]">{{ preset.flag }}</span>
         </button>
@@ -1706,6 +1706,7 @@ function fmtTime(iso: string) {
   max-height: calc(100dvh - 16px);
   overscroll-behavior: contain;
 }
+.action-item { color: var(--limpet-text); }
 .action-danger {
   --action-danger: var(--limpet-danger);
   color: var(--action-danger);

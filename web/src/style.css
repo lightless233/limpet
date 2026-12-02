@@ -177,9 +177,13 @@
   background: var(--limpet-pressed);
   color: var(--limpet-text);
 }
+.terminal-lock[aria-pressed="true"] {
+  background: var(--limpet-pressed);
+  color: var(--limpet-accent);
+}
 
 .terminal-status { margin-inline-end: 0.5rem; color: var(--limpet-muted); }
-.terminal-status[data-status="connected"], .terminal-lock[aria-pressed="true"],
+.terminal-status[data-status="connected"],
 .terminal-keys [aria-pressed="true"] { color: var(--limpet-accent); }
 .terminal-status[data-status="reconnecting"] { color: var(--limpet-warn); }
 .terminal-status:is([data-status="error"], [data-status="authExpired"]) { color: var(--limpet-danger); }
