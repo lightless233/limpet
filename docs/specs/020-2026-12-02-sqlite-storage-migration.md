@@ -1,7 +1,7 @@
 # Spec 020：SQLite 本地存储底座迁移（统一收口 JSON 状态文件）
 
 - 日期：2026-12-02
-- 状态：修订版（已完成首轮静态工程审计收口，待最终复审）
+- 状态：已定稿（待实施）
 - 关联与范围：
   - **纯后端存储层迁移**（`server/`、`go.mod`、`go.sum`），将当前分散在 `LIMPET_HOME` 下的 3 份本地持久化 JSON 状态文件（`sessions.json`、`settings.json`、`order.json`）统一迁移并收口到单一 SQLite 数据库 `LIMPET_HOME/limpet.db`；
   - **零前端改动**（`web/` 不变）、**零对外 HTTP 正常/业务契约破坏**（`GET/PUT /api/settings`、`GET/PUT /api/order`、`GET/POST /api/term`、`GET /api/workspaces`、`GET/POST /api/dirs`、`GET /api/ws/*` 全部请求/响应格式保持向后兼容）、**零 worker 通信帧协议变更**（`proto.go` 不变）；
@@ -142,7 +142,7 @@ worker 与离线 CLI 访问 `limpet.db` 必须同时满足「绝不意外建库�
    - **未完成迁移态**：打开库后先读 `PRAGMA user_version`：
      - 若 `user_version == 0`（尚未执行 `v1` 建表的空白/半成品库）→ 允许回退只读旧 JSON；
      - 若 `user_version >= 1` → 库已完成建表，此时**必须存在 `store_meta` 表**（若 `store_meta` 缺失直接报错，绝不误判为未迁移）；仅当 `store_meta` 存在且 `legacy_json_migrated != '1'` 时回退只读旧 JSON；
-   - **回退旧 JSON 时的归档竞态复核**：若上述回退路径读旧 JSON 遇到 `os.ErrNotExist`，须复核一次 `limpet.db` 的 `legacy_json_migrated` 标记——若此时已变为 `'1'`（说明读取期间恰好撞上 server 提交并归档旧文件），立即改从 `limpet.db` 读取，绝不把刚刚归档的旧文件误判为空注册表或默认设置；
+   - **回退旧 JSON 时的归档竞态复核**：回退读取旧 JSON 后、**采用任何回退结果（含文件缺失或读到内容）前**，统一复核一次 `limpet.db` 的 `legacy_json_migrated` 标记——若此时已变为 `'1'`，立即丢弃 JSON 回退结果改从 `limpet.db` 读取；
    - **已迁移态**（`user_version >= 1` 且 `legacy_json_migrated == '1'`）：以 `limpet.db` 为唯一事实来源，不再读取旧 JSON；若此时核心表缺失、坏库或权限错误，直接返回错误。
 4. **版本前向兼容**：进程外只读消费者（如 020 worker 读 `settings`、020 离线 CLI 读 `sessions`）仅依赖各自查询的表结构契约，**不直接复用 server 的 `user_version > 1` 拒启检查**，确保未来 Spec 021 升至 `user_version = 2` 时既有 020 worker 仍可正常读取 `settings`。
 

@@ -21,7 +21,7 @@
   - **权限与开库顺序**：新建 `limpet.db` 前确保 `0600` 创建（并断言实际生成的 `-wal`/`-shm` 不向 group/other 开放）；先读 `PRAGMA user_version`，若 `version > 1` 立即关闭拒启（绝不在版本确认前执行会改写库头的 WAL/DDL）；损坏库或已迁移库缺核心表拒启报错。
   - **时间字段无损映射**：`sessions.created_at` 允许 `NULL` 以无损映射 `time.Time{}.IsZero()`；校验非零时间在 `int64` 纳秒可表示范围内，超范围时间在提交与归档前报错并保留原件。
   - **旧 JSON 一次性迁移**：先完整读取并分类三份旧文件（`json.Unmarshal` 报错即丢弃部分填充结果整份判坏）；单事务写入导入数据 + `store_meta('legacy_json_migrated', '1')`（迁移期用 `synchronous=FULL`，提交后执行 `PRAGMA wal_checkpoint(TRUNCATE)` 并**扫描校验结果行 `busy == 0`** 后恢复 `NORMAL`）；确认 `busy == 0` 落稳主库后再对已导入文件做不覆盖目标的 `.migrated` 归档（若 `busy != 0` 或 checkpoint 报错则记告警并跳过本次归档，不阻断启动），损坏 `sessions/settings` 做 `.corrupt-<nano>` 备份（备份失败阻断启动）；已标记 `legacy_json_migrated == '1'` 的后续启动绝不再触碰任何旧 `.json` 文件。
-  - **进程外三态只读打开**：`os.Stat` + `mode=rw` URI + 连接级 `query_only=ON`（绝不建空库，且在 server 清洁停服无 `-wal`/`-shm` 后仍可正常读）；缺表回退仅限 `user_version == 0` 的未建表状态（`user_version >= 1` 缺 `store_meta` 直接报错），回退读旧 JSON 遇 `os.ErrNotExist` 时复核一次 `legacy_json_migrated` 防归档窗口误判为空/默认；不复用 server 的 `user_version > 1` 拒启逻辑以兼容后续 Spec 021 升级；为 worker 读取提供独立有界超时（`busy_timeout=500ms`，总 `context` 超时 `800ms < frameBudget 2s`）。
+  - **进程外三态只读打开**：`os.Stat` + `mode=rw` URI + 连接级 `query_only=ON`（绝不建空库，且在 server 清洁停服无 `-wal`/`-shm` 后仍可正常读）；缺表回退仅限 `user_version == 0` 的未建表状态（`user_version >= 1` 缺 `store_meta` 直接报错），回退读旧 JSON 后、采用任何回退结果前统一复核一次 `legacy_json_migrated`（若已迁移则改读 `limpet.db`）；不复用 server 的 `user_version > 1` 拒启逻辑以兼容后续 Spec 021 升级；为 worker 读取提供独立有界超时（`busy_timeout=500ms`，总 `context` 超时 `800ms < frameBudget 2s`）。
 - **完成标准**：`go test ./server -run TestStore` 覆盖上述全部路径（含特殊字符路径、权限、高版本/坏库拒启、迁移全矩阵、零值时间、崩溃幂等、清洁停服后只读与超时控制）并全部通过。
 
 ---
