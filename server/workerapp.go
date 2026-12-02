@@ -695,15 +695,20 @@ func (s *session) readViewer(v *viewer) {
 		}
 		switch frame.kind {
 		case ftResize:
-			_, dims, ok := decodeResize(frame.data)
+			_, dims, restore, ok := decodeResize(frame.data)
 			if !ok {
 				continue
 			}
 			s.inputMu.Lock()
 			v.dims = dims
 			v.locked = dims == (viewerDims{})
-			if v.locked && s.owner == v {
-				s.owner = nil
+			if v.locked {
+				if s.owner == v {
+					s.owner = nil
+				}
+				if restore && !v.closed.Load() {
+					s.restoreWidth()
+				}
 			} else if s.owner == v && !v.closed.Load() {
 				s.resize(dims.Cols, dims.Rows)
 			}

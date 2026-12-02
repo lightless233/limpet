@@ -187,7 +187,7 @@ func TestViewerReplayAndResizeOrder(t *testing.T) {
 	} else {
 		feedGround(renderer, body)
 	}
-	_, dims, ok := decodeResize(read(ftSize))
+	_, dims, _, ok := decodeResize(read(ftSize))
 	if !ok || dims != (viewerDims{Cols: 120, Rows: 34}) {
 		t.Fatalf("实时尺寸 = %+v", dims)
 	}
@@ -370,6 +370,59 @@ func TestStatusQueryPriority(t *testing.T) {
 			}
 		default:
 			t.Fatal("能力应答过早耗尽")
+		}
+	}
+}
+
+func TestAlternateReplayBracketedPaste(t *testing.T) {
+	for _, mainPaste := range []bool{false, true} {
+		for _, altPaste := range []bool{false, true} {
+			t.Run(fmt.Sprintf("main=%t/alt=%t", mainPaste, altPaste), func(t *testing.T) {
+				s := &session{
+					grid: newSnapshotGrid(t, gridCols, gridRows), shadow: newSnapshotGrid(t, gridCols, gridRows),
+					curCols: gridCols, curRows: gridRows,
+				}
+				mode := func(on bool) string {
+					if on {
+						return "\x1b[?2004h"
+					}
+					return "\x1b[?2004l"
+				}
+				main := mode(mainPaste) + strings.Repeat(strings.Repeat("m", 79)+"\r\n", wsChunk/79+2) +
+					"\x1b[3;20r\x1b[?6h"
+				s.grid.VTWrite([]byte(main + "\x1b[?1049h" + mode(altPaste) + "alternate"))
+				s.shadow.VTWrite([]byte(main))
+				active, err := s.grid.ActiveScreen()
+				if err != nil || active != libghostty.ScreenAlternate {
+					t.Fatalf("active screen = %v, %v", active, err)
+				}
+				out, _, _, _, err := s.rebuildFor(new(viewer))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(out) <= wsChunk || bytes.Contains(out[:wsChunk], []byte("alternate")) {
+					t.Fatalf("snapshot did not split main and alternate output across frames: %d bytes", len(out))
+				}
+				if got := bytes.HasPrefix(out, []byte("\x1b[?2004h")); got != altPaste {
+					t.Fatalf("snapshot starts with 2004 enable = %t, want %t", got, altPaste)
+				}
+				checkMode := func(grid *libghostty.Terminal, label string, mode libghostty.Mode, want bool) {
+					t.Helper()
+					got, err := grid.Mode(mode)
+					if err != nil || got != want {
+						t.Fatalf("%s mode = %t, %v; want %t", label, got, err, want)
+					}
+				}
+				checkMode(s.grid, "source alternate", libghostty.ModeBracketedPaste, altPaste)
+				checkMode(s.shadow, "source main after rebuild", libghostty.ModeBracketedPaste, mainPaste)
+				replayed := newSnapshotGrid(t, gridCols, gridRows)
+				replayed.VTWrite(out[:wsChunk])
+				checkMode(replayed, "first chunk", libghostty.ModeBracketedPaste, altPaste)
+				replayed.VTWrite(out[wsChunk:])
+				checkMode(replayed, "complete replay", libghostty.ModeBracketedPaste, altPaste)
+				replayed.VTWrite([]byte("\x1b[?1049l"))
+				checkMode(replayed, "main after leaving alternate", libghostty.ModeOrigin, true)
+			})
 		}
 	}
 }

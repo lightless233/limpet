@@ -183,11 +183,11 @@ func relay(w *wsConn, fc *frameConn) {
 			}
 			lastHeard.Store(time.Now().UnixNano())
 			if mt == websocket.MessageText {
-				typ, dims, ok := decodeResize(data)
+				typ, dims, restore, ok := decodeResize(data)
 				if typ != "resize" || !ok {
 					continue
 				}
-				if err := fc.writeFrame(ftResize, mustJSON(resizeMsg{Cols: dims.Cols, Rows: dims.Rows})); err != nil {
+				if err := fc.writeFrame(ftResize, mustJSON(resizeMsg{Cols: dims.Cols, Rows: dims.Rows, Restore: restore})); err != nil {
 					return
 				}
 				continue
@@ -245,7 +245,7 @@ func relay(w *wsConn, fc *frameConn) {
 			kind := websocket.MessageBinary
 			if t != ftOutput {
 				kind = websocket.MessageText
-				_, dims, ok := decodeResize(payload)
+				_, dims, _, ok := decodeResize(payload)
 				valid := ok && dims.valid()
 				typ := "ready"
 				if t == ftSize {

@@ -91,7 +91,8 @@ type session struct {
 	altf       altFilter
 	scrollback int // guarded by gridMu
 
-	curCols, curRows uint16 // 网格当前尺寸（跟随输入者）
+	curCols, curRows uint16     // 网格当前尺寸（跟随输入者）
+	wideDims         viewerDims // guarded by gridMu
 
 	rec           *recording
 	queryQueue    chan []byte
@@ -131,7 +132,7 @@ func startSession(paths sessionPaths, id string, config *workerConfig, first *vi
 	}
 	s := &session{
 		id: id, createdAt: time.Now(), cli: cli,
-		curCols: dims.Cols, curRows: dims.Rows, owner: first,
+		curCols: dims.Cols, curRows: dims.Rows, wideDims: dims, owner: first,
 		queryQueue:    make(chan []byte, queryQueueSize),
 		statusReplies: make(chan []byte, 16),
 		status:        newWorkerStatus(),
@@ -466,6 +467,10 @@ func (s *session) handleOutput(batch []byte) {
 func (s *session) resize(cols, rows uint16) {
 	s.gridMu.Lock()
 	defer s.gridMu.Unlock()
+	s.resizeLocked(cols, rows)
+}
+
+func (s *session) resizeLocked(cols, rows uint16) {
 	if s.ending.Load() || s.grid == nil || s.gridFrozen || (s.curCols == cols && s.curRows == rows) {
 		return
 	}
@@ -476,6 +481,9 @@ func (s *session) resize(cols, rows uint16) {
 	_ = s.grid.Resize(cols, rows, 0, 0)
 	_ = s.shadow.Resize(cols, rows, 0, 0)
 	s.curCols, s.curRows = cols, rows
+	if cols >= gridCols || cols >= s.wideDims.Cols {
+		s.wideDims = viewerDims{Cols: cols, Rows: rows}
+	}
 	if s.fedBytes.Load() > 0 {
 		s.rec.markDirty()
 	}
@@ -495,6 +503,32 @@ func (s *session) resize(cols, rows uint16) {
 		default:
 			v.closeWith(4001, "too slow")
 		}
+	}
+}
+
+// restoreWidth holds gridMu from candidate selection through resize so a restore
+// never shrinks the grid. The caller holds inputMu, which guards viewer dimensions.
+func (s *session) restoreWidth() {
+	s.gridMu.Lock()
+	defer s.gridMu.Unlock()
+
+	var target viewerDims
+	s.viewersMu.Lock()
+	for v := range s.viewers {
+		dims := v.dims
+		if v.closed.Load() || v.locked || !dims.valid() || dims.Cols <= s.curCols {
+			continue
+		}
+		if dims.Cols > target.Cols || (dims.Cols == target.Cols && dims.Rows > target.Rows) {
+			target = dims
+		}
+	}
+	s.viewersMu.Unlock()
+	if target.Cols < gridCols && s.wideDims.valid() && s.wideDims.Cols > s.curCols {
+		target = s.wideDims
+	}
+	if target.Cols > s.curCols {
+		s.resizeLocked(target.Cols, target.Rows)
 	}
 }
 
@@ -525,7 +559,24 @@ func (s *session) rebuildFor(v *viewer) ([]byte, []byte, uint16, uint16, error) 
 	}
 	var out []byte
 	if screen == libghostty.ScreenAlternate {
+		mode := libghostty.ModeBracketedPaste
+		realPaste, err := s.grid.Mode(mode)
+		if err != nil {
+			return nil, nil, 0, 0, err
+		}
+		shadowPaste, err := s.shadow.Mode(mode)
+		if err != nil {
+			return nil, nil, 0, 0, err
+		}
+		if shadowPaste {
+			if err := s.shadow.SetMode(mode, false); err != nil {
+				return nil, nil, 0, 0, err
+			}
+		}
 		sh, err := formatVT(s.shadow)
+		if shadowPaste {
+			err = errors.Join(err, s.shadow.SetMode(mode, true))
+		}
 		if err != nil {
 			return nil, nil, 0, 0, err
 		}
@@ -533,7 +584,14 @@ func (s *session) rebuildFor(v *viewer) ([]byte, []byte, uint16, uint16, error) 
 		if err != nil {
 			return nil, nil, 0, 0, err
 		}
-		out = append(append(sh, "\x1b[?1049h"...), rt...)
+		if realPaste {
+			out = make([]byte, 0, len("\x1b[?2004h")+len(sh)+len("\x1b[?1049h")+len(rt))
+			out = append(out, "\x1b[?2004h"...)
+			out = append(out, sh...)
+		} else {
+			out = sh
+		}
+		out = append(append(out, "\x1b[?1049h"...), rt...)
 	} else {
 		out, err = formatVT(s.grid)
 		if err != nil {

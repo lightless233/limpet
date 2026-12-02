@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/creack/pty"
 	"go.mitchellh.com/libghostty"
 )
 
@@ -268,7 +269,7 @@ func TestServeViewerOrdersSizeBetweenOutput(t *testing.T) {
 				t.Fatalf("尺寸帧后的输出字节越序: %q", seg.String())
 			}
 		case ftSize:
-			_, dims, ok := decodeResize(body)
+			_, dims, _, ok := decodeResize(body)
 			if !ok || dims.Cols != 90 || dims.Rows != 30 {
 				t.Fatalf("尺寸帧载荷 = %q", body)
 			}
@@ -446,7 +447,7 @@ func TestCLIWorkerOutputAndExit(t *testing.T) {
 				t.Fatalf("start 后首帧 = %v, %v", kind, err)
 			}
 			// 初始尺寸经 ftReady 帧校验（spec 011 后不再有 .meta 的 S 记录）。
-			if _, dims, ok := decodeResize(body); !ok || dims != (viewerDims{Cols: 140, Rows: 40}) {
+			if _, dims, _, ok := decodeResize(body); !ok || dims != (viewerDims{Cols: 140, Rows: 40}) {
 				t.Fatalf("ready 尺寸 = %q", body)
 			}
 
@@ -539,7 +540,7 @@ func TestCLIWorkerActiveSize(t *testing.T) {
 			case ftOutput:
 				b.Write(body)
 			case ftSize:
-				_, dims, ok := decodeResize(body)
+				_, dims, _, ok := decodeResize(body)
 				if !ok || !dims.valid() {
 					t.Fatalf("无效尺寸通知 %q", body)
 				}
@@ -586,6 +587,18 @@ func TestCLIWorkerActiveSize(t *testing.T) {
 	waitOutput("33 115")
 	send(peer, ftInput, []byte("\n"))
 	waitOutput("36 51")
+
+	// The peer restores the wider CLI size and then gives up its ownership.
+	send(peer, ftResize, mustJSON(resizeMsg{Restore: true}))
+	waitOutput("33 115")
+	send(fc, ftInput, []byte("\n"))
+	waitOutput("33 115")
+	send(peer, ftResize, mustJSON(resizeMsg{Restore: true}))
+	send(peer, ftInput, []byte("\n"))
+	waitOutput("33 115")
+	// No CLI input before this resize: the locked peer must have left it as owner.
+	send(fc, ftResize, mustJSON(resizeMsg{Cols: 125, Rows: 34}))
+	waitOutput("34 125")
 }
 
 func TestIsTerminalReportOnly(t *testing.T) {
@@ -845,5 +858,215 @@ func TestStatusReplyBoundaries(t *testing.T) {
 				t.Fatalf("应答剥离 = %q，残片 %q，预期 %q", got, filter.candidate, trial.want)
 			}
 		})
+	}
+}
+
+func TestWorkerRestoreWidth(t *testing.T) {
+	wide := viewerDims{140, 40}
+	narrow := viewerDims{42, 30}
+	mid := viewerDims{72, 20}
+	defaultSize := viewerDims{gridCols, gridRows}
+	restore := resizeMsg{Restore: true}
+	for _, tc := range []struct {
+		name  string
+		start viewerDims // zero uses the Web default
+		run   func(*testing.T, *session, func(viewerDims) widthTestViewer)
+	}{
+		{"online before history", wide, func(t *testing.T, s *session, attach func(viewerDims) widthTestViewer) {
+			attach(viewerDims{120, 35})
+			desktop := attach(viewerDims{120, 38})
+			attach(viewerDims{160, 48}).resize(resizeMsg{})
+			attach(viewerDims{150, 45}).disconnect()
+			phone := attach(narrow)
+			phone.input()
+			checkWorkerSize(t, s, narrow, wide)
+			desktop.sizes()
+			phone.sizes()
+			phone.resize(restore)
+			want := viewerDims{120, 38}
+			checkWorkerSize(t, s, want, want)
+			for _, v := range []widthTestViewer{desktop, phone} {
+				if got := v.sizes(); len(got) != 1 || got[0] != want {
+					t.Fatalf("size notices = %v, want [%v]", got, want)
+				}
+			}
+			phone.resize(restore)
+			phone.input()
+			checkWorkerSize(t, s, want, want)
+			s.inputMu.Lock()
+			owner := s.owner
+			s.inputMu.Unlock()
+			if owner == phone.viewer || len(phone.sizes()) != 0 {
+				t.Fatal("locked viewer became owner or emitted extra size")
+			}
+		}},
+		{"disconnected desktop and latest wide size", wide, func(t *testing.T, s *session, attach func(viewerDims) widthTestViewer) {
+			pc := attach(viewerDims{160, 48})
+			pc.input()
+			checkWorkerSize(t, s, viewerDims{160, 48}, viewerDims{160, 48})
+			want := viewerDims{120, 40}
+			pc.resize(resizeMsg{Cols: want.Cols, Rows: want.Rows})
+			checkWorkerSize(t, s, want, want)
+			pc.disconnect()
+			phone := attach(narrow)
+			phone.input()
+			checkWorkerSize(t, s, narrow, want)
+			phone.resize(resizeMsg{Cols: mid.Cols, Rows: mid.Rows, Restore: true})
+			checkWorkerSize(t, s, mid, want)
+			phone.resize(resizeMsg{})
+			checkWorkerSize(t, s, mid, want)
+			phone.resize(restore)
+			checkWorkerSize(t, s, want, want)
+		}},
+		{"web startup default", viewerDims{}, func(t *testing.T, s *session, attach func(viewerDims) widthTestViewer) {
+			checkWorkerSize(t, s, defaultSize, defaultSize)
+			phone := attach(narrow)
+			phone.input()
+			checkWorkerSize(t, s, narrow, defaultSize)
+			phone.resize(restore)
+			checkWorkerSize(t, s, defaultSize, defaultSize)
+		}},
+		{"narrow online fallback and memory", viewerDims{60, 30}, func(t *testing.T, s *session, attach func(viewerDims) widthTestViewer) {
+			start := viewerDims{60, 30}
+			attach(mid)
+			phone := attach(narrow)
+			phone.input()
+			checkWorkerSize(t, s, narrow, start)
+			phone.resize(restore)
+			checkWorkerSize(t, s, start, start)
+			phone.resize(restore)
+			checkWorkerSize(t, s, mid, mid)
+		}},
+		{"no shrink from current size", wide, func(t *testing.T, s *session, attach func(viewerDims) widthTestViewer) {
+			attach(viewerDims{90, 60})
+			v := attach(wide)
+			v.resize(restore)
+			v.resize(restore)
+			checkWorkerSize(t, s, wide, wide)
+			if len(v.sizes()) != 0 {
+				t.Fatal("idempotent restore emitted a size notice")
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, attach := widthTestSession(t, tc.start)
+			tc.run(t, s, attach)
+		})
+	}
+	for _, oldDims := range []viewerDims{narrow, {90, 30}} {
+		t.Run(fmt.Sprintf("late input at %d columns", oldDims.Cols), func(t *testing.T) {
+			s, attach := widthTestSession(t, wide)
+			if oldDims == narrow {
+				mobile := attach(narrow)
+				mobile.input()
+				mobile.disconnect()
+			}
+			old := attach(oldDims)
+			attach(viewerDims{}).resize(restore)
+			checkWorkerSize(t, s, wide, wide)
+			// Release the old input after the new connection restored, then
+			// deliver the old connection's queued restore in FIFO order.
+			old.input()
+			want := wide
+			if oldDims.Cols >= gridCols {
+				want = oldDims
+			}
+			checkWorkerSize(t, s, oldDims, want)
+			old.resize(restore)
+			checkWorkerSize(t, s, want, want)
+			old.input()
+			checkWorkerSize(t, s, want, want)
+		})
+	}
+}
+
+type widthTestViewer struct {
+	*viewer
+	send       func(frameType, []byte)
+	disconnect func()
+}
+
+func (v widthTestViewer) resize(msg resizeMsg) { v.send(ftResize, mustJSON(msg)) }
+
+func (v widthTestViewer) input() { v.send(ftInput, []byte("x")) }
+
+func (v widthTestViewer) sizes() []viewerDims {
+	var sizes []viewerDims
+	for len(v.queue) > 0 {
+		if event := <-v.queue; len(event.data) == 0 {
+			sizes = append(sizes, viewerDims{event.size.Cols, event.size.Rows})
+		}
+	}
+	return sizes
+}
+
+func widthTestSession(t *testing.T, dims viewerDims) (*session, func(viewerDims) widthTestViewer) {
+	t.Helper()
+	dir := t.TempDir()
+	var config *workerConfig
+	if dims.valid() {
+		config = &workerConfig{Argv: []string{"/bin/sleep", "30"}, Cwd: dir, Dims: dims, WaitFirstViewer: true}
+	} else {
+		t.Setenv("SHELL", "/bin/sh")
+	}
+	s, err := startSession(sessionPaths{histDir: dir, socketDir: dir, settingsPath: filepath.Join(dir, "settings.json")},
+		newID(), config, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.shutdown)
+	attach := func(dims viewerDims) widthTestViewer {
+		t.Helper()
+		worker, client := net.Pipe()
+		v := newViewer(newFrameConn(worker), 0)
+		if !s.addViewer(v) {
+			t.Fatal("viewer not added")
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.readViewer(v)
+		}()
+		disconnect := func() {
+			_ = client.Close()
+			<-done
+		}
+		t.Cleanup(func() {
+			disconnect()
+			s.removeViewer(v)
+			s.viewerWG.Done()
+		})
+		send := func(kind frameType, data []byte) {
+			t.Helper()
+			_ = client.SetWriteDeadline(time.Now().Add(3 * time.Second))
+			if err := writeFrame(client, kind, data); err != nil {
+				t.Fatal(err)
+			}
+			// The decoder cannot read the second fence until readViewer has
+			// processed the test frame and accepted the first fence.
+			for range 2 {
+				if err := writeFrame(client, ftSize, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		peer := widthTestViewer{v, send, disconnect}
+		if dims.valid() {
+			peer.resize(resizeMsg{Cols: dims.Cols, Rows: dims.Rows})
+		}
+		return peer
+	}
+	return s, attach
+}
+
+func checkWorkerSize(t *testing.T, s *session, want, wide viewerDims) {
+	t.Helper()
+	s.gridMu.Lock()
+	defer s.gridMu.Unlock()
+	size, err := pty.GetsizeFull(s.ptmx)
+	if err != nil || size.Cols != want.Cols || size.Rows != want.Rows ||
+		s.curCols != want.Cols || s.curRows != want.Rows || s.wideDims != wide {
+		t.Fatalf("PTY %v (%v), grid %d×%d, memory %v; want %v, memory %v",
+			size, err, s.curCols, s.curRows, s.wideDims, want, wide)
 	}
 }

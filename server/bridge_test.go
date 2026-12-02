@@ -129,8 +129,11 @@ func TestRelayLegacyReadyAndExplicitResize(t *testing.T) {
 				t.Fatalf("旧 worker ready = %v %q, %v", kind, body, err)
 			}
 			for _, msg := range []string{
-				`{"type":"resize"}`, `{"type":"resize","cols":null,"rows":0}`,
-				`{"type":"resize","cols":0,"rows":20}`, `{"type":"resize","cols":0,"rows":0}`,
+				`{"type":"resize","restore":true}`, `{"type":"resize","cols":null,"rows":0,"restore":true}`,
+				`{"type":"resize","cols":0,"rows":20,"restore":true}`, `{"type":"resize","cols":0,"rows":0}`,
+				`{"type":"resize","cols":0,"rows":0,"restore":false}`,
+				`{"type":"resize","cols":0,"rows":0,"restore":true}`,
+				`{"type":"resize","cols":90,"rows":30,"restore":true}`,
 			} {
 				if err := conn.Write(ctx, websocket.MessageText, []byte(msg)); err != nil {
 					t.Fatal(err)
@@ -139,11 +142,16 @@ func TestRelayLegacyReadyAndExplicitResize(t *testing.T) {
 			if err := conn.Write(ctx, websocket.MessageBinary, []byte("marker")); err != nil {
 				t.Fatal(err)
 			}
-			frame, data, err := readFrame(worker)
-			if err != nil || frame != ftResize || string(data) != `{"cols":0,"rows":0}` {
-				t.Fatalf("显式清空 = %v %q, %v", frame, data, err)
+			for _, want := range []string{
+				`{"cols":0,"rows":0}`, `{"cols":0,"rows":0}`,
+				`{"cols":0,"rows":0,"restore":true}`, `{"cols":90,"rows":30}`,
+			} {
+				frame, data, err := readFrame(worker)
+				if err != nil || frame != ftResize || string(data) != want {
+					t.Fatalf("转发尺寸 = %v %q, %v, want %s", frame, data, err, want)
+				}
 			}
-			frame, data, err = readFrame(worker)
+			frame, data, err := readFrame(worker)
 			if err != nil || frame != ftInput || string(data) != "marker" {
 				t.Fatalf("清空后的下一帧 = %v %q, %v", frame, data, err)
 			}

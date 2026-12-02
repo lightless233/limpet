@@ -105,8 +105,9 @@ func (a handshakeAck) endingFor(id string) bool {
 
 // resizeMsg 是 ftResize 的窗口尺寸申报。
 type resizeMsg struct {
-	Cols uint16 `json:"cols"`
-	Rows uint16 `json:"rows"`
+	Cols    uint16 `json:"cols"`
+	Rows    uint16 `json:"rows"`
+	Restore bool   `json:"restore,omitempty"`
 }
 
 // exitMsg 是 ftExit 的载荷。
@@ -234,15 +235,21 @@ type viewerDims struct {
 func (d viewerDims) valid() bool { return d.Cols >= 2 && d.Cols <= 500 && d.Rows >= 2 && d.Rows <= 200 }
 
 // decodeResize 要求两个维度显式存在，区分清空申报与缺失字段。
-func decodeResize(payload []byte) (string, viewerDims, bool) {
+func decodeResize(payload []byte) (string, viewerDims, bool, bool) {
 	var rm struct {
-		Type string  `json:"type"`
-		Cols *uint16 `json:"cols"`
-		Rows *uint16 `json:"rows"`
+		Type    string          `json:"type"`
+		Cols    *uint16         `json:"cols"`
+		Rows    *uint16         `json:"rows"`
+		Restore json.RawMessage `json:"restore"`
 	}
 	if jsonUnmarshal(payload, &rm) != nil || rm.Cols == nil || rm.Rows == nil {
-		return "", viewerDims{}, false
+		return "", viewerDims{}, false, false
 	}
 	dims := viewerDims{Cols: *rm.Cols, Rows: *rm.Rows}
-	return rm.Type, dims, dims == (viewerDims{}) || dims.valid()
+	if dims == (viewerDims{}) {
+		var restore bool
+		ok := len(rm.Restore) == 0 || jsonUnmarshal(rm.Restore, &restore) == nil
+		return rm.Type, dims, restore, ok
+	}
+	return rm.Type, dims, false, dims.valid()
 }
