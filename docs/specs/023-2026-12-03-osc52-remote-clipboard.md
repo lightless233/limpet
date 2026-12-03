@@ -16,7 +16,7 @@
 
 1. **前端未实现 OSC 52 剪贴板写入**：[TerminalView.vue](../../web/src/components/TerminalView.vue) 未注册 OSC 52 处理器，终端发出的 `\x1b]52;c;<base64>\x07` 会被 xterm.js 直接吞掉。
 2. **后端新建会话缺少远程终端标识**：经核对本机实际安装的 4 个工具源码/二进制：
-   - **`codex 0.172.0`**（核对 `rust-v0.172.0` `clipboard_copy.rs`、`terminal_capabilities.rs`、`clipboard_copy/wsl.rs`、`clipboard_paste/text.rs`）：通过 `SSH_TTY` 或 `SSH_CONNECTION` 判定 SSH 远程会话。在缺少该标识的 WSL2 环境下，它落入 `FallbackOsc52` 分支，优先走 Windows 剪贴板写入成功后**不发送 OSC 52**。当同时存在 `SSH_TTY` 与非空 `DISPLAY`（含 `DISPLAY=:0`）时，`codex` 将其判为 `forwarded_x11`，复制路径改为先尝试 `arboard`（WSL 原生初始化有 1 秒上限，可能带来路径变化和轻微延迟，并非永久卡死），随后无条件发送 OSC 52；同时，`codex` 内部主动读取剪贴板文本（`clipboard_paste/text.rs`）会因 SSH 判定直接返回不可用。**不受影响**：浏览器/终端的标准粘贴注入（含大段粘贴触发 `[+xxx lines]` 的 bracketed paste）以及 WSL 图片粘贴（独立图片读取路径）。
+   - **`codex 0.172.0`**（核对 `rust-v0.172.0` `clipboard_copy.rs`、`terminal_capabilities.rs`、`clipboard_copy/wsl.rs`、`clipboard_paste/text.rs`）：通过 `SSH_TTY` 或 `SSH_CONNECTION` 判定 SSH 远程会话。在缺少该标识且不在 `tmux` 复用器内的 WSL2 环境下，它落入 `FallbackOsc52` 分支，优先走 Windows 剪贴板写入成功后**不发送 OSC 52**。当同时存在 `SSH_TTY` 与非空 `DISPLAY`（含 `DISPLAY=:0`）时，在非复用器的独立终端路径下，`codex` 将其判为 `forwarded_x11`，复制路径改为先尝试 `arboard`（WSL 原生初始化有 1 秒上限，可能带来路径变化和轻微延迟，并非永久卡死），随后发起终端 OSC 52 转发尝试（若会话继承了外层 `TMUX` / `TMUX_PANE`，仍遵循 `codex` 既有 tmux 复制路由）；同时，`codex` 内部主动读取剪贴板文本（`clipboard_paste/text.rs`）会因 SSH 判定直接返回不可用。**不受影响**：浏览器/终端的标准粘贴注入（含大段粘贴触发 `[+xxx lines]` 的 bracketed paste）以及 WSL 图片粘贴（独立图片读取路径）。
    - **`claude 2.1.288`**：通过 `SSH_CONNECTION || SSH_CLIENT || SSH_TTY` 判定 `isSSH`，为真时主动发出 OSC 52（`\x1b]52;c;...`）。
    - **`opencode 2.3.0`**：通过 OpenTUI `copyToClipboardOSC52` 写 OSC 52，透传 `SSH_TTY` 参与终端能力检测。
    - **`agy 1.5.21`**：内置 BubbleTea OSC 52 写入（其发出的 `?` 查询会被本 Spec 的只写不读红线安全拦截）。
@@ -48,13 +48,14 @@
 - **背景边界**：`libghostty-vt` 的 `formatVT` 不会重建已结束的历史 OSC 52，但若 viewer 重连切点恰好落在一条正在输出的 OSC 52 中间，`s.grid.Continuation()` 会将该未完成前缀放入 `cont` 随 `ftOutput` 补发，随后的实时尾部会补完序列并误触发剪贴板写入。
 - **实时流起始边界帧（`ftLive`）**：
   - 在 `server/proto.go` 新增帧类型 `ftLive`（`0x08`，空载荷）；
-  - `serveViewer` 保持既有顺序发送 `ftReady` → `out` 快照分片 → `cont`（若有），随后在进入实时输出循环前发送一帧 `ftLive`；
+  - **仅在 `replay=true` 的接入路径（`attach`，涵盖全部 Web 接入与重连）发送 `ftLive`**：`serveViewer` 依次发送 `ftReady` → `out` 快照分片 → `cont`（若有）→ `ftLive`，随后进入实时输出循环；
+  - 首个 CLI 启动 viewer（`start`，`replay=false`）**不发送 `ftLive`**，严格保留 [Spec 006](006-2026-11-26-local-cli-attach.md) 约定的 `ftReady → 原始 PTY 输出` 固定帧序；
   - `server/bridge.go` 将 `ftLive` 转发为 WebSocket 文本控制帧 `{"type":"live"}`；
   - `server/terminal.go`（本地 `limpet attach`）安全忽略 `ftLive`。
 - **不得全局丢弃 `cont`**：现有 OSC 7501 查询等续接依赖 `cont`，必须完整保留。
-- **服务端中和 `cont` 中已明确的半截 OSC 52（兼顾本地 `limpet attach`）**：
-  - 若 `rebuildFor` / `serveViewer` 产出的 `cont` 以 `\x1b]52;`（或 UTF-8 C1 `\xc2\x9d52;`）开头，仅将其前缀改写为无害的未分配私有 OSC 编号（如 `\x1b]7599;`）后再发送给 viewer：外层终端（含本地 `limpet attach`）与 xterm.js 会无声吞掉后续尾部载荷（不在屏幕上打印乱码），且绝不触发剪贴板写入；非 OSC 52 的 `cont`（如 `\x1b]7501;`、CSI）原样保留。
-  - 若 `cont` 仅含 1–4 字节极短前缀（如 `\x1b`、`\x1b]`、`\x1b]5`、`\x1b]52`），Web 端通过 §3.1 的 `{"type":"live"}` 之前进入 OSC 的脏序列抑制机制同样将其拦截。
+- **服务端中和 `cont` 中已明确的半截 OSC 52（无跨帧缓冲）**：
+  - 若 `rebuildFor` / `serveViewer` 产出的 `cont` 已以 `\x1b]52;`（或 UTF-8 C1 `\xc2\x9d52;`）开头，仅就地将其前缀改写为无害的未分配私有 OSC 编号（如 `\x1b]7599;`）后再发送给 viewer：外层终端（含本地 `limpet attach`）与 xterm.js 会无声吞掉后续尾部载荷（不在屏幕上打印乱码），且绝不触发剪贴板写入；非 OSC 52 的 `cont`（如 `\x1b]7501;`、CSI）原样保留。
+  - **已知边界（拒绝在 `serveViewer` 引入跨切点流式缓冲解析器）**：若切点恰好落在 1–4 字节极短引导符内（如 `\x1b]`、`\x1b]5`、`\x1b]52`，尚未出现 `;`），**Web 端**由 `{"type":"live"}` 边界与 §3.1 脏序列抑制完整拦截；**本地 `limpet attach`**（及老版本 worker）按 Spec 006 既有透传契约原样转发，不在 worker 主输出路径叠加跨帧挂起缓冲，避免引入延迟或干扰 OSC 7501/CSI。
 - **老版本 worker 兼容契约**：老版本 worker 既未注入 `SSH_TTY`，也不会发送 `ftLive`；Web 端在未收到 `{"type":"live"}` 前始终保持 OSC 52 禁用，从根源消除老 worker 重连误写。
 - **传输限额**：保持既有分片与限额不变（`wsChunk = 64 KiB`、worker 帧上限 `8 MiB`、WS 读限 `1 MiB`、前端高水位 `16 MiB`、continuation `1 MiB`、xterm OSC 缓冲 `10,000,000` 字符），不因本 Spec 放大任何传输限额。
 
@@ -102,9 +103,10 @@
 由于 WebSocket 到达（`ws.onmessage`）、Limpet 输出 FIFO（`deliver`/`drain`）与 xterm.js 异步解析彼此异步，仅在 `registerOscHandler(52)` 回调瞬间检查 `props.active` 无法防止「后台入队、切回前台才解析」或「跨切换/跨 `live` 分片」污染。门控必须满足以下可观测不变量：
 
 1. **实时且全程前台有效**：一条 OSC 52 仅在其**起始字节至终止字节全程**均在收到 `{"type":"live"}` 之后、且收到各分片时满足 `props.active && !props.authExpired && !props.ended && status.value === 'connected'`，且在回调触发及提交写入瞬间同样满足上述条件时，才允许进入写入流程。
-2. **后台与切换零污染**：
-   - 在 `{"type":"live"}` 之前到达的任何前缀（含 `cont` 中 1–4 字节极短前缀），即使尾部在 `live` 之后到达，也必须被抑制（同帧内紧随其后的全新完整实时 OSC 52 须正常生效）；
-   - 在后台保活会话（`!props.active`）到达的完整序列或序列前缀，即使在切回前台后才完成 xterm 异步解析或收到尾部，也必须被抑制，绝不触发剪贴板写入或兜底条。
+2. **后台与切换零污染（与 xterm 6.0.0 实际解析边界一致）**：
+   - 在 `{"type":"live"}` 之前到达的任何前缀（含 `cont` 中 1–4 字节极短前缀），即使尾部在 `live` 之后到达，也必须被抑制；
+   - 在后台保活会话（`!props.active`）到达的完整序列或序列前缀，即使在切回前台后才完成 xterm 异步解析或收到尾部，也必须被抑制，绝不触发剪贴板写入或兜底条；
+   - **同帧裸 `ESC` 边界与原始输出保真**：与 xterm.js 6.0.0 一致，`ESC`（`0x1b`）既可结束上一条 OSC 又同时开启下一条转义序列；当不合格的旧 OSC 尾部在同帧内以 `BEL`、`ST` 或裸 `ESC` 结束并紧接一条全新的前台实时 `\x1b]52;...` 时，旧序列必须被抑制、紧随其后的新完整序列必须正常生效，同时绝不增删传给终端的原始字节、不破坏 `drain()` 的 `16 MiB` 高水位背压释放。
 3. **即时失效与清理**：
    - 以下任一事件发生时，立即置为不可用、递增失效代际、清空待提交队列与待点击兜底条目并清理全部相关定时器：
      - `deactivate()`（切换会话离开当前终端）；
@@ -115,10 +117,11 @@
 ### 3.2 串行写入、条目绑定与焦点归属
 
 - **失效保证边界**：明确将保护定义在**提交前**与**回调更新**两个时点——承认已提交给浏览器的 `navigator.clipboard.writeText()` 无法被取消且仍可能完成写入；但系统通过以下约束防止并发乱序覆写与旧回调污染：
-  1. **页面内 OSC 52 串行提交**：同一 `TerminalView` 实例在途最多只允许 1 次 OSC 52 `writeText()`；等待期间若收到更新的合法 OSC 52，**不**并发调用 `writeText()`，只合并保留最新一条待写候选，待在途调用结束后（若仍有效）再顺序提交最新一条。
-  2. **条目 ID 绑定**：每个待点击兜底条目分配唯一递增 `entryId`；手动点击复制、点击关闭 `×`、`15s` 超时均严格校验 `entryId` 与当前会话/连接状态，旧回调绝不触发降级写、绝不清理新条目、绝不覆写新提示、绝不恢复焦点。
-  3. **统一反馈定时器归属**：OSC 52 的「已复制 / 复制失败」提示与既有触控选区复制共用 `.terminal-copy-feedback` 展示位及统一的反馈定时器归属，后发起的反馈清理前一个定时器，避免互相提前熄灭。
-  4. **焦点归属保护**：仅当桌面端（`!coarsePointer.matches`）、无 `<dialog open>` 或非 tooltip `[popover]:popover-open` 打开，且当前 `document.activeElement` 仍属于兜底条内控件（或点击导致按钮刚卸载后焦点落回 `document.body`）时，才将焦点还给 `term.value?.focus()`；若用户期间已将焦点移至 `realtimeInput`、`composerInput`、侧栏或其他控件，绝不抢回焦点。
+  1. **页面级 OSC 52 串行提交（跨保活会话共享）**：由于 `App.vue` 会同时挂载多个保活 `TerminalView` 实例，全页面在途最多只允许 **1 次** OSC 52 `writeText()`（含自动写入与手动点击触发的异步写入）；等待期间若当前活跃会话（含切换后的新会话）收到更新的合法自动 OSC 52，**不**并发调用 `writeText()`，只合并保留最新一条待写候选，待在途调用结束后（若对应会话与连接仍有效）再顺序提交最新一条；
+  2. **忙时手动点击保护**：若用户点击「点击复制」时全页面恰有另一笔在途异步 `writeText()` 尚未结算，**不**并发提交、**不**将其静默排队至异步结束后执行（防止丢失 WebKit 等浏览器同步用户手势），而是保持当前兜底条目不变，待在途写入完成后由用户再次点击触发；
+  3. **条目 ID 绑定**：每个待点击兜底条目分配唯一递增 `entryId`；手动点击复制、点击关闭 `×`、`15s` 超时均严格校验 `entryId` 与当前会话/连接状态，旧回调绝不触发降级写、绝不清理新条目、绝不覆写新提示、绝不恢复焦点；
+  4. **统一反馈定时器归属**：OSC 52 的「已复制 / 复制失败」提示与既有触控选区复制共用 `.terminal-copy-feedback` 展示位及统一的反馈定时器归属，后发起的反馈清理前一个定时器，避免互相提前熄灭；
+  5. **焦点归属保护**：仅当桌面端（`!coarsePointer.matches`）、无 `<dialog open>` 或非 tooltip `[popover]:popover-open` 打开，且当前 `document.activeElement` 仍属于兜底条内控件（或点击导致按钮刚卸载后焦点落回 `document.body`）时，才将焦点还给 `term.value?.focus()`；若用户期间已将焦点移至 `realtimeInput`、`composerInput`、侧栏或其他控件，绝不抢回焦点。
 
 ### 3.3 自动写入、15 秒可见窗口与手势兜底契约
 
@@ -158,17 +161,19 @@
 1. **后端单测与 WSL 实测**：
    - `go test -race ./server/...` 全部通过，覆盖：
      - `startSessionPTY` 经直接子进程（非登录 shell）验证：无 `SSH_TTY`、空 `SSH_TTY=`、单个非空 `SSH_TTY`、多条含空/非空重复 `SSH_TTY`（保留最后一个非空且仅留一条）、`cmd.Env == nil`（保留 `PWD` 等继承环境）五种场景；
-     - `serveViewer` 帧序验证：`ftReady` → `out` → `cont` → `ftLive` → 实时 `ftOutput`，`workerapp_test.go` 原有 OSC 7501 续接回归全部通过；
-     - `formatVT` 快照不含历史 OSC 52；`cont` 以 `\x1b]52;` 开头时被中和改写且尾部不污染画面；大载荷（`~100 KB`）OSC 52 经实时输出帧直通完整无截断。
-   - 本机 WSL2（`DISPLAY=:0` + `WAYLAND_DISPLAY=wayland-0`）实测：分别走 Web 新建与本地 CLI 启动路径，验证 `codex 0.172.0` 的 `/copy` 能经 OSC 52 送出、大段终端粘贴（bracketed paste）与 WSL 图片粘贴路径不受破坏、核实本地主动文本读取按预期受 SSH 判定约束，并记录本机 `claude`、`opencode`、`agy` 版本与 OSC 52 触发实测结果；验证 `limpet attach` 在支持 OSC 52 的 PTY/外层终端下原始序列透传正常。
+     - `serveViewer` 与 `bridge.go` 帧序验证：`attach`（`replay=true`）发送 `ftReady` → `out` → `cont` → `ftLive` → 实时 `ftOutput`，`bridge` 对新版 worker 转发 `{"type":"live"}`、对不发 `ftLive` 的旧版 worker 不发 `live`；首个 CLI viewer（`start`，`replay=false`）**不发送 `ftLive`**，既有 CLI 与 OSC 7501 续接回归（`workerapp_test.go`）全部通过；
+     - `formatVT` 快照不含历史 OSC 52；`cont` 以 `\x1b]52;` 开头时被就地中和改写（Web 与本地 `attach` 均不触发复制且尾部不污染画面），非 OSC 52 续接原样保留；大载荷（`~100 KB`）OSC 52 经实时输出帧直通完整无截断。
+   - 本机 WSL2（`DISPLAY=:0` + `WAYLAND_DISPLAY=wayland-0`，明确标明是否在 `tmux` 复用器外执行）实测：分别走 Web 新建与本地 CLI 启动路径（非复用器独立终端），验证 `codex 0.172.0` 的 `/copy` 能经 OSC 52 送出、大段终端粘贴（bracketed paste）与 WSL 图片粘贴路径不受破坏、核实本地主动文本读取按预期受 SSH 判定约束，并记录本机 `claude`、`opencode`、`agy` 版本与 OSC 52 触发实测结果；验证 `limpet attach` 在支持 OSC 52 的 PTY/外层终端下原始序列透传正常。
 2. **前端单测**：
-   - `npm --prefix web test` 覆盖 `web/src/osc52.ts` 全边界：目标 `""`/`c`/`cp`（通过）与 `p`/`0`/`foo_c`（拒绝）；`?` 读取查询（拒绝）；空载荷（拒绝）；`Zg=` / 中间 `=` / 含第二 `;` / 长度 `4n+1`（拒绝）；精确 `524,288` 字节（通过）与 `524,289` 字节（含带填充与无填充 `699,052` 字符两种情形均拒绝）；坏 UTF-8 字节（拒绝）；开头 UTF-8 BOM（原样保留）；中文、Emoji、折行 Base64；以及实际 `xterm.js` 分片 `write()` 触发测试。
+   - `npm --prefix web test` 覆盖 `web/src/osc52.ts` 全边界：目标 `""`/`c`/`cp`（通过）与 `p`/`0`/`foo_c`（拒绝）；`?` 读取查询（拒绝）；空载荷（拒绝）；`Zg=` / 中间 `=` / 含第二 `;` / 长度 `4n+1`（拒绝）；同长度 `699,052` 字符正负对照（带一个 `=` 解码为 `524,288` 字节通过，无填充解码为 `524,289` 字节拒绝）及带填充超限（`699,056` 字符带 `==` 解码为 `524,290` 字节拒绝）；坏 UTF-8 字节（拒绝）；开头 UTF-8 BOM（原样保留）；中文、Emoji、折行 Base64；以及实际 `xterm.js` 分片 `write()` 与裸 `ESC` 结束旧 OSC 并紧接新 OSC 52 的集成测试。
 3. **隔离环境端到端 Playwright 专项与 `S1–S10` 回归**：
    - 新建会话进程内 `SSH_TTY` 为非空 `/dev/pts/...`；
    - **实时写入**：激活且聚焦会话输出中文/Emoji 与 `~100 KB` 大载荷 OSC 52（BEL 与 ST 两种形态），验证剪贴板逐字一致且显示「已复制」；
-   - **重连半截 `cont` 防误写**：切点前发 `\x1b]52;c;SGVs`（以及极短前缀 `\x1b]`）→ 刷新页面并**重新点开该会话**触发真实接入 → 发送尾部 `bG8=\x07` → 断言 **0 次写入、0 次兜底条** → 再发完整实时序列 `\x1b]52;c;T0s=\x07` 正对照断言写入 `"OK"`；
-   - **后台与跨切换门控**：后台保活会话在后台收到完整 OSC 52 或跨切换分片，延迟解析后切回前台断言 **0 次写入、0 次兜底条**；全局先进入 `authExpired` 而终端 WS 尚未关闭时收到 OSC 52 断言 **0 次写入、已有兜底条立即消失**；
-   - **并发顺序与焦点归属**：控制异步 `writeText` 完成顺序（自动 A 在途时到达 B；手动点击 A 在途时到达 B），断言最终剪贴板内容为 B、旧回调不降级不覆写，且焦点在输入框时不被抢回终端；
+   - **重连半截 `cont` 防误写（Web + 本地 `attach`）**：
+     - Web 路径分别测试：① 切点前发 `\x1b]52;c;SGVs` → 刷新页面并**重新点开该会话**触发真实接入 → 发尾部 `bG8=\x07`；② 切点前发极短前缀 `\x1b]` → 刷新并重新点开该会话 → 发真实完整尾部 `52;c;SGVsbG8=\x07`；两组均断言 **0 次写入、0 次兜底条**，随后各自再发一条完整实时序列 `\x1b]52;c;T0s=\x07` 正对照断言写入 `"OK"`；
+     - 本地 `attach` / Go 协议测试覆盖切点前 `\x1b]52;c;SGVs` 接回后发 `bG8=\x07` 断言输出流不含有效 OSC 52，随后发完整实时 OSC 52 断言原样透传；
+   - **后台、积压、跨切换与同帧裸 `ESC` 门控**：后台保活会话在积压或后台收到完整 OSC 52 / 未终止前缀，切回前台后发尾部并在**同一帧内**以裸 `ESC` 结束旧序列并紧接新 `\x1b]52;c;T0s=\x07`，断言旧序列 0 次写入、新序列成功写入 `"OK"`；全局先进入 `authExpired` 而终端 WS 尚未关闭时收到 OSC 52 断言 **0 次写入、已有兜底条立即消失**；
+   - **页面级跨会话串行与忙时点击、焦点归属**：控制异步 `writeText` 完成顺序：① 会话 A 自动写入在途时切到会话 B 并收到 B 的 OSC 52，验证不并发提交且最终剪贴板为 B；② 在途写入期间点击另一兜底条「点击复制」，验证条目保持不丢失且不排队在异步后丢手势，空闲后再次点击成功；③ 手动点击 A 在途时到达 B，旧回调不降级不覆写，且焦点在输入框时不被抢回终端；
    - **15 秒隐藏保活与四种兜底路径**：① 隐藏态收到 OSC 52 且隐藏超 `15s` 后切回可见，兜底条仍在且完整保留 `15s` 并可点复制；② 自动 `writeText` 拒绝后点击「点击复制」成功；③ 删除 `navigator.clipboard` 模拟非 HTTPS 局域网 HTTP，自动路径不抢焦弹兜底条、点击同步经 textarea 成功复制；④ 手动点击 `writeText` 仍拒绝时显示「复制失败」且不触发 `execCommand`；
    - **安全红线**：发送 `\x1b]52;c;?\x07`，断言 `clipboard.readText` 零调用且 PTY 零回包；
    - **双主题 × 多视口与同屏浮层冲突实拍**：深/浅主题 × 桌面 `1280×800` 与窄屏移动 `360×800`，包含顶部行选区工具条同屏与打开弹层隐藏兜底条场景，量化断言零横向溢出；
