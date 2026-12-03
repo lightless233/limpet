@@ -1,7 +1,7 @@
 # Spec 022：会话最近活动时间（`lastActive`）与相对时间展示
 
 - 日期：2026-12-02
-- 状态：已定稿（完成静态工程审计收口，待实施）
+- 状态：已实施并上线验收通过（`d3b20e0`）
 - 关联与范围：
   - **前后端 + Worker 轻量联动**（`server/proto.go`、`server/control.go`、`server/session.go`、`server/workerapp.go`、`server/status.go`、`server/manager.go`、`server/store.go`、`server/cli.go`、`web/src/sessions.ts`、`web/src/App.vue`、`web/src/components/SessionList.vue`、`web/src/components/TerminalView.vue`）；
   - **零 SQLite schema 版本升级**（保持 `PRAGMA user_version = 2`，不改动 `sessions` 表，不新增高频写库；仅在会话结束时按需定向推进既有 `open_workspaces.updated_at`）；
