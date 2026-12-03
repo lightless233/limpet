@@ -1693,7 +1693,10 @@ async function copyCanvasSelection() {
     }
   }
   if (connection !== current || canvas.epoch !== epoch) return
-  if (!failed) canvas.clear()
+  if (!failed) {
+    canvas.clear()
+    clearClipboardOffer()
+  }
   showCopyFeedback(!failed, 1000)
 }
 
@@ -1862,11 +1865,11 @@ function reloadPage() {
             <div ref="terminalHost" class="terminal-host"></div>
           </div>
           <output v-if="pinchLabel" class="terminal-pinch-size">{{ fontSize }} px</output>
-          <div v-if="clipboardOffer" :key="clipboardOffer.id" ref="clipboardBar" class="terminal-osc52-offer text-sm">
+          <output v-if="copyFeedback" class="terminal-copy-feedback text-sm" role="status">{{ copyFeedback }}</output>
+          <div v-else-if="clipboardOffer" :key="clipboardOffer.id" ref="clipboardBar" class="terminal-osc52-offer text-sm">
             <button type="button" class="control" :value="clipboardOffer.id" @click="copyClipboardOffer">点击复制</button>
             <button type="button" class="control" :value="clipboardOffer.id" aria-label="关闭复制提示" @click="dismissClipboardOffer">×</button>
           </div>
-          <output v-else-if="copyFeedback" class="terminal-copy-feedback text-sm" role="status">{{ copyFeedback }}</output>
         </div>
       </div>
 
