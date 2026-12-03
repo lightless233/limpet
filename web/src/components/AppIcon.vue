@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {
   ArrowDownToLine, ArrowLeft, Check, ChevronDown, ChevronRight, CircleAlert,
-  Copy, CornerDownLeft, Ellipsis, Folder, FolderOpen, FolderPlus, GripVertical,
+  ClipboardPaste, Copy, CornerDownLeft, Ellipsis, Folder, FolderOpen, FolderPlus, GripVertical,
   Info, LoaderCircle, Lock, LockOpen, MessageSquareText, Minus, Moon,
   PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Sun, Terminal, X,
 } from '@lucide/vue'
@@ -10,6 +10,7 @@ const icons = {
   add: Plus,
   edit: Pencil,
   copy: Copy,
+  paste: ClipboardPaste,
   info: Info,
   close: X,
   terminal: Terminal,

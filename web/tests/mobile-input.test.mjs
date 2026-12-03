@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   INPUT_SENTINEL, canCommitComposition, canStartPinch, clampFontSize, encodePaste, inputDelta,
-  inputSelection, inputText, navigationInput, pasteAfterInput, pasteEdit, pinchFontSize,
+  inputEdit, inputSelection, inputText, isBurstPaste, navigationInput, pasteAfterInput, pasteEdit, pinchFontSize,
   readStoredFontSize, stickyControl, syncInput,
 } from '../src/mobile-input.ts'
 
@@ -93,6 +93,40 @@ test('input-only paste discards mixed preedit and pasted text while composition 
   for (const data of [null, 'paste']) {
     assert.equal(pasteAfterInput('a', 'a未提交paste', data, 9, undefined, true, true), '')
   }
+})
+
+test('burst paste uses line breaks and the number of Unicode code points', () => {
+  for (const text of ['', '😀'.repeat(31), '中'.repeat(31)]) assert.equal(isBurstPaste(text), false)
+  for (const text of ['a\nb', '\r', '中'.repeat(31) + '😀']) assert.equal(isBurstPaste(text), true)
+})
+
+test('input edits only count the inserted text, excluding cumulative input, deletions and retained suffixes', () => {
+  for (let length = 0; length < 40; length++) {
+    const edit = inputEdit('字'.repeat(length), '字'.repeat(length + 1), '字', length + 1)
+    assert.equal(edit.inserted, '字')
+    assert.equal(isBurstPaste(edit.inserted), false)
+  }
+  const suffix = '尾'.repeat(40)
+  assert.deepEqual(inputEdit('a' + suffix, 'a甲' + suffix, null, 2), { start: 1, end: 1, inserted: '甲' })
+  assert.deepEqual(inputEdit('a甲' + suffix, 'a' + suffix, null, 1), { start: 1, end: 2, inserted: '' })
+  assert.equal(inputEdit('abc', 'abc', null, 1), undefined)
+})
+
+test('input edits validate a recorded selection and recover implicit replacement and stripped newlines', () => {
+  const raw = INPUT_SENTINEL + 'a😀c'
+  const selection = inputSelection(raw, true, 2, 4)
+  const text = '字'.repeat(31) + '😀'
+  for (const previousSelection of [selection, { start: 2, end: 2 }]) {
+    const edit = inputEdit(inputText(raw, true), 'a' + text + 'c', text, 33, previousSelection)
+    assert.deepEqual(edit, { start: 1, end: 2, inserted: text })
+    assert.equal(isBurstPaste(edit.inserted), true)
+    assert.equal(pasteEdit('a😀c', edit, edit.inserted, true), '\x7f\x7f\x1b[200~' + text + '\x1b[201~c')
+  }
+  const edit = inputEdit('abc', 'aXYc', 'X\r\nY', 3, { start: 1, end: 2 })
+  assert.deepEqual(edit, { start: 1, end: 2, inserted: 'X\r\nY' })
+  assert.equal(pasteEdit('abc', edit, edit.inserted, true), '\x7f\x7f\x1b[200~X\rY\x1b[201~c')
+  assert.equal(syncInput('abc', 'aXYc', true, (bytes) => bytes === '\x7f\x7fXYc'), 'aXYc')
+  assert.equal(pasteEdit('', inputEdit('', 'x\x1b[200~y', null, 8), 'x\x1b[200~y', true), '\x1b[200~xy\x1b[201~')
 })
 
 test('sticky Ctrl accepts only the terminal ASCII range', () => {

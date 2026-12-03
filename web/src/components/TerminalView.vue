@@ -47,7 +47,7 @@ import { terminalIme } from '../terminal-ime'
 import { isConnectionTimedOut, type TerminalStatus } from '../terminal-pool'
 import {
   INPUT_SENTINEL, MAX_FONT_SIZE, MIN_FONT_SIZE, canCommitComposition, clampFontSize, encodePaste,
-  inputSelection, inputText, navigationInput, pasteAfterInput, pasteEdit, pinchFontSize,
+  inputEdit, inputSelection, inputText, isBurstPaste, navigationInput, pasteAfterInput, pasteEdit, pinchFontSize,
   readStoredFontSize, stickyControl, syncInput, type PasteSelection,
 } from '../mobile-input'
 import { clamp, isTouchContextMenu, type ContextGesture } from '../terminal-selection'
@@ -94,6 +94,7 @@ const WRITE_HIGH_WATERMARK = 16 * 1024 * 1024
 const OPEN_OVERLAY = 'dialog[open], [popover]:not([role="tooltip"]):popover-open'
 const LOCK_WIDTH = '{"type":"resize","cols":0,"rows":0}'
 const RESTORE_WIDTH = '{"type":"resize","cols":0,"rows":0,"restore":true}'
+const SHIFT_ENTER = '\x1b[13;2u'
 
 const idPrefix = useId()
 const switchId = idPrefix + '-quick-switch'
@@ -246,6 +247,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   unmounted = true
+  invalidatePaste()
   window.removeEventListener('online', reconnectNow)
   desktopMedia.removeEventListener('change', closeDesktopQuickSwitch)
   document.removeEventListener('keydown', selectionEscape, true)
@@ -261,6 +263,7 @@ onBeforeUnmount(() => {
 
 function disposeConnection() {
   invalidateClipboard()
+  if (!composerOpen.value) invalidatePaste()
   gen++
   clearTimeout(reconnectTimer)
   reconnectTimer = 0
@@ -456,7 +459,10 @@ function reconnectNow() {
 }
 
 watch([() => props.ended, () => props.authExpired], ([ended, expired]) => {
-  if (ended || expired) invalidateClipboard()
+  if (ended || expired) {
+    invalidateClipboard()
+    invalidatePaste()
+  }
   if (!reconnectTimer || (!ended && !expired)) return
   clearTimeout(reconnectTimer)
   reconnectTimer = 0
@@ -828,14 +834,11 @@ function onData(chunk: string) {
 // Ctrl 为粘性修饰键（spec 001）：
 // 点亮后下一个字母输入组合成控制字符，组合完成自动熄灭。
 const KEY_DEFS: { label: string; bytes: string }[] = [
-  { label: 'Esc', bytes: '\x1b' },
-  { label: 'Ctrl+C', bytes: '\x03' },
-  { label: 'Tab', bytes: '\t' },
   { label: '↑', bytes: '\x1b[A' },
   { label: '↓', bytes: '\x1b[B' },
   { label: '←', bytes: '\x1b[D' },
   { label: '→', bytes: '\x1b[C' },
-  { label: 'Enter', bytes: '\r' },
+  { label: 'Esc', bytes: '\x1b' },
 ]
 
 const ctrlSticky = ref(false)
@@ -856,6 +859,11 @@ function keepRealtimeFocus(event: PointerEvent) {
   if (event.isPrimary && event.button === 0 && document.activeElement === realtimeInput.value) event.preventDefault()
 }
 
+function keepInputFocus(event: PointerEvent) {
+  if (event.isPrimary && event.button === 0 &&
+      document.activeElement === (composerOpen.value ? composerInput.value : realtimeInput.value)) event.preventDefault()
+}
+
 function keepDesktopRealtimeFocus(event: PointerEvent) {
   if (!coarsePointer.matches) keepRealtimeFocus(event)
 }
@@ -874,6 +882,7 @@ function syncViewport() {
 
 function deactivate() {
   invalidateClipboard()
+  invalidatePaste()
   const root = terminalPage.value
   for (const popover of root?.querySelectorAll<HTMLElement>('.terminal-popover:popover-open') ?? []) {
     popover.hidePopover()
@@ -1195,7 +1204,90 @@ function endPinch(settle = true) {
 
 const composerOpen = ref(false)
 const draft = ref('')
+let composerComposing = false
+let pasteSeq = 0
+const activePasteId = ref(0)
+
+function pasteTerminalEnded() {
+  return props.ended || props.authExpired || status.value === 'ended' ||
+    status.value === 'authExpired' || status.value === 'error'
+}
+
+function canPaste(intoDraft: boolean) {
+  return !unmounted && props.active && !pasteTerminalEnded() && intoDraft === composerOpen.value &&
+    (intoDraft || status.value === 'connected')
+}
+
+function invalidatePaste() {
+  pasteSeq++
+  activePasteId.value = 0
+}
+
+watch(status, () => {
+  if (pasteTerminalEnded() || (!composerOpen.value && status.value !== 'connected')) invalidatePaste()
+}, { flush: 'sync' })
+
+async function pasteClipboard(event: MouseEvent) {
+  const intoDraft = composerOpen.value
+  if (!canPaste(intoDraft) || activePasteId.value) return
+  if (intoDraft ? composerComposing : composition && !composition.ended) return
+  if (!intoDraft && composition?.ended && !flushComposition(composition)) return
+
+  const clipboard = navigator.clipboard
+  if (typeof clipboard?.readText !== 'function') {
+    showFeedback('无法读取剪贴板', 1500)
+    return
+  }
+
+  const id = ++pasteSeq
+  activePasteId.value = id
+  const current = connection
+  const sessionId = props.sessionId
+  const button = event.currentTarget
+  const buttonHadFocus = document.activeElement === button
+  const valid = () => id === pasteSeq && props.sessionId === sessionId && canPaste(intoDraft) &&
+    (intoDraft || (current !== undefined && connection === current && current.generation === gen))
+
+  try {
+    const text = await clipboard.readText()
+    if (!valid()) return
+    if (!text) {
+      showFeedback('剪贴板为空', 1200)
+      return
+    }
+
+    if (!intoDraft) {
+      const input = realtimeInput.value
+      if (!input || (composition && (!composition.ended || !flushComposition(composition)))) return
+      ctrlSticky.value = false
+      finishRealtimePaste(pasteEdit(synced, realtimeSelection(input), text, term.value?.modes.bracketedPasteMode ?? false))
+      return
+    }
+
+    const input = composerInput.value
+    if (!input || composerComposing) return
+    const normalized = text.replace(/\r\n?/g, '\n')
+    const start = input.selectionStart ?? draft.value.length
+    const end = input.selectionEnd ?? start
+    draft.value = draft.value.slice(0, start) + normalized + draft.value.slice(end)
+    await nextTick()
+    if (!valid() || composerInput.value !== input || composerComposing) return
+    const caret = start + normalized.length
+    input.setSelectionRange(caret, caret)
+    if (!document.querySelector(OPEN_OVERLAY) && (document.activeElement === input ||
+        document.activeElement === button || (buttonHadFocus && document.activeElement === document.body))) {
+      input.focus({ preventScroll: true })
+    }
+  } catch {
+    if (valid()) showFeedback('无法读取剪贴板', 1500)
+  } finally {
+    if (activePasteId.value === id) activePasteId.value = 0
+  }
+}
+
 function toggleComposer() {
+  invalidatePaste()
+  composerComposing = false
   connection?.canvas?.clear()
   resetRealtimeInput()
   composerOpen.value = !composerOpen.value
@@ -1229,9 +1321,12 @@ function composerEnter(e: KeyboardEvent) {
 let inputGen = 0
 let synced = ''
 let sentinel = false
-let pendingPaste: (PasteSelection & { gen: number }) | undefined
-type RealtimeComposition = { gen: number; input: HTMLInputElement; ended: boolean }
+let pendingPaste: (PasteSelection & { gen: number; source: 'paste' | 'edit' }) | undefined
+type RealtimeComposition = {
+  gen: number; input: HTMLInputElement; selection: PasteSelection; ended: boolean; data?: string; tailSeen?: boolean
+}
 let composition: RealtimeComposition | undefined
+let committedComposition: { input: HTMLInputElement; raw: string; text: string; inserted: string } | undefined
 let compositionTimer = 0
 
 function realtimeActive() {
@@ -1260,9 +1355,10 @@ function realtimeFocus() {
   queueMicrotask(restoreSentinelCaret)
 }
 
-function resetRealtimeInput() {
+function resetRealtimeInput(keepCompositionTail = false) {
   inputGen++
   pendingPaste = undefined
+  if (!keepCompositionTail) committedComposition = undefined
   synced = ''
   sentinel = false
   const input = realtimeInput.value
@@ -1270,17 +1366,22 @@ function resetRealtimeInput() {
   else writeRealtimeMirror()
 }
 
-function syncRealtime(input: HTMLInputElement): boolean {
+function syncRealtime(input: HTMLInputElement, allowSticky = true): boolean {
   const text = inputText(input.value, sentinel, input.selectionEnd)
   const active = realtimeActive()
-  const control = active && ctrlSticky.value && !synced && stickyControl(text)
+  const control = allowSticky && active && ctrlSticky.value && !synced && stickyControl(text)
   if (control) return sendStickyControl(control)
   const baseline = syncInput(synced, text, active, (data) => sendUserInput(encoder.encode(data)))
   if (baseline === null) {
     resetRealtimeInput()
     return false
   }
-  synced = baseline
+  acceptRealtimeMirror(input, baseline)
+  return true
+}
+
+function acceptRealtimeMirror(input: HTMLInputElement, text: string) {
+  synced = text
   if (text && input.value !== text) {
     const offset = input.value.slice(1) === text ? 1 : 0
     const start = Math.max(0, (input.selectionStart ?? 0) - offset)
@@ -1293,7 +1394,6 @@ function syncRealtime(input: HTMLInputElement): boolean {
   } else {
     sentinel = false
   }
-  return true
 }
 
 function startComposition(event: CompositionEvent) {
@@ -1301,17 +1401,38 @@ function startComposition(event: CompositionEvent) {
   if (!input || input !== event.currentTarget || !realtimeActive()) return
   clearTimeout(compositionTimer)
   pendingPaste = undefined
-  composition = { gen: inputGen, input, ended: false }
+  committedComposition = undefined
+  composition = { gen: inputGen, input, selection: realtimeSelection(input), ended: false }
 }
 
-function flushComposition(started: RealtimeComposition): boolean {
+function flushComposition(started: RealtimeComposition, allowSticky = true): boolean {
   if (composition !== started) return false
   clearTimeout(compositionTimer)
   composition = undefined
-  if (started.input !== realtimeInput.value) return false
-  if (canCommitComposition(started.gen, inputGen, realtimeActive())) return syncRealtime(started.input)
-  writeRealtimeMirror()
-  return false
+  const { input } = started
+  if (input !== realtimeInput.value) return false
+  if (!canCommitComposition(started.gen, inputGen, realtimeActive())) {
+    writeRealtimeMirror()
+    return false
+  }
+  if (!term.value?.modes.bracketedPasteMode) return syncRealtime(input, allowSticky)
+
+  const raw = input.value
+  const text = inputText(raw, sentinel, input.selectionEnd)
+  const edit = inputEdit(synced, text, started.data ?? null, realtimeSelection(input).end, started.selection)
+  if (!edit || !isBurstPaste(edit.inserted)) return syncRealtime(input, allowSticky)
+
+  ctrlSticky.value = false
+  const payload = pasteEdit(synced, edit, edit.inserted, true)
+  if (payload && !sendUserInput(encoder.encode(payload))) {
+    resetRealtimeInput()
+    return false
+  }
+  // Normalized paste bytes can differ from the text the input can mirror.
+  if (/[\r\n]|\x1b\[20[01]~/.test(edit.inserted)) resetRealtimeInput()
+  else acceptRealtimeMirror(input, text)
+  if (!started.tailSeen) committedComposition = { input, raw, text, inserted: edit.inserted }
+  return true
 }
 
 function endComposition(event: CompositionEvent) {
@@ -1321,13 +1442,19 @@ function endComposition(event: CompositionEvent) {
     return
   }
   started.ended = true
+  started.data = event.data
   clearTimeout(compositionTimer)
   // 最后一次 input 可能紧跟在 compositionend 之后，合并到同一次提交。
   compositionTimer = window.setTimeout(() => flushComposition(started), 0)
 }
 
 function realtimeBlur() {
+  committedComposition = undefined
   if (composition?.input !== realtimeInput.value && !synced) writeRealtimeMirror()
+}
+
+function isBurstInputType(type: string) {
+  return type === 'insertText' || type === 'insertReplacementText' || type === ''
 }
 
 function realtimeBeforeInput(event: InputEvent) {
@@ -1337,7 +1464,7 @@ function realtimeBeforeInput(event: InputEvent) {
   if (event.inputType === 'insertFromPaste') {
     prepareRealtimePaste()
     const selection = realtimeSelection(input)
-    pendingPaste = { ...selection, gen: inputGen }
+    pendingPaste = { ...selection, gen: inputGen, source: 'paste' }
     const text = event.dataTransfer?.getData('text/plain') || event.data
     if (event.cancelable && text) {
       event.preventDefault()
@@ -1346,6 +1473,22 @@ function realtimeBeforeInput(event: InputEvent) {
     return
   }
   if (composition?.input === input || event.isComposing) return
+  const type = event.inputType ?? ''
+  if (term.value?.modes.bracketedPasteMode && isBurstInputType(type)) {
+    const selection = realtimeSelection(input)
+    const data = event.data ?? event.dataTransfer?.getData('text/plain') ?? ''
+    // A final IME input can arrive as insertText after a synchronous flush.
+    // Wait for its DOM value before deciding whether to send it.
+    if (type === 'insertText' && event.cancelable && isBurstPaste(data) && data !== committedComposition?.inserted) {
+      event.preventDefault()
+      committedComposition = undefined
+      ctrlSticky.value = false
+      finishRealtimePaste(pasteEdit(synced, selection, data, true))
+    } else {
+      pendingPaste = { ...selection, gen: inputGen, source: 'edit' }
+    }
+    return
+  }
   if (event.cancelable && event.inputType === 'deleteContentBackward' && sentinel && input.value === INPUT_SENTINEL) {
     event.preventDefault()
     if (!sendUserInput(Uint8Array.of(0x7f))) resetRealtimeInput()
@@ -1362,10 +1505,13 @@ function sendStickyControl(bytes: Uint8Array) {
 function realtimeEdit(event: InputEvent) {
   const input = realtimeInput.value
   if (!input || event.currentTarget !== input) return
-  const selection = pendingPaste?.gen === inputGen ? pendingPaste : undefined
+  const pending = pendingPaste?.gen === inputGen ? pendingPaste : undefined
   pendingPaste = undefined
+  const committed = committedComposition
+  committedComposition = undefined
   const type = event.inputType ?? ''
   if (type === 'insertFromPaste' && realtimeActive()) {
+    const selection = pending?.source === 'paste' ? pending : undefined
     ctrlSticky.value = false
     const payload = pasteAfterInput(
       synced, inputText(input.value, sentinel, input.selectionEnd), event.data,
@@ -1378,7 +1524,15 @@ function realtimeEdit(event: InputEvent) {
     finishRealtimePaste(payload)
     return
   }
-  if (composition?.input === input) return
+  if (composition?.input === input) {
+    if (composition.ended) composition.tailSeen = true
+    return
+  }
+  if (committed?.input === input && (!pending || event.data === committed.inserted) &&
+      (input.value === committed.raw || input.value === committed.text)) {
+    writeRealtimeMirror()
+    return
+  }
   if (event.isComposing || type === 'insertCompositionText' || type === 'deleteCompositionText') return
   if (!realtimeActive()) {
     resetRealtimeInput()
@@ -1388,6 +1542,16 @@ function realtimeEdit(event: InputEvent) {
     if (sendUserInput(Uint8Array.of(0x7f))) writeRealtimeMirror()
     else resetRealtimeInput()
     return
+  }
+  if (term.value?.modes.bracketedPasteMode && isBurstInputType(type)) {
+    const text = inputText(input.value, sentinel, input.selectionEnd)
+    const edit = inputEdit(synced, text, event.data ?? null, realtimeSelection(input).end,
+      pending?.source === 'edit' ? pending : undefined)
+    if (edit && isBurstPaste(edit.inserted)) {
+      ctrlSticky.value = false
+      finishRealtimePaste(pasteEdit(synced, edit, edit.inserted, true))
+      return
+    }
   }
   syncRealtime(input)
 }
@@ -1408,7 +1572,7 @@ function prepareRealtimePaste() {
 
 function finishRealtimePaste(payload: string) {
   if (payload) sendUserInput(encoder.encode(payload))
-  resetRealtimeInput()
+  resetRealtimeInput(true)
 }
 
 function realtimePaste(event: ClipboardEvent) {
@@ -1422,20 +1586,21 @@ function realtimePaste(event: ClipboardEvent) {
 }
 
 function sendRealtimeControl(bytes: string, syncTail = false): boolean {
+  const shiftEnter = syncTail && bytes === SHIFT_ENTER
   const input = realtimeInput.value
   const pending = composition?.input === input ? composition : undefined
   if (pending) {
     if (!pending.ended) {
-      resetRealtimeInput()
+      if (!shiftEnter) resetRealtimeInput()
       return false
     }
-    if (!flushComposition(pending)) return false
-  } else if (syncTail && input && !syncRealtime(input)) {
+    if (!flushComposition(pending, !shiftEnter)) return false
+  } else if (syncTail && input && !syncRealtime(input, !shiftEnter)) {
     return false
   }
   const sent = sendUserInput(encoder.encode(bytes))
   if (sent && bytes === '\r' && coarsePointer.matches) input?.blur()
-  resetRealtimeInput()
+  resetRealtimeInput(true)
   return sent
 }
 
@@ -1445,6 +1610,7 @@ function submitRealtime() {
 
 function realtimeKey(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229) return
+  committedComposition = undefined
   if (event.ctrlKey || event.altKey || event.metaKey) return
   if (event.key === 'Enter') {
     if (!event.shiftKey) {
@@ -1452,7 +1618,7 @@ function realtimeKey(event: KeyboardEvent) {
       submitRealtime()
     } else if (props.activeHarness === 'agy' || props.activeHarness === 'codex') {
       event.preventDefault()
-      sendRealtimeControl('\x1b[13;2u')
+      sendRealtimeControl(SHIFT_ENTER)
     } else {
       // 单行框的隐式表单提交不应把 Shift+Enter 变成普通回车。
       event.preventDefault()
@@ -1547,9 +1713,9 @@ function clearCopyFeedback() {
   copyFeedback.value = ''
 }
 
-function showCopyFeedback(copied: boolean, duration: number) {
+function showFeedback(message: string, duration: number) {
   clearTimeout(copyFeedbackTimer)
-  copyFeedback.value = copied ? '已复制' : '复制失败'
+  copyFeedback.value = message
   copyFeedbackTimer = window.setTimeout(() => { copyFeedback.value = '' }, duration)
 }
 
@@ -1610,7 +1776,7 @@ function offerClipboardWrite(current: Connection, epoch: number, text: string) {
       if (!valid()) return
       if (copied) {
         clearClipboardOffer()
-        showCopyFeedback(true, 1200)
+        showFeedback('已复制', 1200)
       } else showOffer()
     })
   })
@@ -1636,7 +1802,7 @@ function copyClipboardOffer(event: MouseEvent) {
     const ownedFocus = bar?.contains(document.activeElement) ||
       (fallback && hadFocus && document.activeElement === document.body)
     clearClipboardOffer()
-    showCopyFeedback(copied, 1200)
+    showFeedback(copied ? '已复制' : '复制失败', 1200)
     if (!copied || !ownedFocus || coarsePointer.matches) return
     void nextTick(() => {
       if (clipboardRequest === request && clipboardEligible(offer.current, offer.epoch) &&
@@ -1697,7 +1863,7 @@ async function copyCanvasSelection() {
     canvas.clear()
     clearClipboardOffer()
   }
-  showCopyFeedback(!failed, 1000)
+  showFeedback(failed ? '复制失败' : '已复制', 1000)
 }
 
 function refreshQuickSwitch(e: ToggleEvent) {
@@ -1879,7 +2045,8 @@ function reloadPage() {
         <label :for="draftId" class="sr-only">终端输入</label>
         <textarea :id="draftId" ref="composerInput" v-model="draft" rows="2"
           class="terminal-draft min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-control)] px-2 py-1.5"
-          autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" @keydown.enter="composerEnter"></textarea>
+          autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" @keydown.enter="composerEnter"
+          @compositionstart="composerComposing = true" @compositionend="composerComposing = false"></textarea>
         <button type="button" class="control shrink-0 text-sm" :disabled="status !== 'connected' || !draft" @click="sendDraft(false)">仅发字</button>
         <button type="submit" class="control control-primary shrink-0 text-sm" :disabled="status !== 'connected'">发送</button>
       </form>
@@ -1888,14 +2055,21 @@ function reloadPage() {
         <div class="terminal-key-row flex min-w-0 items-stretch gap-1">
           <div class="flex min-w-0 flex-1 items-start gap-1 overflow-x-auto overscroll-x-contain"
             aria-label="终端快捷键">
-            <button v-for="k in KEY_DEFS" :key="k.label" class="control shrink-0 text-sm"
-              @pointerdown="k.bytes === '\r' ? keepDesktopRealtimeFocus($event) : keepRealtimeFocus($event)"
-              @click="sendKey(k.bytes)">{{ k.label }}</button>
-            <button class="control shrink-0 text-sm" title="粘性 Ctrl：点亮后下一个字母以 Ctrl 组合发送"
+            <button type="button" class="control shrink-0 text-sm" aria-label="Shift+Enter" title="换行（Shift+Enter）"
+              @pointerdown="keepInputFocus" @click="sendRealtimeControl(SHIFT_ENTER, true)">⇧↵</button>
+            <button type="button" class="control shrink-0 text-sm" @pointerdown="keepRealtimeFocus" @click="sendKey('\t')">Tab</button>
+            <button type="button" class="control shrink-0 text-sm" @pointerdown="keepRealtimeFocus" @click="sendKey('\x03')">Ctrl+C</button>
+            <button type="button" class="control shrink-0 text-sm" title="粘性 Ctrl：点亮后下一个字母以 Ctrl 组合发送"
               :aria-pressed="ctrlSticky" @pointerdown="keepRealtimeFocus" @click="toggleCtrl">Ctrl</button>
+            <button v-for="k in KEY_DEFS" :key="k.label" type="button" class="control shrink-0 text-sm"
+              @pointerdown="keepRealtimeFocus" @click="sendKey(k.bytes)">{{ k.label }}</button>
           </div>
           <div class="flex shrink-0 items-start gap-1 border-l border-[var(--limpet-line)] pl-1">
-            <button class="control" aria-label="输入条" title="输入条" :aria-expanded="composerOpen" @click="toggleComposer">
+            <button type="button" class="control" aria-label="粘贴" title="粘贴" :disabled="!canPaste(composerOpen) || activePasteId !== 0"
+              @pointerdown="keepInputFocus" @click="pasteClipboard">
+              <AppIcon name="paste" />
+            </button>
+            <button type="button" class="control" aria-label="输入条" title="输入条" :aria-expanded="composerOpen" @click="toggleComposer">
               <AppIcon name="composer" />
             </button>
           </div>

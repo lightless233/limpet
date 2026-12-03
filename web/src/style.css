@@ -453,6 +453,8 @@ dialog.session-dialog[open]::backdrop {
   user-select: none;
 }
 
+.terminal-key-row .control { white-space: nowrap; }
+
 .terminal-keys .control {
   min-inline-size: 44px;
   min-block-size: 44px;

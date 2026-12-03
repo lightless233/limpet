@@ -77,6 +77,51 @@ export function pasteEdit(synced: string, { start, end }: PasteSelection, pasted
   return '\x7f'.repeat(Math.max(0, before.length - start)) + encodePaste(pasted, bracketed) + before.slice(end).join('')
 }
 
+export function isBurstPaste(inserted: string): boolean {
+  return /[\r\n]/.test(inserted) || Array.from(inserted).length >= 32
+}
+
+type InputEdit = PasteSelection & { inserted: string }
+
+function changedInputRange(before: string[], after: string[]): InputEdit | undefined {
+  let start = 0
+  while (start < before.length && start < after.length && before[start] === after[start]) start++
+  if (start === before.length && start === after.length) return
+  let end = before.length
+  let afterEnd = after.length
+  while (end > start && afterEnd > start && before[end - 1] === after[afterEnd - 1]) {
+    end--
+    afterEnd--
+  }
+  return { start, end, inserted: after.slice(start, afterEnd).join('') }
+}
+
+export function inputEdit(
+  synced: string, text: string, data: string | null, caret: number, selection?: PasteSelection,
+): InputEdit | undefined {
+  const before = Array.from(synced)
+  const after = Array.from(text)
+  const visibleData = data?.replace(/[\r\n]/g, '')
+
+  function confirmed({ start, end }: PasteSelection): InputEdit | undefined {
+    const afterEnd = after.length - (before.length - end)
+    if (start < 0 || start > end || end > before.length || afterEnd < start || afterEnd !== caret) return
+    if (before.slice(0, start).join('') !== after.slice(0, start).join('') ||
+        before.slice(end).join('') !== after.slice(afterEnd).join('')) return
+    const inserted = after.slice(start, afterEnd).join('')
+    if (data && visibleData !== inserted) return
+    return { start, end, inserted: data || inserted }
+  }
+
+  const selected = selection && confirmed(selection)
+  if (selected) return selected
+  if (data && visibleData !== undefined) {
+    const located = confirmed({ start: caret - Array.from(visibleData).length, end: before.length - after.length + caret })
+    if (located) return located
+  }
+  return changedInputRange(before, after)
+}
+
 export function pasteAfterInput(
   synced: string, text: string, data: string | null, caret: number,
   selection: PasteSelection | undefined, compositionPending: boolean, bracketed: boolean,
@@ -103,16 +148,8 @@ export function pasteAfterInput(
     }
   }
 
-  let start = 0
-  while (start < before.length && start < after.length && before[start] === after[start]) start++
-  if (start === before.length && start === after.length) return ''
-  let end = before.length
-  let afterEnd = after.length
-  while (end > start && afterEnd > start && before[end - 1] === after[afterEnd - 1]) {
-    end--
-    afterEnd--
-  }
-  return pasteEdit(synced, { start, end }, after.slice(start, afterEnd).join(''), bracketed)
+  const edit = changedInputRange(before, after)
+  return edit ? pasteEdit(synced, edit, edit.inserted, bracketed) : ''
 }
 
 export function stickyControl(key: string): Uint8Array | undefined {
