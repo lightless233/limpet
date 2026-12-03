@@ -1,6 +1,7 @@
 <script lang="ts">
 // 模块级：WebGL2 探测结果按浏览器会话缓存一次。
 let rendererProbe: 'dom' | 'webgl' | null = null
+let webglReprobeNeeded = false
 
 // 挂载 WebGL addon 前探测硬件加速：
 // 需要 OffscreenCanvas（含 transferToImageBitmap）与可用的 webgl2 上下文；
@@ -8,24 +9,28 @@ let rendererProbe: 'dom' | 'webgl' | null = null
 // 必须回退 dom。任何异常一律静默回退 dom。
 const SOFTWARE_RENDERER_PATTERNS = ['swiftshader', 'llvmpipe', 'softpipe', 'software', 'microsoft basic render']
 
-function detectRenderer(): 'dom' | 'webgl' {
-  if (rendererProbe) return rendererProbe
-  rendererProbe = 'dom'
+function loseWebglContext(gl: WebGL2RenderingContext) {
+  if (!gl.isContextLost()) gl.getExtension('WEBGL_lose_context')?.loseContext()
+}
+
+function probeRenderer(): 'dom' | 'webgl' {
   try {
     if (typeof OffscreenCanvas === 'undefined' || !OffscreenCanvas.prototype.transferToImageBitmap) return 'dom'
     // failIfMajorPerformanceCaveat 让软件实现（SwiftShader/llvmpipe）直接创建失败：
     // 隐私策略可能屏蔽 WEBGL_debug_renderer_info，仅靠字符串会漏判。
     const gl = new OffscreenCanvas(1, 1).getContext('webgl2', { failIfMajorPerformanceCaveat: true })
     if (!gl) return 'dom'
-    let names = String(gl.getParameter(gl.RENDERER) ?? '')
-    const debug = gl.getExtension('WEBGL_debug_renderer_info')
-    if (debug) names += ' ' + String(gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) ?? '')
-    // 立即释放探测用的 WebGL 上下文，不占用浏览器配额。
-    gl.getExtension('WEBGL_lose_context')?.loseContext()
-    const lowered = names.toLowerCase()
-    if (!SOFTWARE_RENDERER_PATTERNS.some((p) => lowered.includes(p))) rendererProbe = 'webgl'
+    try {
+      let names = String(gl.getParameter(gl.RENDERER) ?? '')
+      const debug = gl.getExtension('WEBGL_debug_renderer_info')
+      if (debug) names += ' ' + String(gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) ?? '')
+      const lowered = names.toLowerCase()
+      if (!gl.isContextLost() && !SOFTWARE_RENDERER_PATTERNS.some((p) => lowered.includes(p))) return 'webgl'
+    } finally {
+      loseWebglContext(gl)
+    }
   } catch { /* 探测失败一律回退 dom */ }
-  return rendererProbe
+  return 'dom'
 }
 </script>
 
@@ -44,7 +49,7 @@ import '@xterm/xterm/css/xterm.css'
 import { groupSessions, MAX_SCROLLBACK, type OpenWorkspace, type ScrollbackResult, type SessionItem, type SessionOrder } from '../sessions'
 import { visibleStatus, type SessionStatus as SessionStatusFields } from '../attention'
 import { terminalIme } from '../terminal-ime'
-import { isConnectionTimedOut, type TerminalStatus } from '../terminal-pool'
+import { isConnectionTimedOut, WebglRecovery, WEBGL_STABLE_WINDOW_MS, type TerminalStatus } from '../terminal-pool'
 import {
   INPUT_SENTINEL, MAX_FONT_SIZE, MIN_FONT_SIZE, canCommitComposition, clampFontSize, encodePaste,
   inputEdit, inputSelection, inputText, isBurstPaste, navigationInput, pasteAfterInput, pasteEdit, pinchFontSize,
@@ -138,7 +143,7 @@ const scrollbackFeedback = ref('')
 const status = ref<TerminalStatus>('connecting')
 type Dimensions = { cols: number; rows: number }
 type Delivery = Uint8Array | Dimensions | 'fit' | { clipboardEpoch: number }
-type WebglRenderer = { addon: WebglAddon; gl: WebGL2RenderingContext }
+type WebglRenderer = { addon: WebglAddon; gl: WebGL2RenderingContext; listeners: AbortController; contextLost: boolean }
 type Connection = {
   generation: number
   socket: WebSocket
@@ -163,6 +168,9 @@ type Connection = {
   mobileFit?: MobileFitBaseline
   screen?: HTMLElement
   webgl?: WebglRenderer
+  webglRecovery: WebglRecovery
+  webglRecoveryTimer?: number
+  webglStableTimer?: number
   touch?: ReturnType<typeof terminalTouchGesture>
   canvas?: CanvasSelection
   followOuter?: (force?: boolean) => void
@@ -238,6 +246,7 @@ onMounted(() => {
   document.addEventListener('keydown', selectionEscape, true)
   document.addEventListener('visibilitychange', reconnectNow)
   document.addEventListener('visibilitychange', syncClipboardTimer)
+  document.addEventListener('visibilitychange', resumeWebglRecovery)
   window.visualViewport?.addEventListener('resize', syncViewport)
   window.visualViewport?.addEventListener('scroll', syncViewport)
   syncViewport()
@@ -253,6 +262,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('keydown', selectionEscape, true)
   document.removeEventListener('visibilitychange', reconnectNow)
   document.removeEventListener('visibilitychange', syncClipboardTimer)
+  document.removeEventListener('visibilitychange', resumeWebglRecovery)
   window.visualViewport?.removeEventListener('resize', syncViewport)
   window.visualViewport?.removeEventListener('scroll', syncViewport)
   clearInterval(watchdog)
@@ -279,6 +289,9 @@ function disposeConnection() {
     clearTimeout(previous.fitTimer)
     previous.stopLayout?.()
     previous.stopInput?.()
+    clearWebglTimers(previous)
+    previous.webglRecovery.cancel()
+    if (isWebglLost(previous.webgl)) webglReprobeNeeded = true
     releaseWebgl(previous, previous.webgl?.addon)
     closeTerminalSocket(previous)
   }
@@ -329,6 +342,7 @@ async function connect(restoreWidth = false) {
     fitQueued: false, pendingFit: false, reportedSize: null, startedAt, lastMsgAt: startedAt, ready: false, lockRequested,
     writingBytes: 0, scrollback: latestScrollback,
     live: false, receivedClipboardEpoch: 0, parsedClipboardEpoch: 0,
+    webglRecovery: new WebglRecovery(),
   }
   connection = current
   socket.binaryType = 'arraybuffer'
@@ -470,6 +484,17 @@ watch([() => props.ended, () => props.authExpired], ([ended, expired]) => {
   status.value = ended ? 'ended' : 'authExpired'
 }, { flush: 'sync' })
 
+watch([() => props.ended, () => props.authExpired, status], ([ended, expired, next]) => {
+  const current = connection
+  if (!current) return
+  if (ended || expired || next === 'ended' || next === 'authExpired' || next === 'error') {
+    clearWebglTimers(current)
+    current.webglRecovery.cancel()
+  } else if (next === 'reconnecting') {
+    clearWebglTimers(current)
+  }
+}, { flush: 'sync' })
+
 // 握手总时限与 ready 后的无声时限共用断线出口。
 function checkLiveness() {
   const current = connection
@@ -603,13 +628,70 @@ function reportResize(current: Connection, { cols, rows }: Dimensions) {
   }
 }
 
-function loseWebglContext(gl: WebGL2RenderingContext) {
-  if (!gl.isContextLost()) gl.getExtension('WEBGL_lose_context')?.loseContext()
+function isWebglLost(renderer: WebglRenderer | undefined) {
+  return renderer !== undefined && (renderer.contextLost || renderer.gl.isContextLost())
+}
+
+function canRecoverWebgl(current: Connection) {
+  return !unmounted && props.active && !props.ended && !props.authExpired && connection === current &&
+    current.generation === gen && status.value === 'connected' && term.value !== undefined
+}
+
+function clearWebglTimers(current: Connection) {
+  clearTimeout(current.webglRecoveryTimer)
+  clearTimeout(current.webglStableTimer)
+  current.webglRecoveryTimer = current.webglStableTimer = undefined
+}
+
+function startWebglStableTimer(current: Connection, renderer: WebglRenderer) {
+  clearTimeout(current.webglStableTimer)
+  current.webglStableTimer = window.setTimeout(() => {
+    current.webglStableTimer = undefined
+    if (canRecoverWebgl(current) && current.webgl === renderer && !isWebglLost(renderer)) current.webglRecovery.onStable()
+  }, WEBGL_STABLE_WINDOW_MS)
+}
+
+function scheduleWebglRecovery(current: Connection) {
+  if (!canRecoverWebgl(current) || document.visibilityState !== 'visible' || current.webgl ||
+      current.webglRecoveryTimer !== undefined) return
+  const delay = current.webglRecovery.nextDelay()
+  if (delay === null) return
+  current.webglRecoveryTimer = window.setTimeout(() => {
+    current.webglRecoveryTimer = undefined
+    const terminal = term.value
+    if (!terminal || !canRecoverWebgl(current) || document.visibilityState !== 'visible' || current.webgl ||
+        current.webglRecovery.nextDelay() === null) return
+    current.webglRecovery.consumeAttempt()
+    if (attachWebgl(current, terminal)) current.webglRecovery.onAttached()
+    else if (current.webglRecovery.onFailedAttempt() !== null) scheduleWebglRecovery(current)
+  }, delay)
+}
+
+function reconcileWebgl(current: Connection, terminal: Terminal) {
+  if (!canRecoverWebgl(current) || term.value !== terminal || document.visibilityState !== 'visible' ||
+      current.webgl || current.webglRecovery.stopped) return
+  if (current.webglRecovery.pending) scheduleWebglRecovery(current)
+  else attachWebgl(current, terminal)
+}
+
+function resumeWebglRecovery() {
+  const current = connection
+  const terminal = term.value
+  if (current && terminal) reconcileWebgl(current, terminal)
+}
+
+function handleWebglContextLoss(current: Connection, addon: WebglAddon) {
+  if (current.webgl?.addon !== addon) return
+  webglReprobeNeeded = true
+  releaseWebgl(current, addon)
+  if (canRecoverWebgl(current) && current.webglRecovery.onLoss() !== null) scheduleWebglRecovery(current)
 }
 
 function releaseWebgl(current: Connection, addon?: WebglAddon) {
   const renderer = current.webgl
   if (!renderer || renderer.addon !== addon) return
+  clearWebglTimers(current)
+  renderer.listeners.abort()
   current.webgl = undefined
   try {
     renderer.addon.dispose()
@@ -618,8 +700,9 @@ function releaseWebgl(current: Connection, addon?: WebglAddon) {
   }
 }
 
-function attachWebgl(current: Connection, terminal: Terminal) {
-  if (current.webgl || detectRenderer() !== 'webgl') return
+function attachWebgl(current: Connection, terminal: Terminal): boolean {
+  const probe = webglReprobeNeeded ? probeRenderer() : (rendererProbe ??= probeRenderer())
+  if (probe !== 'webgl') return false
   const screen = current.screen!
   const before = new Set(screen.querySelectorAll('canvas'))
   const created = new Map<HTMLCanvasElement, WebGL2RenderingContext>()
@@ -641,11 +724,29 @@ function attachWebgl(current: Connection, terminal: Terminal) {
     }
     for (const canvas of screen.querySelectorAll('canvas')) {
       const gl = created.get(canvas)
-      if (before.has(canvas) || !gl) continue
-      addon.onContextLoss(() => releaseWebgl(current, addon))
-      current.webgl = { addon, gl }
+      if (before.has(canvas) || !gl || gl.isContextLost()) continue
+      const renderer: WebglRenderer = { addon, gl, listeners: new AbortController(), contextLost: false }
+      const { signal } = renderer.listeners
+      canvas.addEventListener('webglcontextlost', () => {
+        if (current.webgl !== renderer) return
+        renderer.contextLost = true
+        clearTimeout(current.webglStableTimer)
+        current.webglStableTimer = undefined
+      }, { signal })
+      canvas.addEventListener('webglcontextrestored', () => {
+        if (current.webgl !== renderer) return
+        renderer.contextLost = false
+        if (canRecoverWebgl(current) && !gl.isContextLost() && current.webglRecovery.hasAttempts) {
+          startWebglStableTimer(current, renderer)
+        }
+      }, { signal })
+      addon.onContextLoss(() => handleWebglContextLoss(current, renderer.addon))
+      current.webgl = renderer
+      rendererProbe = 'webgl'
+      webglReprobeNeeded = false
       created.delete(canvas)
-      return
+      if (current.webglRecovery.hasAttempts) startWebglStableTimer(current, renderer)
+      return true
     }
     addon.dispose()
   } catch {
@@ -656,6 +757,7 @@ function attachWebgl(current: Connection, terminal: Terminal) {
   } finally {
     for (const gl of created.values()) loseWebglContext(gl)
   }
+  return false
 }
 
 function openTerminal(current: Connection, remoteSize?: Dimensions) {
@@ -908,6 +1010,11 @@ function deactivate() {
   clearTimeout(current.fitTimer)
   current.fitFrame = 0
   current.fitTimer = undefined
+  clearWebglTimers(current)
+  if (isWebglLost(current.webgl)) {
+    webglReprobeNeeded = true
+    current.webglRecovery.onLoss()
+  }
   releaseWebgl(current, current.webgl?.addon)
 }
 
@@ -936,7 +1043,7 @@ async function reconcileActive() {
   if (!current || !terminal || status.value !== 'connected') return
   await nextTick()
   if (!props.active || props.ended || props.authExpired || connection !== current || status.value !== 'connected') return
-  attachWebgl(current, terminal)
+  reconcileWebgl(current, terminal)
   if (lockedWidth.value) {
     current.syncLockedLayout?.()
   } else if (!fitPaused() && (current.pendingFit || current.reportedSize === null)) {

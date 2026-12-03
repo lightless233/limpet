@@ -1,5 +1,31 @@
 export const TERMINAL_POOL_CAPACITY = 6
 export const TERMINAL_LIVENESS_TIMEOUT_MS = 60_000
+export const WEBGL_RECOVERY_DELAYS_MS = [500, 1500, 4000] as const
+export const WEBGL_STABLE_WINDOW_MS = 10_000
+
+export class WebglRecovery {
+  private attempts = 0
+  pending = false
+  stopped = false
+
+  get hasAttempts() { return this.attempts > 0 }
+
+  onLoss(): number | null {
+    this.stopped = this.attempts >= WEBGL_RECOVERY_DELAYS_MS.length
+    this.pending = !this.stopped
+    return this.nextDelay()
+  }
+
+  nextDelay(): number | null {
+    return this.pending && !this.stopped ? WEBGL_RECOVERY_DELAYS_MS[this.attempts] ?? null : null
+  }
+
+  consumeAttempt() { this.attempts++ }
+  onAttached() { this.pending = false }
+  onFailedAttempt() { return this.onLoss() }
+  onStable() { this.attempts = 0 }
+  cancel() { this.pending = false }
+}
 
 type TerminalSlot = {
   readonly id: string

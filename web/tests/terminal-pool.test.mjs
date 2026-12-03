@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { isConnectionTimedOut, TerminalPool, TERMINAL_POOL_CAPACITY } from '../src/terminal-pool.ts'
+import { isConnectionTimedOut, TerminalPool, TERMINAL_POOL_CAPACITY, WebglRecovery } from '../src/terminal-pool.ts'
 
 const ids = (pool) => pool.mounted.map(({ id }) => id)
 
@@ -73,4 +73,55 @@ test('ready connections use the last incoming frame and terminal states never ti
     assert.equal(isConnectionTimedOut(status, dial, 130_000), false)
     assert.equal(isConnectionTimedOut(status, { ...dial, ready: false }, 130_000), false)
   }
+})
+
+test('WebGL retries stop after the third failed attach', () => {
+  const recovery = new WebglRecovery()
+  assert.equal(recovery.onLoss(), 500)
+  for (const [delay, next] of [[500, 1500], [1500, 4000], [4000, null]]) {
+    assert.equal(recovery.nextDelay(), delay)
+    recovery.consumeAttempt()
+    assert.equal(recovery.onFailedAttempt(), next)
+  }
+  assert.equal(recovery.stopped, true)
+  assert.equal(recovery.pending, false)
+  assert.equal(recovery.onLoss(), null)
+})
+
+test('WebGL attempts survive unstable attaches but a healthy third attach can stabilize', () => {
+  for (const loseThird of [false, true]) {
+    const recovery = new WebglRecovery()
+    for (const delay of [500, 1500, 4000]) {
+      assert.equal(recovery.onLoss(), delay)
+      recovery.consumeAttempt()
+      recovery.onAttached()
+      assert.equal(recovery.hasAttempts, true)
+      assert.equal(recovery.stopped, false)
+      assert.equal(recovery.pending, false)
+      assert.equal(recovery.nextDelay(), null)
+    }
+    if (loseThird) {
+      assert.equal(recovery.onLoss(), null)
+      assert.equal(recovery.stopped, true)
+    } else {
+      recovery.onStable()
+      assert.equal(recovery.hasAttempts, false)
+      assert.equal(recovery.onLoss(), 500)
+    }
+  }
+})
+
+test('visibility and activation can read the same backoff without consuming an attempt', () => {
+  const recovery = new WebglRecovery()
+  assert.equal(recovery.onLoss(), 500)
+  assert.equal(recovery.nextDelay(), 500)
+  assert.equal(recovery.nextDelay(), 500)
+  assert.equal(recovery.hasAttempts, false)
+  recovery.consumeAttempt()
+  assert.equal(recovery.onFailedAttempt(), 1500)
+  assert.equal(recovery.nextDelay(), 1500)
+  recovery.cancel()
+  assert.equal(recovery.pending, false)
+  assert.equal(recovery.nextDelay(), null)
+  assert.equal(recovery.hasAttempts, true)
 })

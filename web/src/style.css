@@ -353,6 +353,7 @@ dialog.session-dialog[open]::backdrop {
   z-index: 0;
   min-height: 0;
   min-width: 0;
+  overflow: clip;
 }
 
 @media (width < 64rem) {
@@ -377,6 +378,7 @@ dialog.session-dialog[open]::backdrop {
   visibility: hidden;
   pointer-events: none;
   z-index: 0;
+  transform: translateX(calc(-100vw - 100%));
 }
 
 .terminal-header {
