@@ -1,7 +1,7 @@
 # Spec 025：后台保活槽零行重建空转与 WebGL 上下文丢失自动恢复
 
 - 日期：2026-12-03
-- 状态：待评审
+- 状态：已实施并上线验收通过（`7f5abc5`）
 - 关联与范围：
   - **纯前端改动**（`web/src/style.css`、`web/src/terminal-pool.ts`、`web/src/components/TerminalView.vue` 及对应单测 `web/tests/terminal-pool.test.mjs`），零后端与 SQLite 变更（`user_version` 保持 `2`）；
   - 完整延续 [Spec 008](008-2026-11-28-xtermjs-webgl-frontend.md) WebGL 硬件探测与 FIFO 保序、[Spec 014](014-2026-12-01-canvas-touch-selection.md) 画布触控选区、[Spec 015](015-2026-12-01-resizable-sidebar-and-icon-rail.md) 侧栏调宽与 `fitPaused()`、[Spec 016](016-2026-12-01-session-keepalive-pool.md) 6 会话 LRU 保活池（秒切、单 WebGL 上下文不变量、滚动位置保持、后台自动查询回复与后台断线淘汰）、[Spec 023](023-2026-12-03-osc52-remote-clipboard.md) OSC 52 剪贴板边界与 [Spec 024](024-2026-12-03-mobile-paste-and-keybar-layout.md) 移动端快捷粘贴契约；
