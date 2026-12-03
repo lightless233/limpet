@@ -1,7 +1,7 @@
 # Spec 024：移动端快捷粘贴、实时框大段自动包裹与快捷栏排布调整
 
 - 日期：2026-12-03
-- 状态：已修订（待静态工程复审）
+- 状态：已实施并上线验收通过（`29b7a9f`）
 - 关联与范围：
   - **纯前端改动**（`web/src/mobile-input.ts`、`web/src/components/TerminalView.vue`、`web/src/components/AppIcon.vue`、`web/src/style.css` 及对应单测），零后端与 SQLite 变更（`user_version` 保持 `2`）；
   - 完整延续 [Spec 007](007-2026-11-26-web-ui-pwa-and-lock-width.md) 移动端底部快捷键栏与输入条契约、[Spec 013](013-2026-11-30-mobile-text-selection-and-contextmenu.md) 实时输入框 IME/哨兵契约、[Spec 018](018-2026-12-02-lock-width-restore-and-mobile-bracketed-paste.md) 移动端 bracketed paste 契约（含混合预编辑与原生粘贴丢弃规则），以及 [Spec 023](023-2026-12-03-osc52-remote-clipboard.md) 的统一轻反馈位与兜底条优先级；
