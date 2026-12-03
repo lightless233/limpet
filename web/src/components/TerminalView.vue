@@ -54,6 +54,10 @@ import { clamp, isTouchContextMenu, type ContextGesture } from '../terminal-sele
 import { terminalCanvasSelection, type CanvasSelection, type SelectionOverlay } from '../terminal-canvas-selection'
 import { terminalTouchGesture } from '../terminal-touch-gesture'
 import { activeContentScrollTop, needsMobileFit, type MobileFitBaseline } from '../terminal-viewport'
+import {
+  cancelClipboardCandidate, clipboardBusy, nextClipboardEntryId, parseOsc52,
+  queueClipboardCandidate, registerClipboardOsc, writeClipboard,
+} from '../osc52'
 import { resolvedTheme, setThemeMode, themeMode, type ResolvedTheme, type ThemeMode } from '../theme'
 import AppIcon from './AppIcon.vue'
 import SessionStatus from './SessionStatus.vue'
@@ -111,6 +115,14 @@ const endHandle = useTemplateRef('endHandle')
 const canvasToolbar = useTemplateRef('canvasToolbar')
 const copyFeedback = ref('')
 let copyFeedbackTimer = 0
+const clipboardOwner = Symbol()
+const clipboardBar = useTemplateRef<HTMLElement>('clipboardBar')
+const clipboardOffer = shallowRef<{ id: number; text: string; current: Connection; epoch: number }>()
+let clipboardEpoch = 1
+let clipboardRequest = 0
+let clipboardTimer = 0
+let clipboardRemaining = 0
+let clipboardVisibleSince: number | undefined
 const term = shallowRef<Terminal>()
 const fatalError = ref('')
 const scrollbackInput = useTemplateRef('scrollbackInput')
@@ -124,7 +136,7 @@ const scrollbackFeedback = ref('')
 // reconnecting 包含退避等待。ended / authExpired 是终态，不再重连。
 const status = ref<TerminalStatus>('connecting')
 type Dimensions = { cols: number; rows: number }
-type Delivery = Uint8Array | Dimensions | 'fit'
+type Delivery = Uint8Array | Dimensions | 'fit' | { clipboardEpoch: number }
 type WebglRenderer = { addon: WebglAddon; gl: WebGL2RenderingContext }
 type Connection = {
   generation: number
@@ -132,6 +144,9 @@ type Connection = {
   startedAt: number
   lastMsgAt: number
   ready: boolean
+  live: boolean
+  receivedClipboardEpoch: number
+  parsedClipboardEpoch: number
   lockRequested: boolean
   queue: Delivery[]
   writingBytes: number
@@ -221,6 +236,7 @@ onMounted(() => {
   desktopMedia.addEventListener('change', closeDesktopQuickSwitch)
   document.addEventListener('keydown', selectionEscape, true)
   document.addEventListener('visibilitychange', reconnectNow)
+  document.addEventListener('visibilitychange', syncClipboardTimer)
   window.visualViewport?.addEventListener('resize', syncViewport)
   window.visualViewport?.addEventListener('scroll', syncViewport)
   syncViewport()
@@ -234,6 +250,7 @@ onBeforeUnmount(() => {
   desktopMedia.removeEventListener('change', closeDesktopQuickSwitch)
   document.removeEventListener('keydown', selectionEscape, true)
   document.removeEventListener('visibilitychange', reconnectNow)
+  document.removeEventListener('visibilitychange', syncClipboardTimer)
   window.visualViewport?.removeEventListener('resize', syncViewport)
   window.visualViewport?.removeEventListener('scroll', syncViewport)
   clearInterval(watchdog)
@@ -243,13 +260,12 @@ onBeforeUnmount(() => {
 })
 
 function disposeConnection() {
+  invalidateClipboard()
   gen++
   clearTimeout(reconnectTimer)
   reconnectTimer = 0
   waitingToReconnect = false
   sessionCheck = undefined
-  clearTimeout(copyFeedbackTimer)
-  copyFeedback.value = ''
   const previous = connection
   connection = undefined
   endPinch(false)
@@ -309,6 +325,7 @@ async function connect(restoreWidth = false) {
     generation: gen, socket, queue: [], draining: false, resizing: false, fit: new FitAddon(), fitFrame: 0,
     fitQueued: false, pendingFit: false, reportedSize: null, startedAt, lastMsgAt: startedAt, ready: false, lockRequested,
     writingBytes: 0, scrollback: latestScrollback,
+    live: false, receivedClipboardEpoch: 0, parsedClipboardEpoch: 0,
   }
   connection = current
   socket.binaryType = 'arraybuffer'
@@ -320,6 +337,7 @@ async function connect(restoreWidth = false) {
     if (connection !== current) return
     current.lastMsgAt = Date.now()
     if (typeof e.data !== 'string') {
+      syncClipboardEpoch(current)
       deliver(current, new Uint8Array(e.data as ArrayBuffer))
       return
     }
@@ -333,6 +351,9 @@ async function connect(restoreWidth = false) {
       if (checkLiveness()) return
       current.ready = true
       openTerminal(current, parseDimensions(ctl))
+    } else if (ctl?.type === 'live' && current.ready && !current.live) {
+      current.live = true
+      syncClipboardEpoch(current)
     } else if (ctl?.type === 'size' && lockedWidth.value) {
       const size = parseDimensions(ctl)
       if (size) deliver(current, size)
@@ -349,6 +370,7 @@ async function connect(restoreWidth = false) {
 // 4001 慢连接被丢弃、4002 心跳超时）先核对会话是否还在，再决定重连还是进入终态。
 async function finishConnection(outcome: { code: number } | { error: unknown }) {
   if (unmounted) return
+  invalidateClipboard()
   const ended = 'code' in outcome && outcome.code === 1000
   if (!props.active) {
     evictConnection()
@@ -434,12 +456,13 @@ function reconnectNow() {
 }
 
 watch([() => props.ended, () => props.authExpired], ([ended, expired]) => {
+  if (ended || expired) invalidateClipboard()
   if (!reconnectTimer || (!ended && !expired)) return
   clearTimeout(reconnectTimer)
   reconnectTimer = 0
   waitingToReconnect = false
   status.value = ended ? 'ended' : 'authExpired'
-})
+}, { flush: 'sync' })
 
 // 握手总时限与 ready 后的无声时限共用断线出口。
 function checkLiveness() {
@@ -460,6 +483,21 @@ function parseDimensions(ctl: Dimensions): Dimensions | undefined {
 function deliver(current: Connection, event: Delivery) {
   current.queue.push(event)
   drain(current)
+}
+
+function clipboardEligible(current: Connection, epoch: number) {
+  return connection === current && current.live && epoch === clipboardEpoch && !unmounted &&
+    props.active && !props.authExpired && !props.ended && status.value === 'connected'
+}
+
+function syncClipboardEpoch(current: Connection) {
+  markClipboardEpoch(current, clipboardEligible(current, clipboardEpoch) ? clipboardEpoch : 0)
+}
+
+function markClipboardEpoch(current: Connection, epoch: number) {
+  if (epoch === current.receivedClipboardEpoch) return
+  current.receivedClipboardEpoch = epoch
+  deliver(current, { clipboardEpoch: epoch })
 }
 
 function drain(current: Connection) {
@@ -497,6 +535,8 @@ function drain(current: Connection) {
               }
               current.followOuter?.(false)
             }
+          } else if ('clipboardEpoch' in event) {
+            current.parsedClipboardEpoch = event.clipboardEpoch
           } else {
             terminal.resize(event.cols, event.rows)
             current.syncLockedLayout?.()
@@ -630,6 +670,11 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
     // 拦截老 worker 快照里的 OSC 4 调色板覆写，守住前端深/浅色 ANSI 16 色主题；
     // 返回 true 吞掉调色板写入，含 ? 的查询放行给 xterm 默认处理。
     terminal.parser.registerOscHandler(4, (data) => !data.includes('?'))
+    registerClipboardOsc(terminal, () => current.parsedClipboardEpoch, (data, epoch) => {
+      if (!clipboardEligible(current, epoch)) return
+      const text = parseOsc52(data)
+      if (text !== undefined) offerClipboardWrite(current, epoch, text)
+    })
     terminal.loadAddon(current.fit)
     terminal.loadAddon(new Unicode11Addon())
     terminal.unicode.activeVersion = '11'
@@ -828,6 +873,7 @@ function syncViewport() {
 }
 
 function deactivate() {
+  invalidateClipboard()
   const root = terminalPage.value
   for (const popover of root?.querySelectorAll<HTMLElement>('.terminal-popover:popover-open') ?? []) {
     popover.hidePopover()
@@ -835,8 +881,6 @@ function deactivate() {
   const focus = document.activeElement
   if (focus instanceof HTMLElement && root?.contains(focus)) focus.blur()
   endPinch(false)
-  clearTimeout(copyFeedbackTimer)
-  copyFeedback.value = ''
   ctrlSticky.value = false
   resetRealtimeInput()
   const current = connection
@@ -1498,14 +1542,132 @@ function copyWithTextarea(text: string) {
   }
 }
 
+function clearCopyFeedback() {
+  clearTimeout(copyFeedbackTimer)
+  copyFeedback.value = ''
+}
+
+function showCopyFeedback(copied: boolean, duration: number) {
+  clearTimeout(copyFeedbackTimer)
+  copyFeedback.value = copied ? '已复制' : '复制失败'
+  copyFeedbackTimer = window.setTimeout(() => { copyFeedback.value = '' }, duration)
+}
+
+function clearClipboardOffer() {
+  clearTimeout(clipboardTimer)
+  clipboardVisibleSince = undefined
+  clipboardOffer.value = undefined
+}
+
+function invalidateClipboard() {
+  clipboardEpoch++
+  cancelClipboardCandidate(clipboardOwner)
+  clearClipboardOffer()
+  clearCopyFeedback()
+  if (connection) markClipboardEpoch(connection, 0)
+}
+
+function syncClipboardTimer() {
+  clearTimeout(clipboardTimer)
+  const offer = clipboardOffer.value
+  if (!offer || !clipboardEligible(offer.current, offer.epoch)) return
+  const now = performance.now()
+  if (clipboardVisibleSince !== undefined) clipboardRemaining -= now - clipboardVisibleSince
+  clipboardVisibleSince = undefined
+  if (clipboardRemaining <= 0) clearClipboardOffer()
+  else if (document.visibilityState === 'visible') {
+    clipboardVisibleSince = now
+    clipboardTimer = window.setTimeout(() => {
+      if (clipboardOffer.value?.id === offer.id) syncClipboardTimer()
+    }, clipboardRemaining)
+  }
+}
+
+function offerClipboardWrite(current: Connection, epoch: number, text: string) {
+  const id = clipboardRequest = nextClipboardEntryId()
+  const valid = () => clipboardRequest === id && clipboardEligible(current, epoch)
+  const canWrite = () => document.visibilityState === 'visible' && document.hasFocus() &&
+    typeof navigator.clipboard?.writeText === 'function'
+  const showOffer = () => {
+    clearClipboardOffer()
+    clearCopyFeedback()
+    clipboardOffer.value = { id, text, current, epoch }
+    clipboardRemaining = 15_000
+    syncClipboardTimer()
+  }
+  if (!canWrite()) {
+    cancelClipboardCandidate(clipboardOwner)
+    showOffer()
+    return
+  }
+  queueClipboardCandidate(clipboardOwner, () => {
+    if (!valid()) return
+    if (!canWrite()) {
+      showOffer()
+      return
+    }
+    writeClipboard(text, copied => {
+      if (!valid()) return
+      if (copied) {
+        clearClipboardOffer()
+        showCopyFeedback(true, 1200)
+      } else showOffer()
+    })
+  })
+}
+
+function dismissClipboardOffer(event: MouseEvent) {
+  const id = Number((event.currentTarget as HTMLButtonElement).value)
+  const offer = clipboardOffer.value
+  if (offer?.id === id && clipboardEligible(offer.current, offer.epoch)) clearClipboardOffer()
+}
+
+function copyClipboardOffer(event: MouseEvent) {
+  const id = Number((event.currentTarget as HTMLButtonElement).value)
+  const offer = clipboardOffer.value
+  if (offer?.id !== id || !clipboardEligible(offer.current, offer.epoch) || clipboardBusy()) return
+  const request = clipboardRequest
+  const bar = clipboardBar.value
+  const previousFocus = document.activeElement
+  const hadFocus = bar?.contains(previousFocus)
+  const finish = (copied: boolean, fallback = false) => {
+    if (clipboardOffer.value?.id !== id || clipboardRequest !== request ||
+        !clipboardEligible(offer.current, offer.epoch)) return
+    const ownedFocus = bar?.contains(document.activeElement) ||
+      (fallback && hadFocus && document.activeElement === document.body)
+    clearClipboardOffer()
+    showCopyFeedback(copied, 1200)
+    if (!copied || !ownedFocus || coarsePointer.matches) return
+    void nextTick(() => {
+      if (clipboardRequest === request && clipboardEligible(offer.current, offer.epoch) &&
+          !document.querySelector(OPEN_OVERLAY) &&
+          (document.activeElement === document.body || bar?.contains(document.activeElement))) term.value?.focus()
+    })
+  }
+  if (typeof navigator.clipboard?.writeText === 'function') {
+    writeClipboard(offer.text, finish)
+  } else {
+    let copied = false
+    try {
+      copyWithTextarea(offer.text)
+      copied = true
+    } catch {
+      // A failed legacy copy still uses the same feedback and focus checks.
+    } finally {
+      if (!hadFocus && document.activeElement === document.body && previousFocus instanceof HTMLElement &&
+          previousFocus !== document.body && previousFocus.isConnected) previousFocus.focus({ preventScroll: true })
+    }
+    finish(copied, true)
+  }
+}
+
 async function copyCanvasSelection() {
   const current = connection
   const canvas = current?.canvas
   const terminal = term.value
   if (!canvas?.active || !terminal) return
   const text = terminal.getSelection()
-  clearTimeout(copyFeedbackTimer)
-  copyFeedback.value = ''
+  clearCopyFeedback()
   if (text === '') {
     canvas.clear()
     return
@@ -1532,8 +1694,7 @@ async function copyCanvasSelection() {
   }
   if (connection !== current || canvas.epoch !== epoch) return
   if (!failed) canvas.clear()
-  copyFeedback.value = failed ? '复制失败' : '已复制'
-  copyFeedbackTimer = window.setTimeout(() => { copyFeedback.value = '' }, 1000)
+  showCopyFeedback(!failed, 1000)
 }
 
 function refreshQuickSwitch(e: ToggleEvent) {
@@ -1701,7 +1862,11 @@ function reloadPage() {
             <div ref="terminalHost" class="terminal-host"></div>
           </div>
           <output v-if="pinchLabel" class="terminal-pinch-size">{{ fontSize }} px</output>
-          <output v-if="copyFeedback" class="terminal-copy-feedback text-sm" role="status">{{ copyFeedback }}</output>
+          <div v-if="clipboardOffer" :key="clipboardOffer.id" ref="clipboardBar" class="terminal-osc52-offer text-sm">
+            <button type="button" class="control" :value="clipboardOffer.id" @click="copyClipboardOffer">点击复制</button>
+            <button type="button" class="control" :value="clipboardOffer.id" aria-label="关闭复制提示" @click="dismissClipboardOffer">×</button>
+          </div>
+          <output v-else-if="copyFeedback" class="terminal-copy-feedback text-sm" role="status">{{ copyFeedback }}</output>
         </div>
       </div>
 

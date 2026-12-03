@@ -550,6 +550,28 @@ dialog.session-dialog[open]::backdrop {
   pointer-events: none;
 }
 
+.terminal-osc52-offer {
+  position: absolute;
+  top: 0.5rem;
+  left: 50%;
+  z-index: 2;
+  transform: translateX(-50%);
+  display: inline-flex;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  border: 1px solid var(--limpet-line);
+  border-radius: 0.375rem;
+  background: var(--limpet-surface);
+  box-shadow: var(--limpet-shadow);
+  white-space: nowrap;
+}
+
+.terminal-osc52-offer .control { min-width: 24px; min-height: 24px; }
+:root:has(dialog[open], [popover]:not([role="tooltip"]):popover-open) .terminal-osc52-offer,
+.terminal-body:has(.terminal-canvas-overlay:not([hidden]) .terminal-canvas-toolbar:not([hidden]), .terminal-pinch-size) .terminal-osc52-offer {
+  visibility: hidden;
+}
+
 .terminal-copy-fallback {
   position: fixed;
   inset: 0 auto auto 0;
