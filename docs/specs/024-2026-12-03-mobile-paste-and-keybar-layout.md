@@ -69,9 +69,9 @@
    - 既有原生 `paste` 与 `inputType === 'insertFromPaste'` 逻辑保持原样；
    - **`beforeinput` 阶段**（`bracketed && !composition && !event.isComposing` 且 `inputType` 为 `insertText`、`insertReplacementText` 或 `''`）：
      - 仅当 `inputType === 'insertText'`（替换范围明确为当前可见选区，**不**提前拦截可能替换光标前单词的 `insertReplacementText` 或 `''`）、`event.cancelable` 为真，且 `data = event.data ?? event.dataTransfer?.getData('text/plain') ?? ''` 命中 `isBurstPaste(data)` 时，才调用 `event.preventDefault()`、熄灭 `ctrlSticky`，经 `finishRealtimePaste(pasteEdit(synced, selection, data, true))` 包裹发送（阻止后续 `input`，杜绝双发）；
-     - 其余情形（`insertReplacementText`、`''`、不可取消或无 `event.data` 的 `insertText`）一律记录带当前 `inputGen` 的前置去哨兵选区 `pendingPaste = { ...realtimeSelection(input), gen: inputGen }`，交由随后的 `input` 阶段统一判定。
+     - 其余情形（`insertReplacementText`、`''`、不可取消或无 `event.data` 的 `insertText`）一律记录带当前 `inputGen` 与明确来源标识（区分于原生 `insertFromPaste`）的前置去哨兵选区，交由随后的 `input` 阶段对应分支判定；原生 `insertFromPaste` 分支只消费来自 `beforeinput(insertFromPaste)` 的前置记录，绝不误消费普通编辑记录（无匹配记录时沿用 Spec 018 的无前置记录路径）。
    - **`input`（`realtimeEdit`）阶段**（`bracketed && !composition && !event.isComposing` 且 `type` 为 `insertText`、`insertReplacementText` 或 `''`）：
-     - 沿用 `inputText` / `inputSelection` 去哨兵并结合同一 `inputGen` 的 `pendingPaste`、`event.data`、当前光标与最终 DOM 文本还原单一编辑区间 `(start, end, inserted)`（纯删除或无法可靠还原区间时回落既有 `syncRealtime`）；
+     - 沿用 `inputText` / `inputSelection` 去哨兵并结合同一 `inputGen` 且来源匹配的前置选区、`event.data`、当前光标与最终 DOM 文本还原单一编辑区间 `(start, end, inserted)`（纯删除或无法可靠还原区间时回落既有 `syncRealtime`）；
      - 仅按实际插入段 `inserted` 判定 `isBurstPaste(inserted)`：命中时熄灭 `ctrlSticky` 并经 `finishRealtimePaste(pasteEdit(synced, { start, end }, inserted, true))` 发送（保留后缀位于 `\x1b[201~` 之外）；未命中回落 `syncRealtime(input)`。
 2. **组词提交（`compositionend` → `flushComposition`）路径**：
    - 从去哨兵后的 `synced` 与当前输入框文本定位单一替换区间 `(start, end, inserted)`：纯删除走原 `syncRealtime`，明确的中段替换允许含删除且仅对插入片段 `inserted` 计数（保留的尾部后缀绝不计入字数）；
@@ -142,7 +142,7 @@
      - 模拟普通打 `/`、`/copy`、逐字连续敲 40 字符与 15 字拼音上屏，断言均不包裹 `\x1b[200~`；
    - **快捷栏排布与 `⇧↵` 验证**：
      - 断言左侧 9 键顺序严格为 `⇧↵`、`Tab`、`Ctrl+C`、`Ctrl`、`↑`、`↓`、`←`、`→`、`Esc`（上排无 `Enter`），右侧固定区为 `粘贴`、`输入条`；
-     - 点击 `⇧↵` 分别验证：空尾直发 `\x1b[13;2u]`；有未发尾差且粘性 `Ctrl` 点亮时纯文本同步尾差后再发 `\x1b[13;2u]`；未结束组词时保留预编辑且本次不发；移动端不 `blur()` 实时框；草稿框物理 `Shift+Enter` 仍只插本地换行；
+     - 点击 `⇧↵` 分别验证：空尾直发 `\x1b[13;2u`；有未发尾差且粘性 `Ctrl` 点亮时纯文本同步尾差后再发 `\x1b[13;2u`；未结束组词时保留预编辑且本次不发；移动端不 `blur()` 实时框；草稿框物理 `Shift+Enter` 仍只插本地换行；
      - 深/浅双主题 × `360×800` 与 `375×812` 移动视口实拍截图（默认态、多行输入条展开态、轻提示态），在 `scrollLeft === 0` 时量化断言 `⇧↵`、`Tab`、`Ctrl+C`、`Ctrl` 完整落在**左侧滚动容器可视区内**（`btn.left >= scrollRect.left && btn.right <= scrollRect.right`），右侧 `粘贴`、`输入条` 完整落在视口内无重叠，快捷栏无折行且整页零横向溢出。
 3. **既有回归**：
    - 原样运行 `tests/limet-reconnect-browser-test.mjs` 验证 `S1–S10`（含 `S9` 移动视口全断言）全部通过。
