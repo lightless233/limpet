@@ -139,7 +139,7 @@ func (m *manager) handleWS(w http.ResponseWriter, r *http.Request) {
 
 // relay 把 WS 与 worker socket 双向中继，resize 作为窗口申报转发。
 //
-// socket → WS：OUTPUT → 二进制帧；READY / SIZE → 文本控制帧；EXIT →
+// socket → WS：OUTPUT → 二进制帧；READY / SIZE / LIVE → 文本控制帧；EXIT →
 // 关闭码 1000；DETACH → 关闭码取载荷（4001=慢消费者）。
 // WS 写均有 5s 有界超时：对端停止消费 → 关闭码 4001（spec 003 背压）。
 //
@@ -241,9 +241,12 @@ func relay(w *wsConn, fc *frameConn) {
 			break
 		}
 		switch t {
-		case ftReady, ftSize, ftOutput:
+		case ftReady, ftSize, ftOutput, ftLive:
 			kind := websocket.MessageBinary
-			if t != ftOutput {
+			if t == ftLive {
+				kind = websocket.MessageText
+				payload = []byte(`{"type":"live"}`)
+			} else if t != ftOutput {
 				kind = websocket.MessageText
 				_, dims, _, ok := decodeResize(payload)
 				valid := ok && dims.valid()

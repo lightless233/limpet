@@ -158,3 +158,47 @@ func TestRelayLegacyReadyAndExplicitResize(t *testing.T) {
 		})
 	}
 }
+
+func TestRelayLiveBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		live bool
+	}{{"legacy", false}, {"live", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			serverEnd, worker := net.Pipe()
+			defer worker.Close()
+			_ = worker.SetDeadline(time.Now().Add(3 * time.Second))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, nil)
+				if err == nil {
+					relay(&wsConn{c: conn}, newFrameConn(serverEnd))
+				}
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			conn, _, err := websocket.Dial(ctx, server.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.CloseNow()
+			check := func(frame frameType, body string, kind websocket.MessageType, want string) {
+				t.Helper()
+				if err := writeFrame(worker, frame, []byte(body)); err != nil {
+					t.Fatal(err)
+				}
+				gotKind, got, err := conn.Read(ctx)
+				if err != nil || gotKind != kind || string(got) != want {
+					t.Fatalf("frame %v → %v %q, %v; want %v %q", frame, gotKind, got, err, kind, want)
+				}
+			}
+			check(ftReady, `{"cols":80,"rows":24}`, websocket.MessageText, `{"type":"ready","cols":80,"rows":24}`)
+			check(ftOutput, "snapshot", websocket.MessageBinary, "snapshot")
+			check(ftOutput, "\x1b]", websocket.MessageBinary, "\x1b]")
+			if tc.live {
+				check(ftLive, "", websocket.MessageText, `{"type":"live"}`)
+			}
+			check(ftOutput, "52;c;T0s=\a", websocket.MessageBinary, "52;c;T0s=\a")
+		})
+	}
+}

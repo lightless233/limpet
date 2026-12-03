@@ -776,6 +776,9 @@ func TestViewerStatusReplies(t *testing.T) {
 			break
 		}
 	}
+	if data := read(ftLive); len(data) != 0 {
+		t.Fatalf("live 帧载荷 = %q", data)
+	}
 	s.handleOutput([]byte("1;?\x1b"))
 	read(ftOutput)
 	if v.queryUntil.Load() != nil {
@@ -832,6 +835,79 @@ func TestViewerStatusReplies(t *testing.T) {
 	s.handleOutput([]byte("\x1b]7501;state=done\a"))
 	if got := read(ftOutput); string(got) != "\x1b]7501;state=done\a" {
 		t.Fatalf("程序状态输出未原样下发: %q", got)
+	}
+}
+
+func TestAttachClipboardContinuationAndLiveOutput(t *testing.T) {
+	grid, err := libghostty.NewTerminal(libghostty.WithSize(gridCols, gridRows), libghostty.WithContinuationMaxBytes(1<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer grid.Close()
+	shadow, err := libghostty.NewTerminal(libghostty.WithSize(gridCols, gridRows))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shadow.Close()
+	s := serveViewerTestSession()
+	s.grid, s.shadow = grid, shadow
+	s.handleOutput([]byte("snapshot\x1b]52;c;QQ==\a\x1b]52;c;Qg==\x1b\\\x1b]52;c;SGVs"))
+	worker, client := net.Pipe()
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+	v := newViewer(newFrameConn(worker), 1<<62)
+	if !s.addViewer(v) {
+		t.Fatal("接入失败")
+	}
+	done := make(chan struct{})
+	go func() {
+		s.serveViewer(v, handshakeAck{OK: true}, true)
+		close(done)
+	}()
+	defer func() {
+		_ = client.Close()
+		<-done
+	}()
+	if kind, _, err := readFrame(client); err != nil || kind != ftHandshakeAck {
+		t.Fatalf("握手 = %v, %v", kind, err)
+	}
+	out, err := os.CreateTemp(t.TempDir(), "attach")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	ready := make(chan struct{})
+	result := make(chan cliViewerResult, 1)
+	go func() {
+		term := cliTerminal{out: out}
+		result <- term.readOutput(newFrameConn(client), true, ready)
+	}()
+	select {
+	case <-ready:
+	case failed := <-result:
+		t.Fatalf("本地接入失败: %v", failed.err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待本地接入 ready 超时")
+	}
+	live := "\x1b]52;c;" + strings.Repeat("YWFh", 33_333) + "\a"
+	s.handleOutput([]byte("bG8=\a"))
+	for i := 0; i < len(live); i += wsChunk {
+		s.handleOutput([]byte(live[i:min(i+wsChunk, len(live))]))
+	}
+	code := 0
+	s.end = exitMsg{Reason: "command-exit", ExitCode: &code}
+	close(v.queue)
+	if got := <-result; got.err != nil || got.code != 0 {
+		t.Fatalf("读取本地终端失败: %+v", got)
+	}
+	data, err := os.ReadFile(out.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, ok := strings.CutSuffix(string(data), live)
+	if !ok || !strings.Contains(replay, "snapshot") || strings.Contains(replay, "\x1b]52;") ||
+		!strings.HasSuffix(replay, "\x1b]7599;c;SGVsbG8=\a") {
+		t.Fatalf("本地输出没有保留快照和中和后的续接，或实时 OSC 52 未原样到达（共 %d 字节）", len(data))
 	}
 }
 

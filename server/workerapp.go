@@ -418,8 +418,21 @@ func (s *session) serveViewer(v *viewer, ack handshakeAck, replay bool) {
 			return
 		}
 	}
-	if len(cont) != 0 && v.writeOutput(cont) != nil {
-		return
+	if replay {
+		// 改写已识别的 OSC 52 编号，保留载荷和解析状态，让外层终端吞掉实时尾部。
+		const prefixLen = len("\x1b]52;")
+		if bytes.HasPrefix(cont, []byte("\x1b]52;")) || bytes.HasPrefix(cont, []byte("\xc2\x9d52;")) {
+			const inertPrefix = "\x1b]7599;"
+			cont = append(cont, 0, 0)
+			copy(cont[len(inertPrefix):], cont[prefixLen:len(cont)-2])
+			copy(cont, inertPrefix)
+		}
+		if len(cont) != 0 && v.writeOutput(cont) != nil {
+			return
+		}
+		if v.closed.Load() || fc.writeFrame(ftLive, nil) != nil {
+			return
+		}
 	}
 	go s.readViewer(v)
 

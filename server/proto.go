@@ -47,9 +47,10 @@ const (
 	ftInput        frameType = 0x02 // 终端输入字节（server → worker）
 	ftResize       frameType = 0x03 // 窗口尺寸申报（server → worker）
 	ftExit         frameType = 0x04 // 会话结束通知（worker → server）
-	ftReady        frameType = 0x05 // 重建完成、实时流开始（worker → server）
+	ftReady        frameType = 0x05 // 初始尺寸，重放在此帧之后（worker → server）
 	ftDetach       frameType = 0x06 // 消费者被丢弃（慢），带 WS 关闭码（worker → server）
 	ftSize         frameType = 0x07 // PTY 与网格的实时尺寸（worker → server）
+	ftLive         frameType = 0x08 // attach 重放结束、实时流开始，空载荷（worker → server）
 	ftHandshake    frameType = 0x10 // 握手请求（server → worker，连接首帧）
 	ftHandshakeAck frameType = 0x11 // 握手应答（worker → server）
 )

@@ -296,6 +296,21 @@ func startSessionPTY(cmd *exec.Cmd, dims viewerDims) (*os.File, error) {
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+	if cmd.Env == nil {
+		cmd.Env = cmd.Environ()
+	}
+	sshTTY := "SSH_TTY=" + slave.Name()
+	env := cmd.Env[:0]
+	for _, entry := range cmd.Env {
+		if value, ok := strings.CutPrefix(entry, "SSH_TTY="); ok {
+			if value != "" {
+				sshTTY = entry
+			}
+		} else {
+			env = append(env, entry)
+		}
+	}
+	cmd.Env = append(env, sshTTY)
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}

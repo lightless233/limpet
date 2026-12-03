@@ -268,6 +268,9 @@ func TestViewerReplayAndResizeOrder(t *testing.T) {
 	}
 	renderer := newGrid()
 	feedGround(renderer, read(ftOutput))
+	if body := read(ftLive); len(body) != 0 {
+		t.Fatalf("live 帧载荷 = %q", body)
+	}
 	if body := read(ftOutput); string(body) != before {
 		t.Fatalf("resize 前的 VT = %q", body)
 	} else {
@@ -382,6 +385,62 @@ func TestSessionPTYResizePreservesReadDeadline(t *testing.T) {
 	}
 	if _, err := master.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("调整尺寸后的空闲 PTY 读未在期限内返回: %v", err)
+	}
+}
+
+func TestSessionPTYClipboardEnvironment(t *testing.T) {
+	t.Setenv("DISPLAY", ":0")
+	t.Setenv("WAYLAND_DISPLAY", "wayland-0")
+	t.Setenv("SSH_TTY", "")
+	for _, tc := range []struct {
+		name string
+		env  []string
+		want string
+	}{
+		{name: "missing", env: []string{}},
+		{name: "empty", env: []string{"SSH_TTY="}},
+		{name: "existing", env: []string{"SSH_TTY=/dev/pts/395"}, want: "/dev/pts/395"},
+		{name: "duplicates", env: []string{"SSH_TTY=first", "SSH_TTY=", "SSH_TTY=last", "SSH_TTY="}, want: "last"},
+		{name: "inherit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("/usr/bin/env", "-0")
+			cmd.Dir = t.TempDir()
+			if tc.env != nil {
+				cmd.Env = append([]string{"DISPLAY=:0", "WAYLAND_DISPLAY=wayland-0"}, tc.env...)
+			}
+			master, err := startSessionPTY(cmd, viewerDims{Cols: 80, Rows: 24})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer master.Close()
+			_ = master.SetReadDeadline(time.Now().Add(3 * time.Second))
+			data, err := io.ReadAll(master)
+			if waitErr := cmd.Wait(); waitErr != nil || err != nil && !errors.Is(err, syscall.EIO) {
+				t.Fatalf("读取子进程环境: %v, %v", err, waitErr)
+			}
+			want := tc.want
+			if want == "" {
+				want = cmd.Stdin.(*os.File).Name()
+			}
+			var tty []string
+			for _, entry := range strings.Split(string(data), "\x00") {
+				if value, ok := strings.CutPrefix(entry, "SSH_TTY="); ok {
+					tty = append(tty, value)
+				}
+			}
+			if len(tty) != 1 || tty[0] != want {
+				t.Fatalf("SSH_TTY = %q, want [%q]", tty, want)
+			}
+			for _, entry := range []string{"DISPLAY=:0", "WAYLAND_DISPLAY=wayland-0"} {
+				if !bytes.Contains(data, []byte(entry+"\x00")) {
+					t.Errorf("子进程缺少 %s", entry)
+				}
+			}
+			if tc.env == nil && !bytes.Contains(data, []byte("PWD="+cmd.Dir+"\x00")) {
+				t.Error("继承环境未包含 cmd.Dir 对应的 PWD")
+			}
+		})
 	}
 }
 
