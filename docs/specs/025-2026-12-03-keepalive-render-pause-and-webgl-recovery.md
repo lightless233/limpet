@@ -65,13 +65,13 @@
   - `WEBGL_RECOVERY_DELAYS_MS = [500, 1500, 4000] as const`（同一连接单次突发最多 `3` 次有界恢复尝试）；
   - `WEBGL_STABLE_WINDOW_MS = 10_000`（恢复后的 WebGL 上下文连续稳定存活且未丢失满 `10s` 后重置尝试计数）。
 - 状态与转换规则（`WebglRecovery`）：
-  - 内部状态：`attempts`（初始 `0`）、`pending`（初始 `false`）。
-  - 只读状态：`exhausted`（`attempts >= WEBGL_RECOVERY_DELAYS_MS.length`）、`hasAttempts`（`attempts > 0`）。
-  - `onLoss()`：若 `exhausted`，置 `pending = false` 并返回 `null`（耗尽预算，停留在 DOM 渲染器不再重试）；否则置 `pending = true` 并返回 `WEBGL_RECOVERY_DELAYS_MS[attempts]`。
-  - `nextDelay()`：若 `pending && !exhausted` 返回 `WEBGL_RECOVERY_DELAYS_MS[attempts]`，否则返回 `null`（供切回或恢复可见时读取退避时长，不消耗次数）。
+  - 内部状态：`attempts`（初始 `0`）、`pending`（初始 `false`）、`stopped`（初始 `false`，仅表示同一连接已彻底停止恢复）。
+  - 只读状态：`hasAttempts`（`attempts > 0`）。
+  - `onLoss()`：若 `attempts >= WEBGL_RECOVERY_DELAYS_MS.length`（例如第 3 次成功恢复的上下文在稳定满 `10s` 前再次自然丢失），置 `pending = false`、`stopped = true` 并返回 `null`（进入停止恢复态，停留在 DOM 渲染器不再重试）；否则置 `pending = true` 并返回 `WEBGL_RECOVERY_DELAYS_MS[attempts]`。
+  - `nextDelay()`：若 `!stopped && pending && attempts < WEBGL_RECOVERY_DELAYS_MS.length` 返回 `WEBGL_RECOVERY_DELAYS_MS[attempts]`，否则返回 `null`（供切回或恢复可见时读取当前退避档位，不消耗次数）。
   - `consumeAttempt()`：递增 `attempts`（仅在实际执行恢复尝试时调用；页面隐藏或后台期间不消耗次数）。
-  - `onAttached()`：置 `pending = false`（**不**立即清零 `attempts`，须等待稳定窗口到期且未发生丢失后由 `onStable()` 清零，防止故障 GPU“挂上即丢”形成无限循环）。
-  - `onFailedAttempt()`：若 `!exhausted`，保持 `pending = true` 并返回 `WEBGL_RECOVERY_DELAYS_MS[attempts]`；否则置 `pending = false` 并返回 `null`。
+  - `onAttached()`：置 `pending = false`（保持 `stopped = false` 且**不**立即清零 `attempts`，须等待稳定窗口到期且未发生丢失后由 `onStable()` 清零；因此第 3 次恢复成功后在未满 `10s` 前的健康切走再切回不会误判为停止恢复）。
+  - `onFailedAttempt()`：若 `attempts < WEBGL_RECOVERY_DELAYS_MS.length`，保持 `pending = true` 并返回 `WEBGL_RECOVERY_DELAYS_MS[attempts]`；否则置 `pending = false`、`stopped = true` 并返回 `null`。
   - `onStable()`：置 `attempts = 0`。
   - `cancel()`：置 `pending = false`（用于终态或连接销毁时终止后续恢复；失活切走 `deactivate()` **不得**调用 `cancel()`，仅清除定时器，以保留未完成的自然丢失状态）。
 
@@ -92,17 +92,18 @@
     3. 资格校验 `canRecoverWebgl(current)`：`!unmounted && props.active && !props.ended && !props.authExpired && connection === current && current.generation === gen && status.value === 'connected' && Boolean(term.value)`；不满足则直接返回；
     4. 调用 `delay = current.webglRecovery.onLoss()`；若 `delay === null`（预算耗尽）直接返回；
     5. **可见性感知**：若 `document.visibilityState !== 'visible'`，**不**启动定时器、**不**消耗尝试次数，保留 `pending = true` 等待回到可见；若当前可见，按 `delay` 启动单一 `webglRecoveryTimer`。
-- **防止 10 秒稳定计时与上游 3 秒宽限竞态**：
-  - 在 `attachWebgl()` 捕获到新增渲染 `<canvas>` 后，使用绑定到该次挂载的 `AbortController` 监听该 `<canvas>` 的原生 `webglcontextlost` 与 `webglcontextrestored`（随 `releaseWebgl()` 自动解绑）：
-    - 原生 `webglcontextlost` 到达且 `current.webgl?.addon === addon` 时，**立即取消 `webglStableTimer`**（防止第 `9.5s` 丢失、上游 `3s` 后第 `12.5s` 才发 `onContextLoss` 期间，第 `10s` 稳定计时误清预算）；
-    - 原生 `webglcontextrestored` 到达且 `current.webgl?.addon === addon`、`canRecoverWebgl(current)`、`!renderer.gl.isContextLost()` 且 `current.webglRecovery.hasAttempts` 时，重新启动 `webglStableTimer`（`WEBGL_STABLE_WINDOW_MS`）；
-  - `webglStableTimer` 到期时必须复核 `canRecoverWebgl(current) && current.webgl?.addon === addon && !current.webgl.gl.isContextLost()` 后才调用 `current.webglRecovery.onStable()`。
+- **防止 10 秒稳定计时与上游 3 秒宽限竞态（含宽限期内切走识别）**：
+  - 在 `current.webgl` 上记录 `contextLost: boolean`（初始 `false`），并在 `attachWebgl()` 捕获到新增渲染 `<canvas>` 后，使用绑定到该次挂载的 `AbortController` 监听该 `<canvas>` 的原生 `webglcontextlost` 与 `webglcontextrestored`（随 `releaseWebgl()` 自动解绑）：
+    - 原生 `webglcontextlost` 到达且 `current.webgl?.addon === addon` 时，立即置 `current.webgl.contextLost = true` 并**取消 `webglStableTimer`**（防止第 `9.5s` 丢失、上游 `3s` 后第 `12.5s` 才发 `onContextLoss` 期间，第 `10s` 稳定计时误清预算）；
+    - 原生 `webglcontextrestored` 到达且 `current.webgl?.addon === addon` 时，清除 `current.webgl.contextLost = false`，若此时满足 `canRecoverWebgl(current) && !renderer.gl.isContextLost() && current.webglRecovery.hasAttempts`，重新启动 `webglStableTimer`（`WEBGL_STABLE_WINDOW_MS`）；
+  - **宽限期内主动切走不漏记自然丢失**：`deactivate()` 在调用 `releaseWebgl()` 之前，须先检查当前 `current.webgl` 是否已自然丢失且尚未恢复（`current.webgl.contextLost || current.webgl.gl.isContextLost()`）：若是，先释放并清定时器，同时置模块级 `webglReprobeNeeded = true` 并调用 `current.webglRecovery.onLoss()` 记入本连接的待恢复或停止恢复状态（不启动后台定时器），确保切回后仍按原预算退避或停留在 DOM，而非当作健康主动释放直接挂载；`disposeConnection()` 释放前若检测到同一自然丢失态，同样置 `webglReprobeNeeded = true`；
+  - `webglStableTimer` 到期时必须复核 `canRecoverWebgl(current) && current.webgl?.addon === addon && !current.webgl.contextLost && !current.webgl.gl.isContextLost()` 后才调用 `current.webglRecovery.onStable()`。
 - **激活入口（`reconcileActive()`）与可见性恢复统一守住预算**：
   - `document` 的 `visibilitychange` 恢复监听（`resumeWebglRecovery`）**随组件生命周期在 `onMounted` 注册、仅在 `onBeforeUnmount` 解绑**（与既有 `reconnectNow` / `syncClipboardTimer` 一致，切会话或重连绝不漏绑）；触发时若 `document.visibilityState === 'visible' && canRecoverWebgl(current) && !current.webgl && !current.webglRecoveryTimer`，取 `delay = current.webglRecovery.nextDelay()`，非空时按 `delay` 调度 `webglRecoveryTimer`；
-  - `reconcileActive()` 激活当前连接时，严格区分「健康主动释放」与「自然丢失未恢复/已耗尽」：
-    - 若 `current.webglRecovery.exhausted`：保持 DOM 渲染器，**严禁**调用 `attachWebgl()`（同一连接不得经切走切回绕过 3 次预算）；
-    - 否则若 `current.webglRecovery.pending`：不直接调用 `attachWebgl()`，统一走 `scheduleWebglRecovery(current)`（若当前可见按 `nextDelay()` 调度单一 `webglRecoveryTimer`，不可见则留待 `visibilitychange`）；
-    - 否则（健康 addon 主动释放或首次激活）：直接调用 `attachWebgl(current, terminal)`；若挂载成功且 `current.webglRecovery.hasAttempts`，启动 `webglStableTimer` 使其稳定满 `10s` 后复位计数。
+  - `reconcileActive()` 激活当前连接时，严格区分「健康主动释放」与「自然丢失未恢复 / 已停止恢复」：
+    - 若 `current.webglRecovery.stopped`：保持 DOM 渲染器，**严禁**调用 `attachWebgl()`（同一连接不得经切走切回绕过停止恢复态）；
+    - 否则若 `current.webglRecovery.pending`：不直接调用 `attachWebgl()`，统一走 `scheduleWebglRecovery(current)`（若当前可见按 `nextDelay()` 沿用当前退避档位从切回时重新计时，不可见则留待 `visibilitychange`）；
+    - 否则（健康 addon 主动释放或首次激活，含第 3 次恢复成功后在未满 `10s` 前的健康切走再切回）：直接调用 `attachWebgl(current, terminal)`；若挂载成功且 `current.webglRecovery.hasAttempts`，重新启动 `webglStableTimer` 使其连续稳定满 `10s` 后复位计数。
   - `webglRecoveryTimer` 到期时：先清零定时器句柄；若 `!canRecoverWebgl(current) || current.webgl` 直接返回；若 `document.visibilityState !== 'visible'`，不消耗次数且保留 `pending = true` 等待回到可见；否则调用 `current.webglRecovery.consumeAttempt()` 并调用 `attachWebgl(current, terminal)`：
     - 若 `Boolean(current.webgl)`（成功）：调用 `current.webglRecovery.onAttached()` 并启动 `webglStableTimer`；
     - 否则（探测返回 `'dom'` 或挂载失败）：调用 `next = current.webglRecovery.onFailedAttempt()`，若 `next !== null` 且仍在可见活跃态则按 `next` 调度下一次尝试，否则停止重试停留在 DOM 渲染器。
@@ -133,11 +134,11 @@
 
 ### 4.1 单元测试与构建
 1. `web/tests/terminal-pool.test.mjs` 新增 `WebglRecovery` 确定性单测，覆盖：
-   - 连续丢失/失败 3 次退避序列 `[500, 1500, 4000]` 及第 4 次耗尽（`exhausted === true`、`onLoss()`/`onFailedAttempt()` 返回 `null`）；
+   - 连续丢失/失败 3 次退避序列 `[500, 1500, 4000]` 及第 3 次失败或第 3 次成功后再次丢失进入停止恢复态（`stopped === true`、`onLoss()`/`onFailedAttempt()` 返回 `null`）；
+   - 第 3 次恢复成功后（`attempts === 3`、`onAttached()`）`stopped === false`、`pending === false`，健康切走再切回仍允许挂载并经 `onStable()` 复位 `attempts = 0`；
    - 隐藏态延迟调度（`nextDelay()` 不消耗次数）；
    - 挂上后未满稳定期即再次丢失，不重置 `attempts` 并在第 3 次后终止；
-   - 稳定期满调用 `onStable()` 后重置 `attempts = 0`，允许新一轮恢复；
-   - `deactivate` 仅停计时保留 `pending`（切回续走退避）、`cancel()` 清除 `pending`（终态/销毁停止恢复且不重置未稳定计数）。
+   - `deactivate` 仅停计时保留 `pending`（切回沿用当前退避档位重新计时）、`cancel()` 清除 `pending`（终态/销毁停止恢复且不重置未稳定计数）。
 2. `npm --prefix web test`、`npm --prefix web run build` 与 `go build -tags limpet_embed -o "$PWD/.runtime/limpet-server-025" ./server` 全部通过。
 
 ### 4.2 自动化浏览器专项验收（独立临时 `LIMPET_HOME`）
@@ -157,7 +158,10 @@
    - **可见态自然丢失恢复**：通过捕获的渲染 GL 调用 `WEBGL_lose_context.loseContext()` 触发真实 `webglcontextlost`（覆盖上游 `3s` 宽限后派发 `onContextLoss`），断言立即回退 DOM（终端可读），随后从 `onContextLoss` 起在 Limpet 退避窗口内自动重挂 WebGL2（同页非 lost 终端 WebGL2 上下文 `=== 1`）且可继续输入输出；
    - **第 10 秒前丢失、通知晚于第 10 秒竞态**：在稳定计时到期前（如接近到期窗口）触发原生 `webglcontextlost`，断言原生监听立即取消稳定计时，通知晚于稳定窗口到达时 `attempts` 未被误清零；
    - **隐藏态延迟恢复**：切隐藏态后触发 `webglcontextlost`，断言隐藏期间 0 新建 WebGL2 且不消耗尝试次数；恢复 `'visible'` 后自动重挂 WebGL2；
-   - **退避期切走再切回不绕过预算**：自然丢失进入退避后切到会话 B 再切回 A，断言 A 沿用剩余退避而非立即抢跑挂载；预算耗尽（模拟 `probeRenderer()` 持续返回软件渲染或连续 3 次丢失）后切走再切回同一连接 A，仍停留在 DOM 渲染器，无死循环、无上下文泄漏，且同页其他会话在 GPU 恢复前亦不误挂软件 WebGL；
+   - **宽限期内与退避期切走再切回不绕过预算**：
+     - 在原生 `webglcontextlost` 后的上游 `3s` 宽限期内（`onContextLoss` 尚未派发前）切到会话 B 再切回 A，断言 A 已记入待恢复并置 `webglReprobeNeeded`，切回后按当前档位从切回时重新计时，不按健康释放直接挂载；
+     - 自然丢失进入退避后切到会话 B 再切回 A，断言 A 沿用当前退避档位从切回时重新计时而非立即抢跑挂载；
+     - 第 3 次恢复成功后在满 `10s` 前健康切走 B 再切回 A，断言 A 仍可正常挂载 WebGL2 并重启 `10s` 稳定计时（稳定期满复位预算）；若第 3 次尝试失败或第 3 次恢复的上下文未满 `10s` 再次自然丢失进入 `stopped`，再切走切回同一连接 A 保持 DOM 渲染器，无死循环、无上下文泄漏，且同页其他会话在 GPU 恢复前亦不误挂软件 WebGL；
    - **活跃终态/后台取消恢复**：自然丢失后在退避窗口内进入 `ended` / `authExpired` 或切走后台，断言定时器同步取消、终态尾输出保留、后台/终态 0 新建 WebGL2，且同页非 lost 终端 WebGL2 上下文始终 `<= 1`。
 4. **既有回归与清理**：
    - 原样运行 `tests/limet-reconnect-browser-test.mjs`（`S1–S10`）全部通过；
