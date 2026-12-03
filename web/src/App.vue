@@ -232,6 +232,7 @@ onBeforeUnmount(() => {
         :scrollback="store.scrollback.value"
         :sidebar-resizing="sidebarResizing"
         :order="store.order.value"
+        :open-workspaces="store.openWorkspaces.value"
         :load-scrollback="store.loadScrollback"
         :save-scrollback="store.saveScrollback"
         @refresh-sessions="store.refresh"

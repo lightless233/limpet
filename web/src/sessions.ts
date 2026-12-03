@@ -5,6 +5,7 @@ export interface SessionItem extends SessionStatus {
   id: string
   name: string
   created: string
+  lastActive?: string
   attached: boolean
   cwd?: string
   cmd?: string
@@ -41,11 +42,36 @@ const EMPTY_ORDER: SessionOrder = { workspaces: [], sessions: {} }
 
 export interface GroupOptions {
   includeEmptyTemp?: boolean
+  includeEmptyWorkspaces?: boolean
   openWorkspaces?: OpenWorkspace[]
 }
 
-function byCreatedDesc(a: SessionItem, b: SessionItem): number {
-  const diff = Date.parse(b.created) - Date.parse(a.created)
+export function parseValidTime(iso?: string): number | undefined {
+  if (!iso) return
+  const timestamp = Date.parse(iso)
+  return Number.isFinite(timestamp) ? timestamp : undefined
+}
+
+export function formatRelativeTime(iso: string, nowMs: number): string {
+  const timestamp = parseValidTime(iso)
+  if (timestamp === undefined) return ''
+  const seconds = Math.floor((nowMs - timestamp) / 1000)
+  if (seconds < 60) return '刚刚'
+  if (seconds < 3600) return Math.floor(seconds / 60) + ' 分钟前'
+  if (seconds < 86400) return Math.floor(seconds / 3600) + ' 小时前'
+  if (seconds < 604800) return Math.floor(seconds / 86400) + ' 天前'
+  const date = new Date(timestamp)
+  const monthDay = (date.getMonth() + 1) + '/' + date.getDate()
+  return date.getFullYear() === new Date(nowMs).getFullYear() ? monthDay : date.getFullYear() + '/' + monthDay
+}
+
+function sessionActivityTime(session: SessionItem): number {
+  return parseValidTime(session.lastActive) ?? parseValidTime(session.created) ?? 0
+}
+
+function byActivityDesc(a: SessionItem, b: SessionItem): number {
+  const diff = sessionActivityTime(b) - sessionActivityTime(a) ||
+    (parseValidTime(b.created) ?? 0) - (parseValidTime(a.created) ?? 0)
   if (diff) return diff
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
 }
@@ -55,21 +81,21 @@ function byLatestDesc(a: WorkspaceGroup, b: WorkspaceGroup): number {
 }
 
 // sortGroupItems 组内排序：有手动列表时，列表外的新会话按时间倒序置顶、列表内的按手动顺序
-// 排在下面；没有手动列表时整体按 created 倒序（新在上、旧在下，同时间按 id 升序稳定）。
+// 排在下面；没有手动列表时整体按活动时间倒序。
 function sortGroupItems(items: SessionItem[], manual?: string[]) {
   if (manual?.length) {
     const rank = new Map(manual.map((id, i) => [id, i]))
-    const head = items.filter((item) => !rank.has(item.id)).sort(byCreatedDesc)
+    const head = items.filter((item) => !rank.has(item.id)).sort(byActivityDesc)
     const tail = items.filter((item) => rank.has(item.id)).sort((a, b) => rank.get(a.id)! - rank.get(b.id)!)
     items.length = 0
     items.push(...head, ...tail)
     return
   }
-  items.sort(byCreatedDesc)
+  items.sort(byActivityDesc)
 }
 
-// sortGroups 组间排序：「临时工作区」永远沉底；其余工作区在无手动列表时按组内最新会话的
-// created 倒序（同时间按 key 升序稳定），有手动列表时未记录的新工作区置顶（按时间倒序）、
+// sortGroups 组间排序：「临时工作区」永远沉底；其余工作区默认按活动时间倒序。
+// 有手动列表时未记录的新工作区置顶（按时间倒序）、
 // 已记录的按手动顺序排在下面。
 function sortGroups(groups: WorkspaceGroup[], manual?: string[]) {
   const tempIndex = groups.findIndex((group) => group.key === TEMP_WORKSPACE_KEY)
@@ -103,16 +129,17 @@ export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMP
   }
   for (const session of sessions) {
     const key = workspaceKey(session.cwd)
-    const created = Date.parse(session.created)
-    const group = groups.get(key) ?? addGroup(key, created)
+    const activity = sessionActivityTime(session)
+    const group = groups.get(key) ?? addGroup(key, activity)
     group.items.push(session)
-    group.latest = Math.max(group.latest, created)
+    group.latest = Math.max(group.latest, activity)
   }
   for (const workspace of opts.openWorkspaces ?? []) {
     if (workspace.key === TEMP_WORKSPACE_KEY) continue
-    const updated = Date.parse(workspace.updatedAt)
-    const group = groups.get(workspace.key) ?? addGroup(workspace.key, updated)
-    group.latest = Math.max(group.latest, updated)
+    const updated = parseValidTime(workspace.updatedAt) ?? 0
+    const group = groups.get(workspace.key) ??
+      (opts.includeEmptyWorkspaces ? addGroup(workspace.key, updated) : undefined)
+    if (group) group.latest = Math.max(group.latest, updated)
   }
   for (const group of groups.values()) {
     if (group.key === TEMP_WORKSPACE_KEY) continue
@@ -160,6 +187,7 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
   const scrollback = ref(10_000)
   const order = ref<SessionOrder>({ workspaces: [], sessions: {} })
   const openWorkspaces = ref<OpenWorkspace[]>([])
+  const workspaceActivityFloors = new Map<string, number>()
   let settingsVersion = 0
   let appliedSettingsVersion = 0
   let refreshVersion = 0
@@ -267,7 +295,16 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
       if (!res?.ok) return
       const data: OpenWorkspace[] = await res.json()
       if (Array.isArray(data) && !authExpired.value && !closingWorkspaceCount && version > appliedWorkspacesVersion) {
-        openWorkspaces.value = data
+        const pendingFloors = new Set<string>()
+        openWorkspaces.value = data.map((workspace) => {
+          const floor = workspaceActivityFloors.get(workspace.key)
+          if (floor === undefined || (parseValidTime(workspace.updatedAt) ?? 0) >= floor) return workspace
+          pendingFloors.add(workspace.key)
+          return { ...workspace, updatedAt: new Date(floor).toISOString() }
+        })
+        for (const key of workspaceActivityFloors.keys()) {
+          if (!pendingFloors.has(key)) workspaceActivityFloors.delete(key)
+        }
         appliedWorkspacesVersion = version
       }
     } catch {
@@ -293,6 +330,7 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
       for (const id of data.closedIds ?? []) endSession(id)
       if (!res.ok) throw new Error(data.error ?? 'HTTP ' + res.status)
       if (data.removed === true) {
+        workspaceActivityFloors.delete(key)
         openWorkspaces.value = openWorkspaces.value.filter((workspace) => workspace.key !== key)
         appliedWorkspacesVersion = ++workspacesVersion
       }
@@ -355,6 +393,17 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
 
   function endSession(id: string) {
     endedVersion.set(id, refreshVersion)
+    const row = rows.value.find((item) => item.id === id)
+    if (row) {
+      const key = workspaceKey(row.cwd)
+      const workspace = openWorkspaces.value.find((entry) => entry.key === key)
+      const activity = sessionActivityTime(row)
+      if (key !== TEMP_WORKSPACE_KEY && workspace && activity > (parseValidTime(workspace.updatedAt) ?? 0)) {
+        workspaceActivityFloors.set(key, activity)
+        openWorkspaces.value = openWorkspaces.value.map((entry) =>
+          entry.key === key ? { ...entry, updatedAt: new Date(activity).toISOString() } : entry)
+      }
+    }
     rows.value = rows.value.filter((row) => row.id !== id)
     statuses.delete(id)
     attention.remove(id)

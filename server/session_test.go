@@ -102,7 +102,11 @@ func TestSessionConcurrentOutputResizeAndFinish(t *testing.T) {
 	// 必须拒收，归档不得包含它。
 	afterFinish := []byte("afterFinish-mark-9k4w")
 	s.resize(80, 24)
+	activity := s.lastActive.Load()
 	s.handleOutput(afterFinish)
+	if s.lastActive.Load() != activity {
+		t.Error("关闭后的输出推进了活动时间")
+	}
 
 	vt := readArchive(t, dir, s.id, ".vt.gz")
 	txt := readArchive(t, dir, s.id, ".txt.gz")
@@ -111,6 +115,88 @@ func TestSessionConcurrentOutputResizeAndFinish(t *testing.T) {
 	}
 	if bytes.Contains(vt, afterFinish) || bytes.Contains(txt, afterFinish) {
 		t.Error("归档包含了 finish 之后的写入")
+	}
+}
+
+func TestSessionLastActivityFromPTYThroughEnded(t *testing.T) {
+	m := testManager(t)
+	base := filepath.Dir(m.workersDir)
+	t.Setenv("HOME", base)
+	listener, err := listenControl(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	controlDone := make(chan struct{})
+	go func() {
+		defer close(controlDone)
+		m.serveControl(listener)
+	}()
+	defer func() {
+		_ = listener.Close()
+		<-controlDone
+	}()
+
+	id := newID()
+	ready := filepath.Join(base, "ready")
+	release := filepath.Join(base, "release")
+	s, err := startSession(sessionPaths{histDir: filepath.Join(base, "history"), socketDir: m.workersDir, dbPath: m.store.path},
+		id, &workerConfig{Cwd: base, Dims: viewerDims{Cols: 80, Rows: 24}, Argv: []string{
+			"/bin/sh", "-c", `stty -echo && : > "$1" || exit 1; while [ ! -e "$2" ]; do sleep 0.01; done; printf 'tail\n'`, "sh", ready, release,
+		}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.shutdown()
+	m.mu.Lock()
+	err = m.registerSessionLocked(id, regEntry{Name: "quiet", CreatedAt: s.createdAt, Cwd: base})
+	if err == nil {
+		m.sessions[id] = &workerHandle{uuid: id, socketPath: filepath.Join(m.workersDir, id+".sock")}
+	}
+	m.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
+			t.Fatalf("静默子进程未就绪: %v", err)
+		}
+	}
+	initial := s.createdAt.UnixMilli()
+	if got := s.lastActive.Load(); got != initial {
+		t.Fatalf("静默启动活动时间 = %d, want %d", got, initial)
+	}
+	v := newViewer(nil, 0)
+	s.resize(92, 25)
+	if !s.writeViewerInput(v, nil) || !s.writeViewerInput(v, []byte("\x1b[?1;2c")) || s.lastActive.Load() != initial {
+		t.Fatal("resize、空输入或终端查询应答推进了活动时间")
+	}
+	s.handleOutput(nil)
+	if s.lastActive.Load() != initial {
+		t.Fatal("空输出推进了活动时间")
+	}
+	time.Sleep(2 * time.Millisecond)
+	if !s.writeViewerInput(v, []byte("user")) || s.lastActive.Load() <= initial {
+		t.Fatal("真实用户输入未推进活动时间")
+	}
+	inputActivity := s.lastActive.Load()
+	time.Sleep(2 * time.Millisecond)
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("子进程输出尾帧后未退出")
+	}
+	final := s.lastActive.Load()
+	if final <= inputActivity || m.get(id) != nil {
+		t.Fatalf("尾输出未推进或 ended 未移除会话: input=%d final=%d", inputActivity, final)
+	}
+	var nanos int64
+	if err := m.store.db.QueryRow("SELECT updated_at FROM open_workspaces WHERE workspace_key=''").Scan(&nanos); err != nil || nanos != time.UnixMilli(final).UnixNano() {
+		t.Fatalf("未再次 probe 时 SQLite 活动时间 = %d, %v; worker final=%dms", nanos, err, final)
 	}
 }
 

@@ -131,10 +131,10 @@ func (s *workerStatus) snapshot() statusSnapshot {
 	return statusSnapshot{}
 }
 
-func (s *workerStatus) start(ptmx *os.File, pid int, command, socketDir, id string) {
+func (s *workerStatus) start(ptmx *os.File, pid int, command, socketDir, id string, lastActive *atomic.Int64) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancelSend = cancel
-	go s.send(ctx, socketDir, id)
+	go s.send(ctx, socketDir, id, lastActive)
 	foreground := foregroundProcess{ptmx: ptmx, base: pid, shell: isShell(command), direct: harnessName(command) != ""}
 	go s.run(&foreground, foregroundInterval, workingDebounce)
 }
@@ -146,19 +146,19 @@ func (s *workerStatus) finish() {
 	<-s.sent
 }
 
-func (s *workerStatus) send(ctx context.Context, socketDir, id string) {
+func (s *workerStatus) send(ctx context.Context, socketDir, id string, lastActive *atomic.Int64) {
 	defer close(s.sent)
 	if socketDir == "" {
 		return
 	}
 	base := filepath.Dir(socketDir)
-	send := func(ctx context.Context, op string, snapshot statusSnapshot) {
+	send := func(ctx context.Context, req controlRequest) {
 		ctx, cancel := context.WithTimeout(ctx, statusSendBudget)
 		defer cancel()
-		_, err := cliControl(ctx, base, statusSendBudget, controlRequest{Op: op, UUID: id, statusSnapshot: snapshot})
+		_, err := cliControl(ctx, base, statusSendBudget, req)
 		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED) &&
 			!errors.Is(err, context.Canceled) && ctx.Err() != context.Canceled {
-			log.Printf("worker %s 上报 %s 失败: %v", id, op, err)
+			log.Printf("worker %s 上报 %s 失败: %v", id, req.Op, err)
 		}
 	}
 	var sent uint64
@@ -168,12 +168,12 @@ func (s *workerStatus) send(ctx context.Context, socketDir, id string) {
 		case <-s.sendWake:
 			if snapshot := s.snapshot(); snapshot.StatusSeq > sent && ctx.Err() == nil {
 				sent = snapshot.StatusSeq
-				send(ctx, "status", snapshot)
+				send(ctx, controlRequest{Op: "status", UUID: id, statusSnapshot: snapshot})
 			}
 		}
 	}
 	<-s.done
-	send(context.Background(), "ended", statusSnapshot{})
+	send(context.Background(), controlRequest{Op: "ended", UUID: id, LastActive: lastActive.Load()})
 }
 
 type statusRecord struct {

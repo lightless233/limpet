@@ -80,18 +80,19 @@ type statusSnapshot struct {
 
 // handshakeAck 自报操作与 UUID，Busy 表示存在接入中的 viewer。
 type handshakeAck struct {
-	Op        string `json:"op"`
-	OK        bool   `json:"ok"`
-	UUID      string `json:"uuid"`
-	PID       int    `json:"pid"`
-	Busy      bool   `json:"busy"`
-	Alive     bool   `json:"alive"`
-	Reason    string `json:"reason,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Cwd       string `json:"cwd,omitempty"`
-	Cmd       string `json:"cmd,omitempty"`
-	CreatedAt int64  `json:"createdAt,omitempty"`
-	Ready     *bool  `json:"ready,omitempty"`
+	Op         string `json:"op"`
+	OK         bool   `json:"ok"`
+	UUID       string `json:"uuid"`
+	PID        int    `json:"pid"`
+	Busy       bool   `json:"busy"`
+	Alive      bool   `json:"alive"`
+	Reason     string `json:"reason,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Cwd        string `json:"cwd,omitempty"`
+	Cmd        string `json:"cmd,omitempty"`
+	CreatedAt  int64  `json:"createdAt,omitempty"`
+	LastActive int64  `json:"lastActive,omitempty"`
+	Ready      *bool  `json:"ready,omitempty"`
 	statusSnapshot
 }
 

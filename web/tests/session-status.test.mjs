@@ -3,7 +3,7 @@ import { setImmediate, setTimeout } from 'node:timers/promises'
 import { test } from 'node:test'
 import { tabAttention } from '../src/attention.ts'
 import { terminalIme } from '../src/terminal-ime.ts'
-import { groupSessions, useSessions } from '../src/sessions.ts'
+import { formatRelativeTime, groupSessions, parseValidTime, useSessions } from '../src/sessions.ts'
 
 const status = (id, statusSeq, state, attentionSeq = 0) => ({
   id, statusSeq, attentionSeq,
@@ -418,6 +418,40 @@ test('harness Shift+Enter respects modifiers, key event type, and IME flush gene
   input.dispose()
 })
 
+test('relative activity time uses elapsed seconds and local calendar dates at the boundaries', () => {
+  const date = new Date(2026, 5, 20, 12)
+  const iso = date.toISOString()
+  assert.equal(parseValidTime(iso), +date)
+  assert.equal(parseValidTime(undefined), undefined)
+  assert.equal(parseValidTime('bad date'), undefined)
+  assert.equal(formatRelativeTime('bad date', +date), '')
+  for (const [ms, expected] of [
+    [-1000, '刚刚'], [0, '刚刚'], [59999, '刚刚'], [60000, '1 分钟前'],
+    [3599999, '59 分钟前'], [3600000, '1 小时前'], [86399999, '23 小时前'],
+    [86400000, '1 天前'], [604799999, '6 天前'], [604800000, '6/20'],
+  ]) assert.equal(formatRelativeTime(iso, +date + ms), expected)
+  assert.equal(formatRelativeTime(iso, +new Date(2027, 0, 1)), '2026/6/20')
+})
+
+test('activity sorting handles legacy rows and uses created and id to break ties', () => {
+  const older = '2026-12-02T00:00:01Z'
+  const newer = '2026-12-02T00:00:02Z'
+  const activity = '2026-12-02T00:00:03.125Z'
+  const a = row('a', { created: older, lastActive: activity })
+  const b = row('b', { created: newer, lastActive: activity })
+  const c = row('c', { created: newer, lastActive: activity })
+  const legacy = row('legacy', { created: newer, lastActive: 'bad date' })
+  const quiet = row('quiet', { created: older, cwd: '~/quiet' })
+  const group = row('group', { created: older, lastActive: activity, cwd: '~/group' })
+  const list = [a, c, legacy, b, quiet, group]
+  const ids = (groups) => groups.find(({ key }) => key === '').items.map(({ id }) => id)
+  assert.deepEqual(ids(groupSessions(list)), ['b', 'c', 'a', 'legacy'])
+  assert.deepEqual(groupSessions(list).map(({ key }) => key), ['', '~/group', '~/quiet'])
+  const ordered = groupSessions(list, { workspaces: ['~/quiet', '~/group', ''], sessions: { '': ['a', 'c', 'b', 'legacy'] } })
+  assert.deepEqual(ordered.map(({ key }) => key), ['~/quiet', '~/group', ''])
+  assert.deepEqual(ids(ordered), ['a', 'c', 'b', 'legacy'])
+})
+
 test('empty workspaces share naming and order without entering the live-only group list', () => {
   const a = row('a', { cwd: '~/work/api', created: '2026-12-02T00:00:01Z' })
   const b = row('b', { cwd: '~/personal/api', created: '2026-12-02T00:00:02Z' })
@@ -426,13 +460,46 @@ test('empty workspaces share naming and order without entering the live-only gro
     { key: b.cwd, updatedAt: b.created },
     { key: '/tmp', updatedAt: b.created },
   ]
-  const opts = { openWorkspaces, includeEmptyTemp: true }
+  const opts = { openWorkspaces, includeEmptyTemp: true, includeEmptyWorkspaces: true }
   assert.deepEqual(groupSessions([a, b], undefined, opts).map(({ key }) => key), [a.cwd, b.cwd, '/tmp'])
   assert.deepEqual(groupSessions([b], undefined, opts).map(({ key, title, items }) => [key, title, items.length]),
     [[a.cwd, 'work/api', 0], [b.cwd, 'personal/api', 1], ['/tmp', '临时工作区', 0]])
   assert.deepEqual(groupSessions([b], { workspaces: [b.cwd, a.cwd], sessions: {} }, opts).map(({ key }) => key),
     [b.cwd, a.cwd, '/tmp'])
-  assert.deepEqual(groupSessions([b]).map(({ key }) => key), [b.cwd])
+  assert.deepEqual(groupSessions([a, b], undefined, { openWorkspaces }).map(({ key }) => key), [a.cwd, b.cwd])
+  assert.deepEqual(groupSessions([b], undefined, { openWorkspaces }).map(({ key, title }) => [key, title]), [[b.cwd, 'api']])
+})
+
+test('ending the last session preserves workspace order across a delayed workspace read', async (t) => {
+  const env = browser(t)
+  const store = useSessions()
+  const wsA = { key: '~/a', updatedAt: '2026-12-02T00:00:01.000Z' }
+  const wsB = { key: '~/b', updatedAt: '2026-12-02T00:00:02.000Z' }
+  const a = row('a', { cwd: wsA.key, created: wsA.updatedAt, lastActive: '2026-12-02T00:00:03.125Z' })
+  const b = row('b', { cwd: wsB.key, created: wsB.updatedAt })
+  const keys = () => groupSessions(store.sessions.value, undefined, {
+    openWorkspaces: store.openWorkspaces.value, includeEmptyWorkspaces: true,
+  }).map(({ key }) => key)
+  async function refresh(sessions, workspaces, index) {
+    const request = store.refresh()
+    env.lists[index].reply(sessions)
+    if (workspaces) env.workspaceReads[index].resolve(Response.json(workspaces))
+    await request
+    await setImmediate()
+  }
+  await refresh([a, b], [wsA, wsB], 0)
+  assert.deepEqual(keys(), [wsA.key, wsB.key])
+  await refresh([b], undefined, 1)
+  assert.deepEqual(keys(), [wsA.key, wsB.key])
+  env.workspaceReads[1].resolve(Response.json([wsA, wsB]))
+  await setImmediate()
+  assert.deepEqual(keys(), [wsA.key, wsB.key])
+  await refresh([b], [{ ...wsA, updatedAt: a.lastActive }, wsB], 2)
+  assert.deepEqual(keys(), [wsA.key, wsB.key])
+  await refresh([b], [wsB], 3)
+  assert.deepEqual(keys(), [wsB.key])
+  await refresh([b], [wsA, wsB], 4)
+  assert.deepEqual(keys(), [wsB.key, wsA.key])
 })
 
 test('workspace close suppresses older reads and queues a refresh behind in-flight session metadata', async (t) => {

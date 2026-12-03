@@ -23,6 +23,7 @@ type controlRequest struct {
 	UUID         string `json:"uuid,omitempty"`
 	Name         string `json:"name,omitempty"`
 	ExplicitName bool   `json:"explicitName,omitempty"`
+	LastActive   int64  `json:"lastActive,omitempty"`
 	statusSnapshot
 }
 
@@ -133,8 +134,11 @@ func (m *manager) handleControl(c net.Conn) {
 		h := m.sessions[req.UUID]
 		if req.Op == "status" {
 			m.applyStatus(h, req.statusSnapshot)
-		} else {
+		} else if h != nil {
+			h.advanceActivityLocked(req.LastActive)
 			m.markEnded(req.UUID, h)
+		} else if _, draining := m.drainingSockets[req.UUID]; draining && req.LastActive > 0 {
+			m.advanceWorkspaceActivityLocked(req.UUID, time.UnixMilli(req.LastActive).UTC())
 		}
 		m.mu.Unlock()
 	default:

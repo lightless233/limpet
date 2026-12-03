@@ -41,7 +41,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { Terminal, type ITheme } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
-import { groupSessions, MAX_SCROLLBACK, type ScrollbackResult, type SessionItem, type SessionOrder } from '../sessions'
+import { groupSessions, MAX_SCROLLBACK, type OpenWorkspace, type ScrollbackResult, type SessionItem, type SessionOrder } from '../sessions'
 import { visibleStatus, type SessionStatus as SessionStatusFields } from '../attention'
 import { terminalIme } from '../terminal-ime'
 import { isConnectionTimedOut, type TerminalStatus } from '../terminal-pool'
@@ -67,6 +67,7 @@ const props = defineProps<{
   scrollback: number
   sidebarResizing?: boolean
   order: SessionOrder
+  openWorkspaces: OpenWorkspace[]
   loadScrollback: () => Promise<number>
   saveScrollback: (lines: number) => Promise<ScrollbackResult>
 }>()
@@ -76,7 +77,7 @@ const emit = defineEmits<{
 }>()
 // 快速切换弹窗与侧边栏共用一套分组排序：「临时工作区」有会话时才出现且排最底
 // （不传 includeEmptyTemp，空分组不占位）。
-const workspaces = computed(() => groupSessions(props.sessions, props.order))
+const workspaces = computed(() => groupSessions(props.sessions, props.order, { openWorkspaces: props.openWorkspaces }))
 const workspaceTitle = computed(() => workspaces.value.find((group) => group.items.some((session) => session.id === props.sessionId))?.title)
 
 function switchStatus(session: SessionItem) {

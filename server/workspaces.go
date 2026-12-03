@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"os"
@@ -76,6 +77,26 @@ func (m *manager) registerSessionLocked(id string, reg regEntry) error {
 		m.openWorkspaces[key] = updated.UTC()
 	}
 	return nil
+}
+
+func (m *manager) advanceWorkspaceActivityLocked(id string, activity time.Time) {
+	cwd := m.registry[id].Cwd
+	if activity.IsZero() || cwd == "" {
+		return
+	}
+	home, _ := os.UserHomeDir()
+	key, err := normalizeWorkspaceKey(cwd, home)
+	if err != nil {
+		log.Printf("更新会话 %s 的工作区活动时间: %v", id, err)
+		return
+	}
+	if updated, open := m.openWorkspaces[key]; !open || key == tempWorkspaceKey || !activity.After(updated) {
+		return
+	}
+	m.openWorkspaces[key] = activity
+	if err := m.store.advanceWorkspaceActivity(key, activity); err != nil {
+		log.Printf("更新工作区 %q (%s) 的活动时间: %v", key, m.store.path, err)
+	}
 }
 
 type openWorkspace struct {

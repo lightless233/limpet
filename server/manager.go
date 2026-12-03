@@ -27,6 +27,8 @@ import (
 // uuidRe 稳定 ID：8 字节随机 hex。
 var uuidRe = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
+const lastActiveLayout = "2006-01-02T15:04:05.000Z"
+
 // errDuplicate 表示与活会话重名（HTTP 409）。
 var (
 	errDuplicate = errors.New("同名会话已存在")
@@ -45,6 +47,7 @@ type workerHandle struct {
 	uuid       string
 	name       string
 	createdAt  time.Time
+	lastActive time.Time // guarded by manager.mu
 	socketPath string
 	logPath    string
 	attached   bool
@@ -285,6 +288,7 @@ func (m *manager) discover(id, name string, recovering bool) (*workerHandle, err
 	}
 	if h := m.sessions[id]; h != nil {
 		if err == nil {
+			h.advanceActivityLocked(ack.LastActive)
 			m.applyStatus(h, ack.statusSnapshot)
 		}
 		return h, nil
@@ -330,6 +334,7 @@ func (m *manager) discover(id, name string, recovering bool) (*workerHandle, err
 	}
 	m.sessions[id] = h
 	if err == nil {
+		h.advanceActivityLocked(ack.LastActive)
 		m.applyStatus(h, ack.statusSnapshot)
 	}
 	return h, nil
@@ -484,6 +489,7 @@ func (m *manager) create(name string, config *webLaunchConfig, autoName bool) (*
 	m.sessions[id] = h
 	delete(m.pendingIDs, id)
 	delete(m.pendingWorkspaces, id)
+	h.advanceActivityLocked(readyAck.LastActive)
 	m.applyStatus(h, readyAck.statusSnapshot)
 	m.mu.Unlock()
 	m.reconcileWorker(h)
@@ -598,8 +604,17 @@ func (m *manager) markEnded(id string, h *workerHandle) bool {
 	delete(m.sessions, id)
 	m.registryEndLocked(id)
 	m.trackDrainingLocked(id, h.socketPath)
+	m.advanceWorkspaceActivityLocked(id, h.lastActive)
 	m.broadcastEvent(sessionEvent{Type: "session_ended", ID: id})
 	return true
+}
+
+func (h *workerHandle) advanceActivityLocked(ms int64) {
+	if ms > 0 {
+		if activity := time.UnixMilli(ms).UTC(); activity.After(h.lastActive) {
+			h.lastActive = activity
+		}
+	}
 }
 
 func (m *manager) trackDrainingLocked(id, path string) {
@@ -707,6 +722,7 @@ func (m *manager) reconcileWorker(h *workerHandle) {
 				}
 			}
 			h.attached = ack.Busy
+			h.advanceActivityLocked(ack.LastActive)
 			m.applyStatus(h, ack.statusSnapshot)
 		}
 		m.mu.Unlock()
@@ -738,12 +754,13 @@ func (m *manager) reconcileWorkersContext(ctx context.Context) {
 }
 
 type listedSession struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Created  string `json:"created"`
-	Attached bool   `json:"attached"`
-	Cwd      string `json:"cwd,omitempty"`
-	Cmd      string `json:"cmd,omitempty"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Created    string `json:"created"`
+	LastActive string `json:"lastActive,omitempty"`
+	Attached   bool   `json:"attached"`
+	Cwd        string `json:"cwd,omitempty"`
+	Cmd        string `json:"cmd,omitempty"`
 	statusSnapshot
 }
 
@@ -755,6 +772,9 @@ func (m *manager) list() []map[string]any {
 	for _, item := range items {
 		row := map[string]any{
 			"id": item.ID, "name": item.Name, "created": item.Created, "attached": item.Attached,
+		}
+		if item.LastActive != "" {
+			row["lastActive"] = item.LastActive
 		}
 		if item.Cwd != "" {
 			row["cwd"] = displayCwd(filepath.Clean(item.Cwd), home)
@@ -860,9 +880,14 @@ func (m *manager) listSessions() []listedSession {
 			continue
 		}
 		reg := m.registry[state.uuid]
+		var lastActive string
+		if !h.lastActive.IsZero() {
+			lastActive = h.lastActive.Format(lastActiveLayout)
+		}
 		out = append(out, listedSession{
 			ID: state.uuid, Name: h.name, Attached: h.attached,
 			Created: state.createdAt.Format(time.RFC3339), Cwd: reg.Cwd, Cmd: reg.Cmd,
+			LastActive:     lastActive,
 			statusSnapshot: h.statusSnapshot,
 		})
 		m.mu.Unlock()

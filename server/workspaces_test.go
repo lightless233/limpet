@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func workspaceRequest(t *testing.T, m *manager, body string, wantStatus int) workspaceCloseResult {
@@ -24,6 +25,42 @@ func workspaceRequest(t *testing.T, m *manager, body string, wantStatus int) wor
 		t.Fatal(err)
 	}
 	return result
+}
+
+func TestWorkspaceFinalActivityAfterEarlyEnd(t *testing.T) {
+	m := testManager(t)
+	home := filepath.Dir(m.workersDir)
+	t.Setenv("HOME", home)
+	id := newID()
+	key := "~/project"
+	initial := time.UnixMilli(1780000000123).UTC()
+	final := initial.Add(127 * time.Millisecond)
+	m.mu.Lock()
+	if err := m.registerSessionLocked(id, regEntry{Name: "test", Cwd: filepath.Join(home, "project"), CreatedAt: initial}); err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	h := &workerHandle{uuid: id, lastActive: initial, socketPath: filepath.Join(m.workersDir, id+".sock")}
+	m.sessions[id] = h
+	m.markEnded(id, h)
+	m.mu.Unlock()
+
+	ended := controlRequest{Op: "ended", UUID: id, LastActive: final.UnixMilli()}
+	if r := testControl(t, m, ended); r.Error != "" {
+		t.Fatal(r.Error)
+	}
+	var nanos int64
+	if err := m.store.db.QueryRow("SELECT updated_at FROM open_workspaces WHERE workspace_key=?", key).Scan(&nanos); err != nil || nanos != final.UnixNano() {
+		t.Fatalf("收尾更新 = %d, %v; want %d", nanos, err, final.UnixNano())
+	}
+	workspaceRequest(t, m, `{"key":"~/project"}`, 200)
+	if r := testControl(t, m, ended); r.Error != "" {
+		t.Fatal(r.Error)
+	}
+	onDisk, err := m.store.loadOpenWorkspaces()
+	if err != nil || len(onDisk) != 0 || len(m.openWorkspaces) != 0 {
+		t.Fatalf("已关闭工作区被补报复活: SQLite=%v, cache=%v, err=%v", onDisk, m.openWorkspaces, err)
+	}
 }
 
 func TestWorkspaceMigrationAndColdRecovery(t *testing.T) {

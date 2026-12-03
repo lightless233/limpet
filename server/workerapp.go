@@ -277,6 +277,7 @@ func (w *workerHost) handleConn(fc *frameConn) {
 			}
 			ack.Busy = s.attached()
 			ack.CreatedAt = s.createdAt.UnixMilli()
+			ack.LastActive = s.lastActive.Load()
 			if w.config != nil {
 				ack.Name, ack.Cwd = w.config.Name, w.config.Cwd
 				ack.Cmd = w.cmd
@@ -730,7 +731,8 @@ func (s *session) writeViewerInput(v *viewer, payload []byte) bool {
 	if v.closed.Load() || s.ending.Load() {
 		return false
 	}
-	if !isTerminalReportOnly(payload) {
+	userInput := !isTerminalReportOnly(payload)
+	if userInput {
 		if !v.locked {
 			if s.cli {
 				s.owner = v
@@ -748,6 +750,9 @@ func (s *session) writeViewerInput(v *viewer, payload []byte) bool {
 			log.Printf("会话 %s 写入 PTY 失败: %v", s.id, err)
 		}
 		return false
+	}
+	if userInput {
+		s.touchActivity()
 	}
 	return true
 }

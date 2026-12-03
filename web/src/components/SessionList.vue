@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, toRaw, useId, useTemplateRef, watch } from 'vue'
-import { groupSessions, TEMP_WORKSPACE_KEY, workspaceKey, type SessionItem, type SessionOrder, type WorkspaceGroup, type useSessions } from '../sessions'
+import { formatRelativeTime, groupSessions, parseValidTime, TEMP_WORKSPACE_KEY, workspaceKey, type SessionItem, type SessionOrder, type WorkspaceGroup, type useSessions } from '../sessions'
 import { visibleStatus } from '../attention'
 import { aggregateSidebarStatus, sessionMonogram } from '../sidebar-layout'
 import { resolvedTheme, toggleTheme } from '../theme'
@@ -20,15 +20,37 @@ const closingWorkspaces = ref(new Set<string>())
 const closeError = ref('')
 const createError = ref('')
 const creating = ref(new Set<string>())
-const workspaces = computed(() => groupSessions(sessions.value, order.value, {
-  includeEmptyTemp: true, openWorkspaces: openWorkspaces.value,
+const sortedWorkspaces = computed(() => groupSessions(sessions.value, order.value, {
+  includeEmptyTemp: true, includeEmptyWorkspaces: true, openWorkspaces: openWorkspaces.value,
 }))
-const railWorkspaces = computed(() => groupSessions(sessions.value, order.value))
+const railWorkspaces = computed(() => groupSessions(sessions.value, order.value, { openWorkspaces: openWorkspaces.value }))
+const dragOrder = shallowRef<SessionOrder>()
+const workspaces = computed(() => {
+  const groups = sortedWorkspaces.value
+  const frozen = dragOrder.value
+  if (!frozen) return groups
+  const ordinary = keepDragOrder(groups.filter((group) => group.key !== TEMP_WORKSPACE_KEY), frozen.workspaces, (group) => group.key)
+  const temp = groups.find((group) => group.key === TEMP_WORKSPACE_KEY)
+  if (temp) ordinary.push(temp)
+  return ordinary.map((group) => ({
+    ...group, items: keepDragOrder(group.items, frozen.sessions[group.key] ?? [], (item) => item.id),
+  }))
+})
 const sidebar = useTemplateRef<HTMLElement>('sidebar')
 const createButton = useTemplateRef<HTMLButtonElement>('createButton')
 const expandSidebar = useTemplateRef<HTMLButtonElement>('expandSidebar')
 const collapseSidebar = useTemplateRef<HTMLButtonElement>('collapseSidebar')
 const themeToggleLabel = computed(() => resolvedTheme.value === 'dark' ? '切换浅色模式' : '切换深色模式')
+const nowMs = ref(Date.now())
+let clockTimer: number | undefined
+
+function syncClock() {
+  window.clearInterval(clockTimer)
+  clockTimer = undefined
+  if (document.visibilityState !== 'visible') return
+  nowMs.value = Date.now()
+  clockTimer = window.setInterval(() => { nowMs.value = Date.now() }, 30_000)
+}
 
 function rowStatus(session: SessionItem) {
   return visibleStatus(session.status, unread.value.has(session.id) || completions.has(session.id))
@@ -94,6 +116,19 @@ let dragClickPointer: number | undefined
 const fineHoverPointer = window.matchMedia('(hover: hover) and (pointer: fine)')
 const coarsePointer = matchMedia('(pointer: coarse)')
 
+function keepDragOrder<T>(items: T[], keys: string[], keyFor: (item: T) => string): T[] {
+  const remaining = new Map(items.map((item) => [keyFor(item), item]))
+  const sorted: T[] = []
+  for (const key of keys) {
+    const item = remaining.get(key)
+    if (item !== undefined) {
+      sorted.push(item)
+      remaining.delete(key)
+    }
+  }
+  return sorted.concat([...remaining.values()])
+}
+
 function clearDragClick(e: PointerEvent) {
   if (e.isTrusted) dragClickPointer = undefined
 }
@@ -140,6 +175,11 @@ function startDrag(e: PointerEvent, target: { kind: 'session'; groupKey: string;
     if (!visual.active) {
       if (Math.abs(ev.clientY - e.clientY) < 6) return
       visual.active = true
+      const groups = sortedWorkspaces.value
+      dragOrder.value = {
+        workspaces: groups.map((group) => group.key),
+        sessions: Object.fromEntries(groups.map((group) => [group.key, group.items.map((item) => item.id)])),
+      }
       dragClickPointer = e.pointerId
       row.setPointerCapture(e.pointerId)
       window.addEventListener('keydown', onDragKeydown, true)
@@ -157,11 +197,15 @@ function startDrag(e: PointerEvent, target: { kind: 'session'; groupKey: string;
     if (row.hasPointerCapture(e.pointerId)) row.releasePointerCapture(e.pointerId)
     dragCleanup = null
     drag.value = null
+    dragOrder.value = undefined
   }
   const onUp = (ev: PointerEvent) => {
     if (ev.pointerId !== e.pointerId) return
-    cleanup()
-    if (visual.active && visual.index >= 0 && dragSourceValid(visual)) commitDrag(visual, visual.index)
+    try {
+      if (visual.active && visual.index >= 0 && dragSourceValid(visual)) commitDrag(visual, visual.index)
+    } finally {
+      cleanup()
+    }
   }
   const onCancel = (ev: PointerEvent) => { if (ev.pointerId === e.pointerId) cleanup() }
   const onLost = (ev: PointerEvent) => { if (ev.target === row) onCancel(ev) }
@@ -416,6 +460,8 @@ watch(() => {
 
 let sidebarObserver: ResizeObserver
 onMounted(() => {
+  document.addEventListener('visibilitychange', syncClock)
+  syncClock()
   let width = sidebar.value!.getBoundingClientRect().width
   sidebarObserver = new ResizeObserver(() => {
     const next = sidebar.value!.getBoundingClientRect().width
@@ -429,6 +475,8 @@ onMounted(() => {
   window.addEventListener('click', suppressDragClick, true)
 })
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', syncClock)
+  window.clearInterval(clockTimer)
   sidebarObserver.disconnect()
   closeActionMenu(false)
   dragCleanup?.()
@@ -476,6 +524,12 @@ const railTipId = useId()
 type Tip = { kind: 'workspace'; group: WorkspaceGroup } |
   { kind: 'session'; group: WorkspaceGroup; session: SessionItem }
 const tip = ref<Tip>()
+const liveTipSession = computed(() => {
+  const current = tip.value
+  if (current?.kind === 'session') {
+    return sessions.value.find((session) => session.id === current.session.id) ?? current.session
+  }
+})
 let tipRequest: { target: HTMLElement; content: Tip } | undefined
 let showTipTimer = 0
 let hideTipTimer = 0
@@ -988,7 +1042,9 @@ async function closeSession(id: string) {
 }
 
 function fmtTime(iso: string) {
-  const d = new Date(iso)
+  const timestamp = parseValidTime(iso)
+  if (timestamp === undefined) return '—'
+  const d = new Date(timestamp)
   const now = new Date()
   const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
   return d.toDateString() === now.toDateString()
@@ -1179,7 +1235,9 @@ function fmtTime(iso: string) {
               </span>
               <span class="session-meta flex min-w-0 items-center gap-1.5 pl-3.5">
                 <span v-if="s.harness || s.cmd" :data-command="s.harness || s.cmd" class="command-badge min-w-0 max-w-[6rem] truncate font-medium [font-family:var(--limpet-mono)]">{{ s.harness || s.cmd }}</span>
-                <time :datetime="s.created" class="shrink-0">{{ fmtTime(s.created) }}</time>
+                <time v-if="parseValidTime(s.lastActive) !== undefined" :datetime="s.lastActive" class="session-activity shrink-0"
+                  :title="`最近活动：${new Date(s.lastActive!).toLocaleString()}`">{{ formatRelativeTime(s.lastActive!, nowMs) }}</time>
+                <time v-else :datetime="s.created" class="shrink-0">{{ fmtTime(s.created) }}</time>
               </span>
             </button>
             <button type="button" class="icon-btn-inline row-action-trigger session-menu-trigger"
@@ -1359,7 +1417,18 @@ function fmtTime(iso: string) {
           <dt>命令 / Harness</dt>
           <dd><bdi>{{ action.snapshot.harness || action.snapshot.cmd || '—' }}</bdi></dd>
           <dt>创建时间</dt>
-          <dd><time :datetime="action.snapshot.created">{{ new Date(action.snapshot.created).toLocaleString() }}</time></dd>
+          <dd>
+            <time v-if="parseValidTime(action.snapshot.created) !== undefined"
+              :datetime="action.snapshot.created">{{ new Date(action.snapshot.created).toLocaleString() }}</time>
+            <template v-else>—</template>
+          </dd>
+          <dt>最近活动</dt>
+          <dd>
+            <time v-if="parseValidTime(action.snapshot.lastActive) !== undefined" :datetime="action.snapshot.lastActive">
+              {{ formatRelativeTime(action.snapshot.lastActive!, nowMs) }}（{{ new Date(action.snapshot.lastActive!).toLocaleString() }}）
+            </time>
+            <template v-else>—</template>
+          </dd>
           <dt>会话 ID</dt>
           <dd class="flex min-w-0 items-start gap-1">
             <bdi dir="ltr" class="min-w-0 flex-1 py-1.5 [font-family:var(--limpet-mono)]">{{ action.id }}</bdi>
@@ -1423,15 +1492,17 @@ function fmtTime(iso: string) {
 
     <div :id="railTipId" ref="railTip" popover="hint" role="tooltip" class="rail-tooltip"
       @pointerenter="cancelHideTip" @pointerleave="scheduleHideTip" @toggle="onTipToggle">
-      <template v-if="tip?.kind === 'session'">
-        <bdi class="block font-medium">{{ tip.session.name }}</bdi>
+      <template v-if="tip?.kind === 'session' && liveTipSession">
+        <bdi class="block font-medium">{{ liveTipSession.name }}</bdi>
         <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[var(--limpet-muted)]">
-          <SessionStatus v-if="tip.session.status && rowStatus(tip.session)" :status="tip.session.status" :compact="true" />
-          <span v-else>{{ railSessionStatus(tip.session) }}</span>
+          <SessionStatus v-if="liveTipSession.status && rowStatus(liveTipSession)" :status="liveTipSession.status" :compact="true" />
+          <span v-else>{{ railSessionStatus(liveTipSession) }}</span>
           <bdi>{{ tip.group.title }}</bdi>
-          <span v-if="tip.session.harness || tip.session.cmd" :data-command="tip.session.harness || tip.session.cmd"
-            class="command-badge [font-family:var(--limpet-mono)]">{{ tip.session.harness || tip.session.cmd }}</span>
-          <time :datetime="tip.session.created">{{ fmtTime(tip.session.created) }}</time>
+          <span v-if="liveTipSession.harness || liveTipSession.cmd" :data-command="liveTipSession.harness || liveTipSession.cmd"
+            class="command-badge [font-family:var(--limpet-mono)]">{{ liveTipSession.harness || liveTipSession.cmd }}</span>
+          <time v-if="parseValidTime(liveTipSession.lastActive) !== undefined" :datetime="liveTipSession.lastActive"
+            :title="`最近活动：${new Date(liveTipSession.lastActive!).toLocaleString()}`">{{ formatRelativeTime(liveTipSession.lastActive!, nowMs) }}</time>
+          <time v-else :datetime="liveTipSession.created">{{ fmtTime(liveTipSession.created) }}</time>
         </div>
       </template>
       <template v-else-if="tip?.kind === 'workspace'">
@@ -1642,6 +1713,10 @@ function fmtTime(iso: string) {
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+    .session-meta .session-activity {
+      max-inline-size: 100%;
+      flex-shrink: 0;
     }
   }
 }

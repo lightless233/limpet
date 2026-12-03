@@ -199,7 +199,11 @@ func cliSessions(base string) ([]listedSession, error) {
 		if reg.Cmd == "" {
 			reg.Cmd = ack.Cmd
 		}
-		items = append(items, listedSession{ID: id, Name: name, Attached: ack.Busy, Created: created, Cwd: reg.Cwd, Cmd: reg.Cmd})
+		item := listedSession{ID: id, Name: name, Attached: ack.Busy, Created: created, Cwd: reg.Cwd, Cmd: reg.Cmd}
+		if ack.LastActive > 0 {
+			item.LastActive = time.UnixMilli(ack.LastActive).UTC().Format(lastActiveLayout)
+		}
+		items = append(items, item)
 	}
 	return items, nil
 }

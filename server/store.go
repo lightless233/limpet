@@ -591,6 +591,15 @@ func (s *store) registerSession(id string, reg regEntry, writeSession bool, key 
 	return tx.Commit()
 }
 
+func (s *store) advanceWorkspaceActivity(key string, activity time.Time) error {
+	nanos, err := timeNanos(activity)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec("UPDATE open_workspaces SET updated_at = max(updated_at, ?) WHERE workspace_key = ?", nanos, key)
+	return err
+}
+
 func (s *store) removeWorkspace(key string) error {
 	tx, err := s.db.Begin()
 	if err != nil {

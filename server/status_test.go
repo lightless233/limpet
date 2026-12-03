@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -187,7 +188,7 @@ func TestStatusQueue(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer ptyFile.Close()
-		s.start(ptyFile, 0, "", "", "")
+		s.start(ptyFile, 0, "", "", "", new(atomic.Int64))
 		defer s.finish()
 		waitStatus(t, s, func(snapshot statusSnapshot) bool { return snapshot.StatusSeq == 2 && snapshot.Status == nil })
 		s.enqueue(statusEvent{report: statusReport(done, "recover")})

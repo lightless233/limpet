@@ -170,6 +170,10 @@ func TestHTTPListMetadata(t *testing.T) {
 	if kind, _, err := fc.readFrame(); err != nil || kind != ftReady {
 		t.Fatalf("start 后首帧 = %v, %v", kind, err)
 	}
+	oldID := newID()
+	testProbeSocket(t, m, oldID, func(req handshakeReq) handshakeAck {
+		return handshakeAck{UUID: oldID, Op: req.Op, OK: true, Name: "old"}
+	})
 	srv := httptest.NewServer(m.handler())
 	defer srv.Close()
 	res, err := srv.Client().Get(srv.URL + "/api/term")
@@ -182,7 +186,7 @@ func TestHTTPListMetadata(t *testing.T) {
 		t.Fatalf("HTTP 列表泄露启动元数据或请求失败，HTTP %d: %s, %v", res.StatusCode, body, err)
 	}
 	var rows []map[string]any
-	if err := json.Unmarshal(body, &rows); err != nil || len(rows) != 2 {
+	if err := json.Unmarshal(body, &rows); err != nil || len(rows) != 3 {
 		t.Fatalf("HTTP 列表 = %s, %v", body, err)
 	}
 	for _, row := range rows {
@@ -192,8 +196,17 @@ func TestHTTPListMetadata(t *testing.T) {
 			want["name"], want["attached"], want["cmd"], want["cwd"] = "cli", true, "sh", "~/workspace"
 		case web.uuid:
 			want["name"], want["attached"], want["cmd"], want["cwd"] = "web", false, "sh", "~"
+		case oldID:
+			want["name"], want["attached"] = "old", false
 		default:
 			t.Fatalf("意外会话 %v", row)
+		}
+		if row["id"] != oldID {
+			value, _ := row["lastActive"].(string)
+			if _, err := time.Parse(lastActiveLayout, value); err != nil {
+				t.Errorf("lastActive 应为三位毫秒的 UTC 时间: %q (%v)", value, err)
+			}
+			want["lastActive"] = value
 		}
 		if _, err := time.Parse(time.RFC3339, row["created"].(string)); err != nil || !reflect.DeepEqual(row, want) {
 			t.Errorf("HTTP 列表项 = %v，期望 %v", row, want)

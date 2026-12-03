@@ -77,9 +77,10 @@ type sessionPaths struct {
 
 // session 是 worker 进程的全部状态：PTY、双网格、录制与 viewer 集合。
 type session struct {
-	id        string
-	createdAt time.Time
-	cli       bool
+	id         string
+	createdAt  time.Time
+	lastActive atomic.Int64
+	cli        bool
 
 	cmd  *exec.Cmd
 	ptmx *os.File
@@ -142,6 +143,7 @@ func startSession(paths sessionPaths, id string, config *workerConfig, first *vi
 		viewers:       make(map[*viewer]struct{}), done: make(chan struct{}),
 		stop: make(chan struct{}),
 	}
+	s.lastActive.Store(s.createdAt.UnixMilli())
 	if first != nil {
 		s.viewers[first] = struct{}{}
 		s.viewerWG.Add(1)
@@ -205,13 +207,22 @@ func startSession(paths sessionPaths, id string, config *workerConfig, first *vi
 	if config != nil && config.webCommand != "" {
 		command = config.webCommand
 	}
-	s.status.start(ptmx, cmd.Process.Pid, command, paths.socketDir, id)
+	s.status.start(ptmx, cmd.Process.Pid, command, paths.socketDir, id, &s.lastActive)
 	// 录制在 PTY 启动成功后才建立：检查点按稳态快照调度落盘，退出前由 finish
 	// 调 close() 完成最终落盘。
 	s.rec = newRecording(id, paths.histDir, defaultSnapshotSchedule, s.captureSnapshot)
 	go s.writeQueryReplies()
 	go s.run()
 	return s, nil
+}
+
+func (s *session) touchActivity() {
+	now := time.Now().UnixMilli()
+	for previous := s.lastActive.Load(); now > previous; previous = s.lastActive.Load() {
+		if s.lastActive.CompareAndSwap(previous, now) {
+			return
+		}
+	}
 }
 
 // syncScrollback serializes the disk check and update with CLI startup and live RPCs.
@@ -412,9 +423,10 @@ func (s *session) handleOutput(batch []byte) {
 	// （验收 15 实测抓到过：5 行重复）。
 	s.gridMu.Lock()
 	defer s.gridMu.Unlock()
-	if s.grid == nil || s.gridFrozen {
+	if len(batch) == 0 || s.grid == nil || s.gridFrozen {
 		return
 	}
+	s.touchActivity()
 	if s.status != nil {
 		s.status.noteActivity()
 	}
@@ -689,6 +701,9 @@ func (s *session) run() {
 	_ = s.ptmx.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 	<-outputDone
 	_ = s.ptmx.Close()
+	// Wait for a successful in-flight input write to record its activity before ended.
+	s.inputMu.Lock()
+	s.inputMu.Unlock()
 	s.finish(exitMsg{Reason: reason, ExitCode: code})
 }
 
