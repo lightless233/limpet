@@ -1,7 +1,7 @@
 # Spec 023：OSC 52 远端终端剪贴板写入与统一会话信号
 
 - 日期：2026-12-03
-- 状态：已修订（待静态工程复审）
+- 状态：已实施并上线验收通过（`b9fdf4b`）
 - 关联与范围：
   - **前后端轻量联动**（`server/proto.go`、`server/session.go`、`server/workerapp.go`、`server/bridge.go`、`web/src/osc52.ts`、`web/src/components/TerminalView.vue`、`web/src/style.css` 及对应单测）；
   - **最小协议增量、零 SQLite schema 变更**：仅在 worker ↔ server ↔ WebSocket 链路新增一条 `ftLive` / `{"type":"live"}` 实时流起始边界帧（不改 HTTP `/api/term` 字段、不改 SQLite `PRAGMA user_version = 2`、不改 `libghostty-vt` 快照录制格式）；
