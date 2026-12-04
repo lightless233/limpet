@@ -2,7 +2,7 @@
 import {
   ArrowDownToLine, ArrowLeft, Check, ChevronDown, ChevronRight, CircleAlert,
   ClipboardPaste, Copy, CornerDownLeft, Ellipsis, Folder, FolderOpen, FolderPlus, GripVertical,
-  Info, LoaderCircle, Lock, LockOpen, MessageSquareText, Minus, Moon,
+  Info, LoaderCircle, MessageSquareText, Minus, Moon, MoveHorizontal,
   PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Sun, Terminal, X,
 } from '@lucide/vue'
 
@@ -17,8 +17,7 @@ const icons = {
   back: ArrowLeft,
   down: ChevronDown,
   right: ChevronRight,
-  lock: Lock,
-  lockOpen: LockOpen,
+  fullWidth: MoveHorizontal,
   more: Ellipsis,
   minus: Minus,
   bottom: ArrowDownToLine,

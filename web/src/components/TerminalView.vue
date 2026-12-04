@@ -64,6 +64,10 @@ import {
   queueClipboardCandidate, registerClipboardOsc, writeClipboard,
 } from '../osc52'
 import { resolvedTheme, setThemeMode, themeMode, type ResolvedTheme, type ThemeMode } from '../theme'
+import {
+  FULL_WIDTH_KEY, canExpandWidth, legacyWidthIsWidest, reconcileWidth, terminalViewport, widthLaunch,
+  type LaunchMode, type WidthPreference,
+} from '../full-width'
 import AppIcon from './AppIcon.vue'
 import SessionStatus from './SessionStatus.vue'
 
@@ -99,6 +103,7 @@ const WRITE_HIGH_WATERMARK = 16 * 1024 * 1024
 const OPEN_OVERLAY = 'dialog[open], [popover]:not([role="tooltip"]):popover-open'
 const LOCK_WIDTH = '{"type":"resize","cols":0,"rows":0}'
 const RESTORE_WIDTH = '{"type":"resize","cols":0,"rows":0,"restore":true}'
+const WIDEST_FEEDBACK = '当前已是最宽终端'
 const SHIFT_ENTER = '\x1b[13;2u'
 
 const idPrefix = useId()
@@ -142,6 +147,9 @@ const scrollbackFeedback = ref('')
 // reconnecting 包含退避等待。ended / authExpired 是终态，不再重连。
 const status = ref<TerminalStatus>('connecting')
 type Dimensions = { cols: number; rows: number }
+type WidthStatus = 'enabled' | 'already_widest' | 'exited'
+type WidthRequest = { ui: boolean } & ({ kind: 'open' | 'enable' } | { kind: 'expand'; borderWidth: number })
+type WidthLaunchOptions = { persistOnConfirm?: boolean; legacyRestore?: boolean; notifyWidest?: boolean }
 type Delivery = Uint8Array | Dimensions | 'fit' | { clipboardEpoch: number }
 type WebglRenderer = { addon: WebglAddon; gl: WebGL2RenderingContext; listeners: AbortController; contextLost: boolean }
 type Connection = {
@@ -153,7 +161,16 @@ type Connection = {
   live: boolean
   receivedClipboardEpoch: number
   parsedClipboardEpoch: number
-  lockRequested: boolean
+  launchMode: LaunchMode
+  widthOptions: WidthLaunchOptions
+  preferenceSnapshot: WidthPreference
+  remoteSize?: Dimensions
+  fullWidthProtocol: boolean
+  mountedLocked: boolean
+  serverLocked: boolean
+  widthRequest?: WidthRequest
+  widthBaseline: number
+  immediateSent: boolean
   queue: Delivery[]
   writingBytes: number
   scrollback: number
@@ -181,8 +198,8 @@ type Connection = {
 }
 const encoder = new TextEncoder()
 let connection: Connection | undefined
-const supportsLockWidth = ref<boolean | null>(null)
-const lockedWidth = ref(false)
+const supportsFullWidth = ref<boolean | null>(null)
+const fullWidthActive = ref(false)
 const coarsePointer = matchMedia('(pointer: coarse)')
 const finePointerAvailable = matchMedia('(any-pointer: fine)')
 const defaultFontSize = () => matchMedia('(min-width: 768px)').matches ? 13 : 11
@@ -308,18 +325,22 @@ function closeTerminalSocket({ socket }: Connection) {
   socket.close()
 }
 
-async function connect(restoreWidth = false) {
+function widthPreference(): WidthPreference {
+  const preference = localStorage.getItem(FULL_WIDTH_KEY)
+  return preference === 'true' || preference === 'false' ? preference : null
+}
+
+async function connect(launchMode: LaunchMode = 'auto', widthOptions: WidthLaunchOptions = {}) {
   if (unmounted || !props.active || props.ended) return
   if (props.authExpired) {
     if (!connection) status.value = 'authExpired'
     return
   }
-  const lockRequested = localStorage.getItem('limpet.lock-width') === 'true'
   disposeConnection()
   status.value = gen === 1 ? 'connecting' : 'reconnecting'
   fatalError.value = ''
-  supportsLockWidth.value = null
-  lockedWidth.value = false
+  supportsFullWidth.value = null
+  fullWidthActive.value = false
 
   const attempt = gen
   const latestScrollback = await props.loadScrollback()
@@ -339,7 +360,9 @@ async function connect(restoreWidth = false) {
   }
   const current: Connection = {
     generation: gen, socket, queue: [], draining: false, resizing: false, fit: new FitAddon(), fitFrame: 0,
-    fitQueued: false, pendingFit: false, reportedSize: null, startedAt, lastMsgAt: startedAt, ready: false, lockRequested,
+    fitQueued: false, pendingFit: false, reportedSize: null, startedAt, lastMsgAt: startedAt, ready: false,
+    launchMode, widthOptions, preferenceSnapshot: widthPreference(), fullWidthProtocol: false,
+    mountedLocked: false, serverLocked: false, widthBaseline: 0, immediateSent: false,
     writingBytes: 0, scrollback: latestScrollback,
     live: false, receivedClipboardEpoch: 0, parsedClipboardEpoch: 0,
     webglRecovery: new WebglRecovery(),
@@ -348,7 +371,9 @@ async function connect(restoreWidth = false) {
   socket.binaryType = 'arraybuffer'
   socket.onopen = () => {
     if (connection !== current) return
-    if (current.lockRequested) socket.send(restoreWidth ? RESTORE_WIDTH : LOCK_WIDTH)
+    if (current.launchMode === 'locked') {
+      socket.send(current.widthOptions.legacyRestore ? RESTORE_WIDTH : LOCK_WIDTH)
+    }
   }
   socket.onmessage = (e) => {
     if (connection !== current) return
@@ -358,7 +383,7 @@ async function connect(restoreWidth = false) {
       deliver(current, new Uint8Array(e.data as ArrayBuffer))
       return
     }
-    let ctl: { type: string } & Dimensions
+    let ctl: { type: string; fullWidth?: boolean; status?: WidthStatus } & Dimensions
     try {
       ctl = JSON.parse(e.data)
     } catch {
@@ -367,13 +392,21 @@ async function connect(restoreWidth = false) {
     if (ctl?.type === 'ready' && !current.ready) {
       if (checkLiveness()) return
       current.ready = true
-      openTerminal(current, parseDimensions(ctl))
+      current.remoteSize = parseDimensions(ctl)
+      current.fullWidthProtocol = ctl.fullWidth === true
+      openTerminal(current, current.remoteSize)
     } else if (ctl?.type === 'live' && current.ready && !current.live) {
       current.live = true
       syncClipboardEpoch(current)
-    } else if (ctl?.type === 'size' && lockedWidth.value) {
+    } else if (ctl?.type === 'size') {
       const size = parseDimensions(ctl)
-      if (size) deliver(current, size)
+      if (size) {
+        current.remoteSize = size
+        if (current.mountedLocked) deliver(current, size)
+      }
+    } else if (ctl?.type === 'fullWidth' &&
+        (ctl.status === 'enabled' || ctl.status === 'already_widest' || ctl.status === 'exited')) {
+      settleWidth(current, ctl.status)
     } else if (ctl?.type === 'ping' && socket.readyState === WebSocket.OPEN) {
       socket.send('{"type":"pong"}')
     }
@@ -593,6 +626,60 @@ function frameContentHeight(frame: HTMLElement) {
   return frame.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
 }
 
+function measureTerminalViewport(current: Connection, terminal: Terminal) {
+  const frame = terminalFrame.value!
+  const style = getComputedStyle(frame)
+  const screen = current.screen!.getBoundingClientRect()
+  const scrollbar = terminal.element?.querySelector('.xterm-scrollable-element > .scrollbar.vertical')
+  const netWidth = frame.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) -
+    (scrollbar?.getBoundingClientRect().width ?? 0)
+  return terminalViewport(netWidth, frameContentHeight(frame), screen.width / terminal.cols, screen.height / terminal.rows)
+}
+
+function requestFullWidth(current: Connection, size: Dimensions, kind: 'open' | 'enable') {
+  current.widthRequest = { kind, ui: props.active }
+  current.socket.send(JSON.stringify({
+    type: 'resize', cols: 0, rows: 0, fullWidth: true, fitCols: size.cols, fitRows: size.rows,
+  }))
+}
+
+function settleWidth(current: Connection, status: WidthStatus) {
+  const request = current.widthRequest
+  if (!request) return
+  current.widthRequest = undefined
+  current.serverLocked = status === 'enabled'
+  if (request.kind === 'expand' && status === 'enabled') {
+    current.widthBaseline = request.borderWidth
+  }
+  if (!props.active) return
+  if (request.ui) {
+    if (request.kind === 'enable') {
+      if (status === 'enabled') void connect('locked', { persistOnConfirm: true })
+      else showFeedback(WIDEST_FEEDBACK, 1500)
+      return
+    }
+    if (status === 'already_widest' || status === 'exited') {
+      void connect('adaptive')
+      return
+    }
+  }
+  void reconcileActive()
+}
+
+function checkFullWidthExpansion(current: Connection, terminal: Terminal) {
+  if (!current.mountedLocked || !current.serverLocked || current.widthRequest || fitPaused() ||
+      current.socket.readyState !== WebSocket.OPEN) return
+  const borderWidth = terminalFrame.value!.getBoundingClientRect().width
+  const fit = measureTerminalViewport(current, terminal)
+  if (!fit || !canExpandWidth(borderWidth, current.widthBaseline, fit.cols, terminal.cols)) return
+  if (current.fullWidthProtocol) {
+    current.widthRequest = { kind: 'expand', ui: true, borderWidth }
+    current.socket.send(JSON.stringify({ type: 'resize', ...fit, expandOnly: true }))
+  } else {
+    void connect('adaptive')
+  }
+}
+
 function fitLayout(current: Connection, terminal: Terminal, initial = false) {
   if (!coarsePointer.matches) return fitTerminal(terminal, current.fit)
 
@@ -621,9 +708,11 @@ function fitTerminal(terminal: Terminal, fit: FitAddon, mobileSize?: Dimensions)
 }
 
 function reportResize(current: Connection, { cols, rows }: Dimensions) {
-  if (connection === current && !fitPaused() && !lockedWidth.value && current.socket.readyState === WebSocket.OPEN) {
-    if (current.reportedSize?.cols === cols && current.reportedSize.rows === rows) return
-    current.socket.send(JSON.stringify({ type: 'resize', cols, rows }))
+  if (connection === current && !fitPaused() && !current.mountedLocked && current.socket.readyState === WebSocket.OPEN) {
+    const immediate = current.launchMode === 'adaptiveImmediate' && current.fullWidthProtocol && !current.immediateSent
+    if (!immediate && current.reportedSize?.cols === cols && current.reportedSize.rows === rows) return
+    current.socket.send(JSON.stringify(immediate ? { type: 'resize', cols, rows, immediate } : { type: 'resize', cols, rows }))
+    if (immediate) current.immediateSent = true
     current.reportedSize = { cols, rows }
   }
 }
@@ -763,8 +852,7 @@ function attachWebgl(current: Connection, terminal: Terminal): boolean {
 function openTerminal(current: Connection, remoteSize?: Dimensions) {
   const host = terminalHost.value!
   reconnectDelay = 0
-  supportsLockWidth.value = remoteSize !== undefined
-  lockedWidth.value = current.lockRequested && remoteSize !== undefined
+  supportsFullWidth.value = remoteSize !== undefined
   const terminal = new Terminal({
     ...remoteSize,
     allowProposedApi: true,
@@ -789,6 +877,23 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
     terminal.loadAddon(new WebLinksAddon())
     terminal.open(host)
     current.screen = host.querySelector<HTMLElement>('.xterm-screen')!
+    const fit = measureTerminalViewport(current, terminal)
+    const width = widthLaunch(current.launchMode, current.fullWidthProtocol, current.preferenceSnapshot,
+      fit?.cols ?? 500, remoteSize?.cols, current.widthOptions.legacyRestore)
+    if (props.active && (width === 'fallback' || width === 'legacyLock')) {
+      if (width === 'legacyLock') void connect('locked')
+      else void connect('adaptive', { notifyWidest: current.widthOptions.persistOnConfirm })
+      return
+    }
+    current.mountedLocked = width === 'locked' || width === 'request'
+    fullWidthActive.value = current.mountedLocked
+    if (current.mountedLocked) current.widthBaseline = terminalFrame.value!.getBoundingClientRect().width
+    current.serverLocked = current.launchMode === 'locked' && remoteSize !== undefined
+    if (width === 'locked' && props.active && current.widthOptions.persistOnConfirm) {
+      localStorage.setItem(FULL_WIDTH_KEY, 'true')
+      current.preferenceSnapshot = 'true'
+    }
+    if (width === 'request' && fit) requestFullWidth(current, fit, 'open')
     const textarea = host.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')!
     const input = terminalIme(host, textarea, {
       coarsePointer,
@@ -824,13 +929,14 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
       // Clipboard API 不可用时，让浏览器的 copy 事件交给 xterm 处理。
       return false
     })
-    if (!lockedWidth.value) {
+    if (!current.mountedLocked) {
       // Older workers omit the grid size. Initialize the local grid before replay.
       if (!remoteSize) fitLayout(current, terminal, true)
       current.pendingFit = true
     }
     observeLayout(current, terminal, host, textarea)
     status.value = 'connected'
+    if (props.active && current.widthOptions.notifyWidest) showFeedback(WIDEST_FEEDBACK, 1500)
     drain(current)
   } catch (error) {
     void finishConnection({ error })
@@ -995,6 +1101,7 @@ function deactivate() {
   ctrlSticky.value = false
   resetRealtimeInput()
   const current = connection
+  if (current?.widthRequest) current.widthRequest.ui = false
   current?.touch?.cancel()
   current?.canvas?.clear()
   term.value?.clearSelection()
@@ -1023,18 +1130,12 @@ async function reconcileActive() {
       status.value === 'ended' || status.value === 'authExpired' || status.value === 'error') return
   if (checkLiveness()) return
   const targetScrollback = props.scrollback
-  const targetLockWidth = localStorage.getItem('limpet.lock-width') === 'true'
+  const preference = widthPreference()
   const savedFontSize = localStorage.getItem(fontSizeKey)
   fontSizeOverridden.value = savedFontSize !== null
   const targetFontSize = readStoredFontSize(savedFontSize, defaultFontSize())
   const current = connection
   const terminal = term.value
-  if (current && status.value === 'connected' &&
-      (current.scrollback !== targetScrollback ||
-        (supportsLockWidth.value && lockedWidth.value !== targetLockWidth))) {
-    void connect()
-    return
-  }
   if (fontSize.value !== targetFontSize) {
     applyFontSize(targetFontSize)
     if (current) current.pendingFit = true
@@ -1043,9 +1144,32 @@ async function reconcileActive() {
   if (!current || !terminal || status.value !== 'connected') return
   await nextTick()
   if (!props.active || props.ended || props.authExpired || connection !== current || status.value !== 'connected') return
+  if (current.widthRequest) return
+  if (supportsFullWidth.value) {
+    const fit = measureTerminalViewport(current, terminal)
+    if (fit) {
+      const mode = reconcileWidth(current.mountedLocked, current.serverLocked, current.preferenceSnapshot, preference, fit.cols)
+      if (mode) {
+        void connect(mode)
+        return
+      }
+      if (!current.fullWidthProtocol && current.launchMode === 'auto' && !current.mountedLocked &&
+          widthLaunch('auto', false, preference, fit.cols, current.remoteSize?.cols) === 'legacyLock') {
+        void connect('locked')
+        return
+      }
+      current.preferenceSnapshot = preference
+    }
+  }
+  if (current.scrollback !== targetScrollback) {
+    void connect(current.mountedLocked ? 'locked' : 'adaptive')
+    return
+  }
   reconcileWebgl(current, terminal)
-  if (lockedWidth.value) {
+  if (current.mountedLocked) {
     current.syncLockedLayout?.()
+    checkFullWidthExpansion(current, terminal)
+    if (connection !== current) return
   } else if (!fitPaused() && (current.pendingFit || current.reportedSize === null)) {
     scheduleFit(current, true)
   } else {
@@ -1070,14 +1194,16 @@ function fitPaused() {
 
 function flushPendingFit(immediate: boolean) {
   const current = connection
-  if (fitPaused() || !current?.pendingFit || lockedWidth.value || !term.value) return
-  scheduleFit(current, immediate)
+  const terminal = term.value
+  if (fitPaused() || !current || !terminal) return
+  if (current.mountedLocked) checkFullWidthExpansion(current, terminal)
+  else if (current.pendingFit) scheduleFit(current, immediate)
 }
 
 watch(() => props.sidebarResizing, () => flushPendingFit(true), { flush: 'post' })
 
 function scheduleFit(current: Connection, immediate = false) {
-  if (lockedWidth.value || !term.value) return
+  if (current.mountedLocked || !term.value) return
   if (fitPaused()) {
     current.pendingFit = true
     return
@@ -1111,7 +1237,7 @@ function scheduleFit(current: Connection, immediate = false) {
 
 function observeLayout(current: Connection, terminal: Terminal, host: HTMLElement, textarea: HTMLTextAreaElement) {
   const frame = terminalFrame.value!
-  const locked = lockedWidth.value
+  const locked = current.mountedLocked
   const screen = current.screen!
   const listeners = new AbortController()
   let following = true
@@ -1225,6 +1351,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     selection.refresh()
     if (locked) {
       syncLockedLayout()
+      checkFullWidthExpansion(current, terminal)
     } else if (coarsePointer.matches) {
       lastHeight = frame.clientHeight
       followOuter()
@@ -1266,14 +1393,27 @@ function scrollToBottom() {
   connection?.followOuter?.(true)
 }
 
-function toggleLockWidth() {
-  const socket = connection?.socket
-  if (!props.active || !supportsLockWidth.value || status.value !== 'connected' ||
-      socket?.readyState !== WebSocket.OPEN) return
-  const lock = !lockedWidth.value
-  if (lock) socket.send(RESTORE_WIDTH)
-  localStorage.setItem('limpet.lock-width', String(lock))
-  void connect(lock)
+function toggleFullWidth() {
+  const current = connection
+  const terminal = term.value
+  if (!props.active || !supportsFullWidth.value || status.value !== 'connected' ||
+      !current || !terminal || current.widthRequest || current.socket.readyState !== WebSocket.OPEN) return
+  if (current.mountedLocked) {
+    localStorage.setItem(FULL_WIDTH_KEY, 'false')
+    void connect(current.fullWidthProtocol ? 'adaptiveImmediate' : 'adaptive')
+    return
+  }
+  const fit = measureTerminalViewport(current, terminal)
+  if (!fit) return
+  if (current.fullWidthProtocol) {
+    requestFullWidth(current, fit, 'enable')
+  } else if (legacyWidthIsWidest(fit.cols, current.remoteSize!.cols)) {
+    showFeedback(WIDEST_FEEDBACK, 1500)
+  } else {
+    current.socket.send(RESTORE_WIDTH)
+    localStorage.setItem(FULL_WIDTH_KEY, 'true')
+    void connect('locked', { legacyRestore: true })
+  }
 }
 
 function applyFontSize(size: number) {
@@ -2022,10 +2162,10 @@ function reloadPage() {
       <button class="icon-btn" aria-label="滚到底部" title="滚到底部" :disabled="!term" @click="scrollToBottom">
         <AppIcon name="bottom" />
       </button>
-      <button class="icon-btn" :aria-pressed="lockedWidth" aria-label="锁定原宽"
-        :title="supportsLockWidth === false ? '旧版 worker 不支持锁定原宽' : '锁定原宽'"
-        :disabled="status !== 'connected' || !supportsLockWidth" @click="toggleLockWidth">
-        <AppIcon :name="lockedWidth ? 'lock' : 'lockOpen'" />
+      <button class="icon-btn" :aria-pressed="fullWidthActive" aria-label="全宽显示"
+        :title="supportsFullWidth === false ? '旧版 worker 不支持全宽显示' : fullWidthActive ? '退出全宽显示' : '全宽显示'"
+        :disabled="status !== 'connected' || !supportsFullWidth" @click="toggleFullWidth">
+        <AppIcon name="fullWidth" />
       </button>
       <button class="icon-btn" aria-label="终端工具" title="终端工具" :popovertarget="toolsId">
         <AppIcon name="more" />
@@ -2120,8 +2260,8 @@ function reloadPage() {
           <AppIcon name="refresh" :size="14" /> 重载页面
         </button>
       </div>
-      <p v-if="supportsLockWidth === false" role="status" class="terminal-setting-hint mt-2 text-[var(--limpet-subtle)]">
-        旧版 worker 不支持锁定原宽
+      <p v-if="supportsFullWidth === false" role="status" class="terminal-setting-hint mt-2 text-[var(--limpet-subtle)]">
+        旧版 worker 不支持全宽显示
       </p>
     </div>
 
@@ -2130,11 +2270,11 @@ function reloadPage() {
         {{ fatalError }}
       </div>
       <div v-else class="terminal-viewport relative isolate flex min-h-0 min-w-0 flex-1 flex-col"
-        :class="{ 'terminal-locked': lockedWidth }">
+        :class="{ 'terminal-locked': fullWidthActive }">
         <div class="flex min-h-0 min-w-0 flex-1 flex-col" :inert="status === 'connecting' || status === 'reconnecting'">
           <div ref="terminalFrame" class="terminal-frame min-h-0 min-w-0 flex-1"
-            :tabindex="lockedWidth ? 0 : undefined" :role="lockedWidth ? 'region' : undefined"
-            :aria-label="lockedWidth ? '横向滚动终端' : undefined">
+            :tabindex="fullWidthActive ? 0 : undefined" :role="fullWidthActive ? 'region' : undefined"
+            :aria-label="fullWidthActive ? '横向滚动终端' : undefined">
             <div ref="terminalHost" class="terminal-host"></div>
           </div>
           <output v-if="pinchLabel" class="terminal-pinch-size">{{ fontSize }} px</output>
