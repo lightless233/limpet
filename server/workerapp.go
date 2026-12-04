@@ -87,15 +87,16 @@ func readWorkerConfig() (*workerConfig, error) {
 }
 
 type workerHost struct {
-	id       string
-	paths    sessionPaths
-	config   *workerConfig
-	cmd      string
-	mu       sync.Mutex
-	session  *session
-	claimed  bool
-	stopping bool
-	done     chan struct{}
+	id          string
+	paths       sessionPaths
+	config      *workerConfig
+	cmd         string
+	reapOrphans bool
+	mu          sync.Mutex
+	session     *session
+	claimed     bool
+	stopping    bool
+	done        chan struct{}
 }
 
 func runWorker(uuid string, paths sessionPaths) error {
@@ -125,22 +126,26 @@ func runWorker(uuid string, paths sessionPaths) error {
 			command = filepath.Base(config.Argv[0])
 		}
 	}
-	if err := setSubreaper(); err != nil {
-		log.Printf("setSubreaper 失败（已孤儿化的任务可能无法回收）: %v", err)
+	reaperErr := setSubreaper()
+	if reaperErr != nil {
+		log.Printf("setSubreaper 失败（已孤儿化的任务可能无法回收）: %v", reaperErr)
 	}
 	// history/ 目录由录制写盘路径按需创建（spec 011），worker 启动只依赖 socket 目录。
 	if err := os.MkdirAll(paths.socketDir, 0o700); err != nil {
 		return err
 	}
 
-	w := &workerHost{id: uuid, paths: paths, config: config, cmd: command, done: make(chan struct{})}
+	w := &workerHost{
+		id: uuid, paths: paths, config: config, cmd: command,
+		reapOrphans: reaperErr == nil, done: make(chan struct{}),
+	}
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM)
 	defer signal.Stop(sig)
 
 	waitFirstViewer := config != nil && config.WaitFirstViewer
 	if !waitFirstViewer {
-		s, err := startSession(paths, uuid, config, nil, nil)
+		s, err := startWorkerSession(paths, uuid, config, nil, w.reapOrphans, nil)
 		if err != nil {
 			return err
 		}
@@ -327,7 +332,7 @@ func (w *workerHost) handleConn(fc *frameConn) {
 		w.mu.Unlock()
 		v := newViewer(fc, 0)
 		v.dims = w.config.Dims
-		s, err := startSession(w.paths, w.id, w.config, v, func(err error) {
+		s, err := startWorkerSession(w.paths, w.id, w.config, v, w.reapOrphans, func(err error) {
 			ack.Reason = err.Error()
 			_ = reply()
 		})

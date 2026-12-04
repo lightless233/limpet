@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,12 @@ import (
 	"github.com/creack/pty"
 	"go.mitchellh.com/libghostty"
 )
+
+// In-process tests must leave child waiting isolated from other tests.
+func startSession(paths sessionPaths, id string, config *workerConfig, first *viewer,
+	reportStartFailure func(error)) (*session, error) {
+	return startWorkerSession(paths, id, config, first, false, reportStartFailure)
+}
 
 func TestSessionConcurrentOutputResizeAndFinish(t *testing.T) {
 	master, slave, err := pty.Open()
@@ -366,6 +373,105 @@ func checkReaperInChild(t *testing.T) {
 	}
 	if _, err := syscall.Wait4(-1, nil, syscall.WNOHANG, nil); !errors.Is(err, syscall.ECHILD) {
 		t.Errorf("仍有未收割的子进程，Wait4 = %v", err)
+	}
+}
+
+func TestSubreaperReapsOrphansWhileRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name, afterRelease, reason string
+		code                       int
+	}{
+		{"exit", "exit 7", "command-exit", 7},
+		{"signal", "kill -TERM $$", "command-exit", 128 + int(syscall.SIGTERM)},
+		{"stop", "", "killed", 128 + int(syscall.SIGKILL)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := `
+				/bin/sh -c 'sleep 20 & echo "$!" > orphan-1; sleep 20 & echo "$!" > orphan-2'
+			`
+			if tc.name == "stop" {
+				script += "trap '' HUP TERM\n"
+			}
+			script += `
+				: > main-ready
+				while [ ! -f release-main ]; do sleep .02; done
+			` + tc.afterRelease
+			paths, id, socket := cliTestWorker(t, "/bin/sh", "-c", script)
+			fc, ack, err := openWorker(socket, handshakeReq{Op: "start", UUID: id}, frameBudget)
+			if err != nil || !ack.OK {
+				t.Fatalf("start = %+v, %v", ack, err)
+			}
+			defer fc.close()
+			dir := filepath.Dir(paths.histDir)
+			if !waitFile(filepath.Join(dir, "main-ready"), 3*time.Second) {
+				t.Fatal("目标进程未就绪")
+			}
+
+			ppid := fmt.Sprintf("\nPPid:\t%d\n", ack.PID)
+			var orphans []int
+			for _, name := range []string{"orphan-1", "orphan-2"} {
+				body, err := os.ReadFile(filepath.Join(dir, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				pid, err := strconv.Atoi(strings.TrimSpace(string(body)))
+				if err != nil || pid <= 0 {
+					t.Fatalf("无效的孙进程 PID %q", body)
+				}
+				status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+				if err != nil || !strings.Contains(string(status), ppid) {
+					t.Fatalf("孙进程 %d 未过继给 worker %d: %v\n%s", pid, ack.PID, err, status)
+				}
+				orphans = append(orphans, pid)
+			}
+			for _, pid := range orphans {
+				if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+					t.Fatal(err)
+				}
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for _, pid := range orphans {
+				for {
+					_, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+					if errors.Is(err, os.ErrNotExist) {
+						break
+					}
+					if err != nil || time.Now().After(deadline) {
+						t.Fatalf("运行期未收割已退出的过继孙进程 %d: %v", pid, err)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			if ready, err := probeWorker(socket, id); err != nil || !ready.readyFor(id) {
+				t.Fatalf("收割完成前主进程已退出: %+v, %v", ready, err)
+			}
+
+			if tc.name == "stop" {
+				if stopped, err := killWorker(socket, id); err != nil || !stopped.OK {
+					t.Fatalf("kill = %+v, %v", stopped, err)
+				}
+			} else if err := os.WriteFile(filepath.Join(dir, "release-main"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := fc.c.SetReadDeadline(time.Now().Add(killGrace + 3*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				kind, body, err := fc.readFrame()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if kind == ftExit {
+					var exit exitMsg
+					if err := json.Unmarshal(body, &exit); err != nil || exit.Reason != tc.reason ||
+						exit.ExitCode == nil || *exit.ExitCode != tc.code {
+						t.Fatalf("退出帧 = %s，期待原因 %q、退出码 %d: %v", body, tc.reason, tc.code, err)
+					}
+					break
+				}
+			}
+			waitWorkerSocketGone(t, socket, 3*time.Second)
+		})
 	}
 }
 

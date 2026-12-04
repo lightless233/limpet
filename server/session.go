@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -120,9 +121,9 @@ type session struct {
 // Test workers can synchronize around the real SQLite read in TestMain.
 var workerScrollbackReader = readScrollback
 
-// startSession prepares both grids and registers the launching viewer before
+// startWorkerSession prepares both grids and registers the launching viewer before
 // starting the command. Only that viewer starts at byte zero without replay.
-func startSession(paths sessionPaths, id string, config *workerConfig, first *viewer,
+func startWorkerSession(paths sessionPaths, id string, config *workerConfig, first *viewer, reapOrphans bool,
 	reportStartFailure func(error)) (_ *session, err error) {
 	cwd, _ := os.UserHomeDir()
 	argv := []string{defaultShell(), "-i"}
@@ -198,8 +199,16 @@ func startSession(paths sessionPaths, id string, config *workerConfig, first *vi
 
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir, cmd.Env = cwd, env
+	var sigChld chan os.Signal
+	if reapOrphans {
+		sigChld = make(chan os.Signal, 1)
+		signal.Notify(sigChld, syscall.SIGCHLD)
+	}
 	ptmx, err := startSessionPTY(cmd, dims)
 	if err != nil {
+		if sigChld != nil {
+			signal.Stop(sigChld)
+		}
 		s.grid.Close()
 		s.shadow.Close()
 		return nil, fmt.Errorf("启动 %s 失败: %w", filepath.Base(argv[0]), err)
@@ -214,7 +223,7 @@ func startSession(paths sessionPaths, id string, config *workerConfig, first *vi
 	// 调 close() 完成最终落盘。
 	s.rec = newRecording(id, paths.histDir, defaultSnapshotSchedule, s.captureSnapshot)
 	go s.writeQueryReplies()
-	go s.run()
+	go s.run(sigChld)
 	return s, nil
 }
 
@@ -737,27 +746,66 @@ func (s *session) shutdown() {
 	<-s.done
 }
 
-func (s *session) run() {
+func exitCode(status syscall.WaitStatus) *int {
+	switch {
+	case status.Exited():
+		code := status.ExitStatus()
+		return &code
+	case status.Signaled():
+		code := 128 + int(status.Signal())
+		return &code
+	}
+	return nil
+}
+
+func (s *session) run(sigChld chan os.Signal) {
 	mainDone := make(chan *int, 1)
 	base := s.cmd.Process.Pid
+	var procMu sync.Mutex
+	mainExited := false
 	go func() {
-		err := s.cmd.Wait()
-		var code *int
-		if state := s.cmd.ProcessState; state != nil {
-			status := state.Sys().(syscall.WaitStatus)
-			switch {
-			case status.Exited():
-				value := status.ExitStatus()
-				code = &value
-			case status.Signaled():
-				value := 128 + int(status.Signal())
-				code = &value
+		if sigChld == nil {
+			err := s.cmd.Wait()
+			if state := s.cmd.ProcessState; state != nil {
+				mainDone <- exitCode(state.Sys().(syscall.WaitStatus))
+			} else {
+				log.Printf("等待目标进程失败: %v", err)
+				mainDone <- nil
 			}
-		} else {
-			log.Printf("等待目标进程失败: %v", err)
+			return
 		}
-		mainDone <- code
+		defer signal.Stop(sigChld)
+		for {
+			var status syscall.WaitStatus
+			procMu.Lock()
+			pid, err := syscall.Wait4(-1, &status, syscall.WNOHANG, nil)
+			if pid == base || err == syscall.ECHILD {
+				mainExited = true
+			}
+			procMu.Unlock()
+
+			switch {
+			case err == syscall.EINTR:
+				continue
+			case err != nil:
+				log.Printf("等待目标进程失败: %v", err)
+				mainDone <- nil
+				return
+			case pid == base:
+				mainDone <- exitCode(status)
+				return
+			case pid == 0:
+				<-sigChld
+			}
+		}
 	}()
+	signalMain := func(sig syscall.Signal) {
+		procMu.Lock()
+		defer procMu.Unlock()
+		if !mainExited {
+			_ = s.cmd.Process.Signal(sig)
+		}
+	}
 
 	outputDone := make(chan struct{})
 	go func() {
@@ -777,14 +825,17 @@ func (s *session) run() {
 		}
 	case <-s.stop:
 		reason = "killed"
-		_ = s.cmd.Process.Signal(syscall.SIGHUP)
+		signalMain(syscall.SIGHUP)
 		signalDescendants(base, syscall.SIGTERM)
 		select {
 		case code = <-mainDone:
 		case <-time.After(killGrace):
-			_ = s.cmd.Process.Kill()
+			signalMain(syscall.SIGKILL)
 			code = <-mainDone
 		}
+	}
+	if sigChld != nil {
+		_ = s.cmd.Process.Release()
 	}
 	s.ending.Store(true)
 
