@@ -139,7 +139,7 @@ func pumpViewer(t *testing.T) (client net.Conn, v *viewer, s *session, pumpDone 
 // emit 按生产侧（handleOutput）的契约入队输出：先计入积压字节，再入队。
 func emit(v *viewer, data string) {
 	v.queued.Add(int64(len(data)))
-	v.queue <- viewerEvent{data: []byte(data)}
+	v.queue <- viewerEvent{kind: ftOutput, data: []byte(data)}
 }
 
 func readFrameDeadline(c net.Conn, within time.Duration) (frameType, []byte, error) {
@@ -246,12 +246,13 @@ func TestServeViewerOrdersSizeBetweenOutput(t *testing.T) {
 		t.Fatalf("首帧 = %v %q, %v", kind, body, err)
 	}
 	emit(v, "A")
-	v.queue <- viewerEvent{size: resizeMsg{Cols: 90, Rows: 30}}
+	v.queue <- viewerEvent{kind: ftSize, data: mustJSON(sizeMsg{Cols: 90, Rows: 30})}
+	v.queue <- viewerEvent{kind: ftFullWidth, data: mustJSON(fullWidthMsg{Status: widthEnabled})}
 	emit(v, "B")
 	close(v.queue)
 
 	var seg strings.Builder
-	sized := false
+	sized, enabled := false, false
 	for {
 		kind, body, err = readFrameDeadline(client, 3*time.Second)
 		if err != nil {
@@ -265,11 +266,11 @@ func TestServeViewerOrdersSizeBetweenOutput(t *testing.T) {
 				if !strings.HasPrefix("A", seg.String()) {
 					t.Fatalf("尺寸帧前的输出字节越序: %q", seg.String())
 				}
-			} else if !strings.HasPrefix("B", seg.String()) {
+			} else if !enabled || !strings.HasPrefix("B", seg.String()) {
 				t.Fatalf("尺寸帧后的输出字节越序: %q", seg.String())
 			}
 		case ftSize:
-			_, dims, _, ok := decodeResize(body)
+			dims, ok := decodeSize(body)
 			if !ok || dims.Cols != 90 || dims.Rows != 30 {
 				t.Fatalf("尺寸帧载荷 = %q", body)
 			}
@@ -281,8 +282,13 @@ func TestServeViewerOrdersSizeBetweenOutput(t *testing.T) {
 			}
 			sized = true
 			seg.Reset()
+		case ftFullWidth:
+			if !sized || enabled || seg.Len() != 0 || string(body) != `{"status":"enabled"}` {
+				t.Fatalf("全宽应答顺序或载荷错误: %q, sized=%v enabled=%v seg=%q", body, sized, enabled, seg.String())
+			}
+			enabled = true
 		case ftExit:
-			if !sized || seg.String() != "B" {
+			if !enabled || seg.String() != "B" {
 				t.Fatalf("退出前状态不符: sized=%v seg=%q", sized, seg.String())
 			}
 			return
@@ -447,7 +453,7 @@ func TestCLIWorkerOutputAndExit(t *testing.T) {
 				t.Fatalf("start 后首帧 = %v, %v", kind, err)
 			}
 			// 初始尺寸经 ftReady 帧校验（spec 011 后不再有 .meta 的 S 记录）。
-			if _, dims, _, ok := decodeResize(body); !ok || dims != (viewerDims{Cols: 140, Rows: 40}) {
+			if dims, ok := decodeSize(body); !ok || dims != (sizeMsg{Cols: 140, Rows: 40, FullWidth: true}) {
 				t.Fatalf("ready 尺寸 = %q", body)
 			}
 
@@ -540,8 +546,8 @@ func TestCLIWorkerActiveSize(t *testing.T) {
 			case ftOutput:
 				b.Write(body)
 			case ftSize:
-				_, dims, _, ok := decodeResize(body)
-				if !ok || !dims.valid() {
+				_, ok := decodeSize(body)
+				if !ok {
 					t.Fatalf("无效尺寸通知 %q", body)
 				}
 			default:
@@ -1056,6 +1062,87 @@ func TestWorkerRestoreWidth(t *testing.T) {
 	}
 }
 
+func TestWorkerFullWidth(t *testing.T) {
+	phoneSize := viewerDims{42, 30}
+	for _, tc := range []struct {
+		name       string
+		start      viewerDims
+		online     viewerDims
+		fit        viewerDims
+		shrink     bool
+		want       viewerDims
+		wantStatus string
+	}{
+		{"new web session with undeclared peer", viewerDims{}, viewerDims{}, phoneSize, false, viewerDims{120, 30}, widthEnabled},
+		{"single narrow viewer after typing", viewerDims{42, 28}, viewerDims{}, phoneSize, true, viewerDims{120, 30}, widthEnabled},
+		{"desktop split", viewerDims{100, 35}, viewerDims{}, viewerDims{100, 25}, false, viewerDims{120, 35}, widthEnabled},
+		{"online over history", viewerDims{240, 40}, viewerDims{200, 50}, phoneSize, true, viewerDims{200, 50}, widthEnabled},
+		{"current over narrower online", viewerDims{200, 40}, viewerDims{100, 50}, viewerDims{160, 30}, false, viewerDims{200, 40}, widthEnabled},
+		{"history capped", viewerDims{240, 40}, viewerDims{}, phoneSize, true, viewerDims{160, 40}, widthEnabled},
+		{"current uncapped", viewerDims{240, 40}, viewerDims{}, phoneSize, false, viewerDims{240, 40}, widthEnabled},
+		{"online narrow without history", viewerDims{70, 28}, viewerDims{70, 28}, phoneSize, true, viewerDims{70, 28}, widthEnabled},
+		{"online narrow with history", viewerDims{140, 40}, viewerDims{70, 28}, phoneSize, true, viewerDims{140, 40}, widthEnabled},
+		{"history ties fallback", viewerDims{120, 24}, viewerDims{}, phoneSize, true, viewerDims{120, 24}, widthEnabled},
+		{"already widest", viewerDims{160, 40}, viewerDims{100, 35}, viewerDims{160, 30}, false, viewerDims{160, 40}, widthWidest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, attach := widthTestSession(t, tc.start)
+			attach(tc.online)
+			phone := attach(tc.fit)
+			if tc.shrink {
+				phone.input()
+			} else if tc.wantStatus == widthWidest {
+				phone.input()
+				phone.resize(resizeMsg{Cols: tc.start.Cols, Rows: tc.start.Rows})
+			}
+			phone.sizes()
+			phone.resize(resizeMsg{FullWidth: true, FitCols: tc.fit.Cols, FitRows: tc.fit.Rows})
+			phone.expectWidthStatus(t, tc.wantStatus)
+			checkWorkerSize(t, s, tc.want, tc.want)
+			s.inputMu.Lock()
+			locked, owner := phone.locked, s.owner
+			s.inputMu.Unlock()
+			if tc.wantStatus == widthEnabled && (!locked || owner == phone.viewer) ||
+				tc.wantStatus == widthWidest && (locked || owner != phone.viewer) {
+				t.Fatalf("status %s: locked=%v, requester is owner=%v", tc.wantStatus, locked, owner == phone.viewer)
+			}
+		})
+	}
+}
+
+func TestWorkerExpandOnlyAndImmediate(t *testing.T) {
+	s, attach := widthTestSession(t, viewerDims{120, 35})
+	cli := attach(viewerDims{120, 35})
+	cli.input()
+	wider := attach(viewerDims{200, 40})
+	phone := attach(viewerDims{42, 30})
+	phone.resize(resizeMsg{Cols: 150, Rows: 30, ExpandOnly: true})
+	checkWorkerSize(t, s, viewerDims{120, 35}, viewerDims{120, 35})
+	phone.resize(resizeMsg{})
+	phone.resize(resizeMsg{Cols: 150, Rows: 30, ExpandOnly: true})
+	phone.expectWidthStatus(t, widthEnabled)
+	checkWorkerSize(t, s, viewerDims{120, 35}, viewerDims{120, 35})
+
+	cli.resize(resizeMsg{Cols: 200, Rows: 40})
+	phone.resize(resizeMsg{Cols: 150, Rows: 30, ExpandOnly: true})
+	phone.expectWidthStatus(t, widthEnabled)
+	checkWorkerSize(t, s, viewerDims{200, 40}, viewerDims{200, 40})
+	wider.disconnect()
+	phone.resize(resizeMsg{Cols: 220, Rows: 45, ExpandOnly: true})
+	phone.expectWidthStatus(t, widthExited)
+	checkWorkerSize(t, s, viewerDims{220, 45}, viewerDims{220, 45})
+	cli.resize(resizeMsg{Cols: 205, Rows: 42})
+	checkWorkerSize(t, s, viewerDims{205, 42}, viewerDims{205, 42})
+
+	newPhone := attach(viewerDims{})
+	newPhone.resize(resizeMsg{Cols: 42, Rows: 30, Immediate: true})
+	checkWorkerSize(t, s, viewerDims{42, 30}, viewerDims{205, 42})
+	cli.resize(resizeMsg{Cols: 210, Rows: 44})
+	checkWorkerSize(t, s, viewerDims{42, 30}, viewerDims{205, 42})
+	newPhone.resize(resizeMsg{Cols: 50, Rows: 32})
+	checkWorkerSize(t, s, viewerDims{50, 32}, viewerDims{205, 42})
+}
+
 type widthTestViewer struct {
 	*viewer
 	send       func(frameType, []byte)
@@ -1066,11 +1153,27 @@ func (v widthTestViewer) resize(msg resizeMsg) { v.send(ftResize, mustJSON(msg))
 
 func (v widthTestViewer) input() { v.send(ftInput, []byte("x")) }
 
+func (v widthTestViewer) expectWidthStatus(t *testing.T, want string) {
+	t.Helper()
+	for len(v.queue) > 0 {
+		event := <-v.queue
+		if event.kind != ftFullWidth {
+			continue
+		}
+		if string(event.data) != string(mustJSON(fullWidthMsg{Status: want})) {
+			t.Fatalf("full width response = %s, want %s", event.data, want)
+		}
+		return
+	}
+	t.Fatalf("no full width response, want %s", want)
+}
+
 func (v widthTestViewer) sizes() []viewerDims {
 	var sizes []viewerDims
 	for len(v.queue) > 0 {
-		if event := <-v.queue; len(event.data) == 0 {
-			sizes = append(sizes, viewerDims{event.size.Cols, event.size.Rows})
+		if event := <-v.queue; event.kind == ftSize {
+			size, _ := decodeSize(event.data)
+			sizes = append(sizes, viewerDims{size.Cols, size.Rows})
 		}
 	}
 	return sizes

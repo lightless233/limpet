@@ -183,11 +183,11 @@ func relay(w *wsConn, fc *frameConn) {
 			}
 			lastHeard.Store(time.Now().UnixNano())
 			if mt == websocket.MessageText {
-				typ, dims, restore, ok := decodeResize(data)
+				typ, msg, ok := decodeResize(data)
 				if typ != "resize" || !ok {
 					continue
 				}
-				if err := fc.writeFrame(ftResize, mustJSON(resizeMsg{Cols: dims.Cols, Rows: dims.Rows, Restore: restore})); err != nil {
+				if err := fc.writeFrame(ftResize, mustJSON(msg)); err != nil {
 					return
 				}
 				continue
@@ -241,31 +241,37 @@ func relay(w *wsConn, fc *frameConn) {
 			break
 		}
 		switch t {
-		case ftReady, ftSize, ftOutput, ftLive:
+		case ftReady, ftSize, ftOutput, ftLive, ftFullWidth:
 			kind := websocket.MessageBinary
-			if t == ftLive {
+			switch t {
+			case ftLive:
 				kind = websocket.MessageText
 				payload = []byte(`{"type":"live"}`)
-			} else if t != ftOutput {
+			case ftFullWidth:
 				kind = websocket.MessageText
-				_, dims, _, ok := decodeResize(payload)
-				valid := ok && dims.valid()
+				var msg fullWidthMsg
+				if jsonUnmarshal(payload, &msg) != nil {
+					continue
+				}
+				payload = mustJSON(struct {
+					Type string `json:"type"`
+					fullWidthMsg
+				}{"fullWidth", msg})
+			case ftReady, ftSize:
+				kind = websocket.MessageText
+				msg, valid := decodeSize(payload)
 				typ := "ready"
 				if t == ftSize {
 					if !valid {
 						continue
 					}
 					typ = "size"
+					msg.FullWidth = false
 				}
-				ctl := struct {
+				payload = mustJSON(struct {
 					Type string `json:"type"`
-					Cols uint16 `json:"cols,omitempty"`
-					Rows uint16 `json:"rows,omitempty"`
-				}{Type: typ}
-				if valid {
-					ctl.Cols, ctl.Rows = dims.Cols, dims.Rows
-				}
-				payload = mustJSON(ctl)
+					sizeMsg
+				}{typ, msg})
 			}
 			if err := writeWS(kind, payload); err != nil {
 				// 对端停止消费 → 4001；其他（对端断开/取消）→ 静默退出。

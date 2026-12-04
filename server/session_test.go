@@ -255,8 +255,11 @@ func TestViewerReplayAndResizeOrder(t *testing.T) {
 	close(v.queue)
 	s.viewersMu.Unlock()
 	ready := make([]byte, binary.BigEndian.Uint32(header[1:]))
-	if _, err := io.ReadFull(client, ready); err != nil || string(ready) != `{"cols":80,"rows":24}` {
-		t.Fatalf("快照尺寸 = %q, %v", ready, err)
+	if _, err := io.ReadFull(client, ready); err != nil {
+		t.Fatalf("读取 ready: %v", err)
+	}
+	if size, ok := decodeSize(ready); !ok || size != (sizeMsg{Cols: 80, Rows: 24, FullWidth: true}) {
+		t.Fatalf("快照尺寸与能力 = %q", ready)
 	}
 	read := func(want frameType) []byte {
 		t.Helper()
@@ -276,8 +279,8 @@ func TestViewerReplayAndResizeOrder(t *testing.T) {
 	} else {
 		feedGround(renderer, body)
 	}
-	_, dims, _, ok := decodeResize(read(ftSize))
-	if !ok || dims != (viewerDims{Cols: 120, Rows: 34}) {
+	dims, ok := decodeSize(read(ftSize))
+	if !ok || dims != (sizeMsg{Cols: 120, Rows: 34}) {
 		t.Fatalf("实时尺寸 = %+v", dims)
 	}
 	if err := renderer.Resize(dims.Cols, dims.Rows, 0, 0); err != nil {

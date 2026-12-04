@@ -28,6 +28,8 @@ import (
 const (
 	gridCols, gridRows = 80, 24
 	queryQueueSize     = 64
+	fullWidthMinCols   = 120
+	fullWidthMaxCols   = 160
 )
 
 // viewer 是一个接入的渲染器：连接、有界实时流队列、申报窗口尺寸与切点。
@@ -47,10 +49,10 @@ type viewer struct {
 	queryUntil atomic.Pointer[time.Time]
 }
 
-// 尺寸和 VT 字节共享一个队列，以网格应用顺序发送。只有尺寸事件的 data 为空。
+// VT 字节、尺寸和模式应答共享一个队列，以网格应用顺序发送。
 type viewerEvent struct {
+	kind frameType
 	data []byte
-	size resizeMsg
 }
 
 // closeWith 丢弃 viewer（积压超限）。它只置位并通知输出泵——DETACH 与关闭连接都由泵来做：
@@ -486,7 +488,7 @@ func (s *session) handleOutput(batch []byte) {
 			continue
 		}
 		select {
-		case v.queue <- viewerEvent{data: tail}:
+		case v.queue <- viewerEvent{kind: ftOutput, data: tail}:
 		default:
 			v.closeWith(4001, "too slow")
 		}
@@ -524,15 +526,95 @@ func (s *session) resizeLocked(cols, rows uint16) {
 		return
 	}
 	cut := s.fedBytes.Load()
+	event := viewerEvent{kind: ftSize, data: mustJSON(sizeMsg{Cols: cols, Rows: rows})}
 	for v := range s.viewers {
 		if v.closed.Load() || v.cutOffset.Load() > cut {
 			continue
 		}
 		select {
-		case v.queue <- viewerEvent{size: resizeMsg{Cols: cols, Rows: rows}}:
+		case v.queue <- event:
 		default:
 			v.closeWith(4001, "too slow")
 		}
+	}
+}
+
+// changeFullWidth holds gridMu through both the resize and the response so
+// neither output nor another resize can overtake the mode transition.
+// The caller holds inputMu, which guards viewer declarations and ownership.
+func (s *session) changeFullWidth(v *viewer, msg resizeMsg) {
+	s.gridMu.Lock()
+	defer s.gridMu.Unlock()
+	if s.ending.Load() || v.closed.Load() {
+		return
+	}
+
+	var widest viewerDims
+	s.viewersMu.Lock()
+	for peer := range s.viewers {
+		dims := peer.dims
+		if peer == v || peer.closed.Load() || peer.locked || !dims.valid() {
+			continue
+		}
+		if dims.Cols > widest.Cols || (dims.Cols == widest.Cols && dims.Rows > widest.Rows) {
+			widest = dims
+		}
+	}
+	s.viewersMu.Unlock()
+
+	status := widthEnabled
+	if msg.ExpandOnly {
+		if msg.Cols >= max(s.curCols, widest.Cols) {
+			v.locked = false
+			v.dims = viewerDims{msg.Cols, msg.Rows}
+			if msg.Cols > s.curCols {
+				s.resizeLocked(msg.Cols, msg.Rows)
+			}
+			status = widthExited
+		}
+	} else {
+		target := viewerDims{s.curCols, s.curRows}
+		if widest.Cols >= gridCols {
+			if widest.Cols > target.Cols {
+				target = widest
+			}
+		} else {
+			hist := s.wideDims
+			if hist.valid() && hist.Cols >= gridCols {
+				hist.Cols = min(hist.Cols, fullWidthMaxCols)
+				if hist.Cols > target.Cols {
+					target = hist
+				}
+			} else if widest.Cols > target.Cols {
+				target = widest
+			}
+			if widest.Cols == 0 && fullWidthMinCols > target.Cols {
+				target = viewerDims{fullWidthMinCols, min(200, max(s.curRows, msg.FitRows))}
+			}
+		}
+		if target.Cols > max(msg.FitCols, s.curCols) {
+			s.resizeLocked(target.Cols, target.Rows)
+		}
+		if s.curCols > msg.FitCols {
+			v.locked = true
+			v.dims = viewerDims{}
+			if s.owner == v {
+				s.owner = nil
+			}
+		} else {
+			status = widthWidest
+		}
+	}
+
+	s.viewersMu.Lock()
+	defer s.viewersMu.Unlock()
+	if s.end.Reason != "" || s.ending.Load() || v.closed.Load() {
+		return
+	}
+	select {
+	case v.queue <- viewerEvent{kind: ftFullWidth, data: mustJSON(fullWidthMsg{Status: status})}:
+	default:
+		v.closeWith(4001, "too slow")
 	}
 }
 

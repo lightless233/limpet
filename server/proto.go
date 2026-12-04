@@ -51,6 +51,7 @@ const (
 	ftDetach       frameType = 0x06 // 消费者被丢弃（慢），带 WS 关闭码（worker → server）
 	ftSize         frameType = 0x07 // PTY 与网格的实时尺寸（worker → server）
 	ftLive         frameType = 0x08 // attach 重放结束、实时流开始，空载荷（worker → server）
+	ftFullWidth    frameType = 0x09 // 全宽模式结算（worker → server）
 	ftHandshake    frameType = 0x10 // 握手请求（server → worker，连接首帧）
 	ftHandshakeAck frameType = 0x11 // 握手应答（worker → server）
 )
@@ -107,10 +108,31 @@ func (a handshakeAck) endingFor(id string) bool {
 
 // resizeMsg 是 ftResize 的窗口尺寸申报。
 type resizeMsg struct {
-	Cols    uint16 `json:"cols"`
-	Rows    uint16 `json:"rows"`
-	Restore bool   `json:"restore,omitempty"`
+	Cols       uint16 `json:"cols"`
+	Rows       uint16 `json:"rows"`
+	Restore    bool   `json:"restore,omitempty"`
+	FullWidth  bool   `json:"fullWidth,omitempty"`
+	FitCols    uint16 `json:"fitCols,omitempty"`
+	FitRows    uint16 `json:"fitRows,omitempty"`
+	Immediate  bool   `json:"immediate,omitempty"`
+	ExpandOnly bool   `json:"expandOnly,omitempty"`
 }
+
+type sizeMsg struct {
+	Cols      uint16 `json:"cols,omitempty"`
+	Rows      uint16 `json:"rows,omitempty"`
+	FullWidth bool   `json:"fullWidth,omitempty"`
+}
+
+type fullWidthMsg struct {
+	Status string `json:"status"`
+}
+
+const (
+	widthEnabled = "enabled"
+	widthWidest  = "already_widest"
+	widthExited  = "exited"
+)
 
 // exitMsg 是 ftExit 的载荷。
 type exitMsg struct {
@@ -237,21 +259,56 @@ type viewerDims struct {
 func (d viewerDims) valid() bool { return d.Cols >= 2 && d.Cols <= 500 && d.Rows >= 2 && d.Rows <= 200 }
 
 // decodeResize 要求两个维度显式存在，区分清空申报与缺失字段。
-func decodeResize(payload []byte) (string, viewerDims, bool, bool) {
+func decodeResize(payload []byte) (string, resizeMsg, bool) {
 	var rm struct {
-		Type    string          `json:"type"`
-		Cols    *uint16         `json:"cols"`
-		Rows    *uint16         `json:"rows"`
-		Restore json.RawMessage `json:"restore"`
+		Type       string          `json:"type"`
+		Cols       *uint16         `json:"cols"`
+		Rows       *uint16         `json:"rows"`
+		Restore    json.RawMessage `json:"restore"`
+		FullWidth  json.RawMessage `json:"fullWidth"`
+		FitCols    json.RawMessage `json:"fitCols"`
+		FitRows    json.RawMessage `json:"fitRows"`
+		Immediate  json.RawMessage `json:"immediate"`
+		ExpandOnly json.RawMessage `json:"expandOnly"`
 	}
 	if jsonUnmarshal(payload, &rm) != nil || rm.Cols == nil || rm.Rows == nil {
-		return "", viewerDims{}, false, false
+		return "", resizeMsg{}, false
 	}
-	dims := viewerDims{Cols: *rm.Cols, Rows: *rm.Rows}
+	msg := resizeMsg{Cols: *rm.Cols, Rows: *rm.Rows}
+	for _, field := range []struct {
+		raw  json.RawMessage
+		dest any
+	}{
+		{rm.Restore, &msg.Restore},
+		{rm.FullWidth, &msg.FullWidth},
+		{rm.FitCols, &msg.FitCols},
+		{rm.FitRows, &msg.FitRows},
+		{rm.Immediate, &msg.Immediate},
+		{rm.ExpandOnly, &msg.ExpandOnly},
+	} {
+		if len(field.raw) != 0 && (string(field.raw) == "null" || jsonUnmarshal(field.raw, field.dest) != nil) {
+			return "", resizeMsg{}, false
+		}
+	}
+	dims := viewerDims{msg.Cols, msg.Rows}
+	fit := viewerDims{msg.FitCols, msg.FitRows}
 	if dims == (viewerDims{}) {
-		var restore bool
-		ok := len(rm.Restore) == 0 || jsonUnmarshal(rm.Restore, &restore) == nil
-		return rm.Type, dims, restore, ok
+		if msg.Immediate || msg.ExpandOnly {
+			return "", resizeMsg{}, false
+		}
+		if msg.FullWidth {
+			return rm.Type, msg, !msg.Restore && fit.valid()
+		}
+		return rm.Type, msg, fit == (viewerDims{})
 	}
-	return rm.Type, dims, false, dims.valid()
+	msg.Restore = false
+	return rm.Type, msg, dims.valid() && !msg.FullWidth && fit == (viewerDims{}) && !(msg.Immediate && msg.ExpandOnly)
+}
+
+func decodeSize(payload []byte) (sizeMsg, bool) {
+	var msg sizeMsg
+	if jsonUnmarshal(payload, &msg) != nil || !(viewerDims{msg.Cols, msg.Rows}).valid() {
+		return sizeMsg{}, false
+	}
+	return msg, true
 }

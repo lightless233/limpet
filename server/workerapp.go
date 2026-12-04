@@ -410,7 +410,7 @@ func (s *session) serveViewer(v *viewer, ack handshakeAck, replay bool) {
 			return
 		}
 	}
-	if fc.writeFrame(ftReady, mustJSON(resizeMsg{Cols: cols, Rows: rows})) != nil {
+	if fc.writeFrame(ftReady, mustJSON(sizeMsg{Cols: cols, Rows: rows, FullWidth: true})) != nil {
 		return
 	}
 	for i := 0; i < len(out); i += wsChunk {
@@ -451,11 +451,11 @@ func (s *session) serveViewer(v *viewer, ack handshakeAck, replay bool) {
 		lastFlush = time.Now()
 		return true
 	}
-	writeSize := func(size resizeMsg) bool {
+	writeControl := func(event viewerEvent) bool {
 		if v.closed.Load() {
 			return false
 		}
-		if fc.writeFrame(ftSize, mustJSON(size)) != nil {
+		if fc.writeFrame(event.kind, event.data) != nil {
 			v.closeWith(4001, "too slow")
 			return false
 		}
@@ -477,15 +477,15 @@ func (s *session) serveViewer(v *viewer, ack handshakeAck, replay bool) {
 				}
 				return
 			}
-			if len(event.data) == 0 {
-				if !writeSize(event.size) {
+			if event.kind != ftOutput {
+				if !writeControl(event) {
 					return
 				}
 				continue
 			}
 			buf = append(buf[:0], event.data...)
 			v.queued.Add(-int64(len(event.data)))
-			var nextSize resizeMsg
+			var control viewerEvent
 		drain:
 			for len(buf) < wsChunk {
 				select {
@@ -493,8 +493,8 @@ func (s *session) serveViewer(v *viewer, ack handshakeAck, replay bool) {
 					if !ok {
 						break drain
 					}
-					if len(event.data) == 0 {
-						nextSize = event.size
+					if event.kind != ftOutput {
+						control = event
 						break drain
 					}
 					buf = append(buf, event.data...)
@@ -507,8 +507,8 @@ func (s *session) serveViewer(v *viewer, ack handshakeAck, replay bool) {
 				return
 			}
 			// 爆发期微批：距上次刷出不足一个窗口且缓冲未满时，在剩余窗口内继续
-			// 收集后续 ftOutput 合并成一帧。待写的尺寸事件会切开批次，先行直发。
-			if since := time.Since(lastFlush); nextSize.Cols == 0 && len(buf) < wsChunk && since < viewerBatchWindow {
+			// 收集后续 ftOutput 合并成一帧。控制事件会切开批次，先刷输出再发送。
+			if since := time.Since(lastFlush); control.kind == 0 && len(buf) < wsChunk && since < viewerBatchWindow {
 				batch.Stop()
 				batch.Reset(viewerBatchWindow - since)
 			batchWait:
@@ -529,31 +529,20 @@ func (s *session) serveViewer(v *viewer, ack handshakeAck, replay bool) {
 							}
 							return
 						}
-						if len(event.data) == 0 {
-							// 尺寸事件不能越过前后的输出字节：先刷出已累积字节再写尺寸。
-							if !flushOutput() {
-								return
-							}
-							if !writeSize(event.size) {
-								return
-							}
+						if event.kind != ftOutput {
+							control = event
 							break batchWait
 						}
 						buf = append(buf, event.data...)
 						v.queued.Add(-int64(len(event.data)))
 					}
 				}
-				// 因缓冲写满或尺寸事件提前跳出时定时器仍 armed：停掉避免多触发一次。
 				batch.Stop()
-				if len(buf) != 0 && !flushOutput() {
-					return
-				}
-				continue
 			}
 			if !flushOutput() {
 				return
 			}
-			if nextSize.Cols != 0 && !writeSize(nextSize) {
+			if control.kind != 0 && !writeControl(control) {
 				return
 			}
 		}
@@ -709,22 +698,33 @@ func (s *session) readViewer(v *viewer) {
 		}
 		switch frame.kind {
 		case ftResize:
-			_, dims, restore, ok := decodeResize(frame.data)
+			_, msg, ok := decodeResize(frame.data)
 			if !ok {
 				continue
 			}
 			s.inputMu.Lock()
-			v.dims = dims
-			v.locked = dims == (viewerDims{})
-			if v.locked {
-				if s.owner == v {
-					s.owner = nil
+			if !v.closed.Load() && !s.ending.Load() {
+				if msg.FullWidth || (msg.ExpandOnly && v.locked) {
+					s.changeFullWidth(v, msg)
+				} else {
+					v.dims = viewerDims{msg.Cols, msg.Rows}
+					v.locked = v.dims == (viewerDims{})
+					if v.locked {
+						if s.owner == v {
+							s.owner = nil
+						}
+						if msg.Restore {
+							s.restoreWidth()
+						}
+					} else {
+						if msg.Immediate && s.cli {
+							s.owner = v
+						}
+						if msg.Immediate || s.owner == v {
+							s.resize(msg.Cols, msg.Rows)
+						}
+					}
 				}
-				if restore && !v.closed.Load() {
-					s.restoreWidth()
-				}
-			} else if s.owner == v && !v.closed.Load() {
-				s.resize(dims.Cols, dims.Rows)
 			}
 			s.inputMu.Unlock()
 		case ftInput:

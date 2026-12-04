@@ -95,7 +95,7 @@ func TestHandshakeAndCrossOriginGuards(t *testing.T) {
 		}
 		defer conn.CloseNow()
 		kind, body, err := conn.Read(ctx)
-		if err != nil || kind != websocket.MessageText || string(body) != `{"type":"ready","cols":80,"rows":24}` {
+		if err != nil || kind != websocket.MessageText || string(body) != `{"type":"ready","cols":80,"rows":24,"fullWidth":true}` {
 			t.Fatalf("同源接入的首帧 = %v %q, err=%v", kind, body, err)
 		}
 	})
@@ -134,6 +134,19 @@ func TestRelayLegacyReadyAndExplicitResize(t *testing.T) {
 				`{"type":"resize","cols":0,"rows":0,"restore":false}`,
 				`{"type":"resize","cols":0,"rows":0,"restore":true}`,
 				`{"type":"resize","cols":90,"rows":30,"restore":true}`,
+				`{"type":"resize","cols":0,"rows":0,"fullWidth":true,"fitCols":42,"fitRows":28,"restore":false}`,
+				`{"type":"resize","cols":90,"rows":30,"immediate":true,"restore":true}`,
+				`{"type":"resize","cols":120,"rows":30,"expandOnly":true,"immediate":false}`,
+				`{"type":"resize","cols":0,"rows":0,"fullWidth":true,"fitCols":42,"fitRows":28,"restore":true}`,
+				`{"type":"resize","cols":0,"rows":0,"fullWidth":true,"fitCols":42,"fitRows":201}`,
+				`{"type":"resize","cols":0,"rows":0,"fullWidth":true,"fitCols":42}`,
+				`{"type":"resize","cols":0,"rows":0,"immediate":true}`,
+				`{"type":"resize","cols":0,"rows":0,"expandOnly":true}`,
+				`{"type":"resize","cols":0,"rows":0,"fitCols":42}`,
+				`{"type":"resize","cols":90,"rows":30,"fullWidth":true,"immediate":true}`,
+				`{"type":"resize","cols":90,"rows":30,"expandOnly":true,"immediate":true}`,
+				`{"type":"resize","cols":90,"rows":30,"fitRows":30}`,
+				`{"type":"resize","cols":90,"rows":30,"immediate":null}`,
 			} {
 				if err := conn.Write(ctx, websocket.MessageText, []byte(msg)); err != nil {
 					t.Fatal(err)
@@ -145,6 +158,9 @@ func TestRelayLegacyReadyAndExplicitResize(t *testing.T) {
 			for _, want := range []string{
 				`{"cols":0,"rows":0}`, `{"cols":0,"rows":0}`,
 				`{"cols":0,"rows":0,"restore":true}`, `{"cols":90,"rows":30}`,
+				`{"cols":0,"rows":0,"fullWidth":true,"fitCols":42,"fitRows":28}`,
+				`{"cols":90,"rows":30,"immediate":true}`,
+				`{"cols":120,"rows":30,"expandOnly":true}`,
 			} {
 				frame, data, err := readFrame(worker)
 				if err != nil || frame != ftResize || string(data) != want {
@@ -199,6 +215,10 @@ func TestRelayLiveBoundary(t *testing.T) {
 				check(ftLive, "", websocket.MessageText, `{"type":"live"}`)
 			}
 			check(ftOutput, "52;c;T0s=\a", websocket.MessageBinary, "52;c;T0s=\a")
+			check(ftSize, `{"cols":120,"rows":30}`, websocket.MessageText, `{"type":"size","cols":120,"rows":30}`)
+			for _, status := range []string{widthEnabled, widthWidest, widthExited} {
+				check(ftFullWidth, `{"status":"`+status+`"}`, websocket.MessageText, `{"type":"fullWidth","status":"`+status+`"}`)
+			}
 		})
 	}
 }
