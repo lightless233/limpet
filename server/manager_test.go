@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -186,6 +188,188 @@ func TestManagerConcurrentCreateRenameAndList(t *testing.T) {
 	m.mu.Unlock()
 	slices.Sort(insertionOrder)
 	assertOrder(insertionOrder)
+}
+
+func TestListProbesConcurrentlyAndKeepsOrder(t *testing.T) {
+	const limit = 8
+	m := testManager(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	entered := make(chan string, 10)
+	releaseAll := make(chan struct{})
+	release := make(map[string]chan struct{})
+	var want []string
+	var probeMu sync.Mutex
+	var active, peak int
+	for rank, n := range []int{8, 9, 3, 7, 1, 5, 2, 6, 4, 10} {
+		id := fmt.Sprintf("%016x", n)
+		want = append(want, id)
+		gate := make(chan struct{})
+		release[id] = gate
+		socket := testProbeSocket(t, m, id, func(req handshakeReq) handshakeAck {
+			if req.Op == "probe" {
+				probeMu.Lock()
+				active++
+				peak = max(peak, active)
+				probeMu.Unlock()
+				entered <- id
+				select {
+				case <-gate:
+				case <-releaseAll:
+				case <-ctx.Done():
+				}
+				probeMu.Lock()
+				active--
+				probeMu.Unlock()
+			}
+			return handshakeAck{Op: req.Op, UUID: id, OK: true, Busy: true}
+		})
+		m.sessions[id] = &workerHandle{
+			uuid: id, name: id, socketPath: socket.Addr().String(), createdAt: time.Unix(1700000000+int64(rank/2), 0),
+		}
+	}
+	done := make(chan []listedSession, 1)
+	go func() { done <- m.listSessionsContext(ctx) }()
+	awaitProbe := func() string {
+		t.Helper()
+		select {
+		case id := <-entered:
+			return id
+		case <-ctx.Done():
+			t.Fatal("等待并发探测进入受控握手超时")
+			return ""
+		}
+	}
+	started := make(map[string]bool, limit)
+	for range limit {
+		started[awaitProbe()] = true
+	}
+	// Let a later row finish while the first started row in list order is still blocked.
+	for i := len(want) - 1; i >= 0; i-- {
+		if started[want[i]] {
+			close(release[want[i]])
+			break
+		}
+	}
+	awaitProbe()
+	close(releaseAll)
+	select {
+	case rows := <-done:
+		var got []string
+		for _, row := range rows {
+			got = append(got, row.ID)
+			if !row.Attached {
+				t.Errorf("列表在探测提交前组装: %s", row.ID)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("乱序回包后的列表 = %v，期待 %v", got, want)
+		}
+	case <-ctx.Done():
+		t.Fatal("等待列表返回超时")
+	}
+	probeMu.Lock()
+	gotPeak := peak
+	probeMu.Unlock()
+	if gotPeak != limit {
+		t.Fatalf("%d 台 worker 的探测峰值并发 = %d，期待 %d", len(want), gotPeak, limit)
+	}
+}
+
+func TestWorkerProbeCancellationThroughEntryPoints(t *testing.T) {
+	for _, stage := range []string{"discover", "draining", "live", "watch-draining"} {
+		t.Run(stage, func(t *testing.T) {
+			m := testManager(t)
+			id := newID()
+			path := filepath.Join(m.workersDir, id+".sock")
+			switch stage {
+			case "draining", "watch-draining":
+				now := time.Now()
+				m.registry[id] = regEntry{Name: id, CreatedAt: now, EndedAt: &now}
+				m.drainingSockets = map[string]string{id: path}
+			case "live":
+				now := time.Now()
+				m.registry[id] = regEntry{Name: id, CreatedAt: now}
+				m.sessions[id] = &workerHandle{uuid: id, name: id, socketPath: path, createdAt: now}
+			}
+			wantEntry, wantRegistered := m.registry[id]
+			wantHandle, wantDraining := m.sessions[id], m.drainingSockets[id]
+			listener, err := listenWorker(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			_ = listener.SetDeadline(time.Now().Add(3 * time.Second))
+			started, peerDone := make(chan error, 1), make(chan error, 1)
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					started <- err
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+				kind, body, err := readFrame(conn)
+				var req handshakeReq
+				if err != nil || kind != ftHandshake || json.Unmarshal(body, &req) != nil || req.Op != "probe" || req.UUID != id {
+					started <- fmt.Errorf("探测握手 = %v %q: %v", kind, body, err)
+					return
+				}
+				started <- nil
+				// An EOF before the server's two-second read timeout proves cancellation closed the socket.
+				_, err = conn.Read(make([]byte, 1))
+				peerDone <- err
+			}()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan struct{})
+			if stage == "watch-draining" {
+				go func() {
+					defer close(done)
+					m.watchWorkers(ctx, time.Millisecond)
+				}()
+			} else {
+				handler := m.handler()
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					defer close(done)
+					handler.ServeHTTP(w, r)
+				}))
+				defer server.Close()
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/term", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				go func() {
+					if res, err := server.Client().Do(req); err == nil {
+						_ = res.Body.Close()
+					}
+				}()
+			}
+			if err := <-started; err != nil {
+				t.Fatal(err)
+			}
+			cancel()
+			if err := <-peerDone; !errors.Is(err, io.EOF) {
+				t.Fatalf("取消未关闭在途探测 socket: %v", err)
+			}
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("取消后入口未返回")
+			}
+			m.mu.Lock()
+			entry, registered := m.registry[id]
+			handle, draining := m.sessions[id], m.drainingSockets[id]
+			m.mu.Unlock()
+			if entry != wantEntry || registered != wantRegistered || handle != wantHandle || draining != wantDraining {
+				t.Fatal("取消的探测变更了会话或注册表")
+			}
+			if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSocket == 0 {
+				t.Fatalf("取消后 worker socket 未保留: %v", err)
+			}
+		})
+	}
 }
 
 func TestDropStalePreservesUnrelatedProcess(t *testing.T) {

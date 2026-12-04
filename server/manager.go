@@ -28,6 +28,7 @@ import (
 var uuidRe = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
 const lastActiveLayout = "2006-01-02T15:04:05.000Z"
+const maxConcurrentProbes = 8
 
 // errDuplicate 表示与活会话重名（HTTP 409）。
 var (
@@ -192,7 +193,7 @@ func (m *manager) syncRegistryEntryLocked(id string) {
 // recoverWorkers is startup-only. A missing socket marks a previously
 // registered session ended; transient errors preserve its registration.
 func (m *manager) recoverWorkers() {
-	present, err := m.scanWorkers(true)
+	present, err := m.scanWorkersContext(context.Background(), true)
 	if err != nil {
 		return
 	}
@@ -203,8 +204,15 @@ func (m *manager) recoverWorkers() {
 	}
 }
 
-// scanWorkers discovers new IDs. Already managed workers are probed by list.
 func (m *manager) scanWorkers(recovering bool) (map[string]bool, error) {
+	return m.scanWorkersContext(context.Background(), recovering)
+}
+
+// scanWorkersContext discovers new IDs. Already managed workers are probed by list.
+func (m *manager) scanWorkersContext(ctx context.Context, recovering bool) (map[string]bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(m.workersDir)
 	if err != nil {
 		log.Printf("扫描 worker 目录失败: %v", err)
@@ -213,6 +221,9 @@ func (m *manager) scanWorkers(recovering bool) (map[string]bool, error) {
 	present := make(map[string]bool)
 	var scanErr error
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		id, ok := strings.CutSuffix(e.Name(), ".sock")
 		if !ok || !uuidRe.MatchString(id) || e.Type()&os.ModeSocket == 0 {
 			continue
@@ -227,22 +238,29 @@ func (m *manager) scanWorkers(recovering bool) (map[string]bool, error) {
 			continue
 		}
 		if ended {
-			if m.reconcileDraining(id, filepath.Join(m.workersDir, e.Name())) {
+			if m.reconcileDrainingContext(ctx, id, filepath.Join(m.workersDir, e.Name())) {
 				delete(present, id)
 			}
 			continue
 		}
-		_, err := m.discover(id, "", recovering)
+		_, err := m.discoverContext(ctx, id, "", recovering)
 		if staleSocket(err) {
 			delete(present, id)
 		} else if err != nil && !recovering && !errors.Is(err, errNotFound) {
 			scanErr = errors.Join(scanErr, fmt.Errorf("发现 worker %s: %w", id, err))
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return present, scanErr
 }
 
 func (m *manager) discover(id, name string, recovering bool) (*workerHandle, error) {
+	return m.discoverContext(context.Background(), id, name, recovering)
+}
+
+func (m *manager) discoverContext(ctx context.Context, id, name string, recovering bool) (*workerHandle, error) {
 	path := filepath.Join(m.workersDir, id+".sock")
 	m.mu.Lock()
 	_, pending := m.pendingIDs[id]
@@ -252,9 +270,16 @@ func (m *manager) discover(id, name string, recovering bool) (*workerHandle, err
 		return nil, errNotFound
 	}
 
-	ack, err := probeWorker(path, id)
+	ack, err := probeWorkerContext(ctx, path, id)
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return nil, cancelErr
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return nil, cancelErr
+	}
 	if staleSocket(err) {
-		m.mu.Lock()
 		if _, pending := m.pendingIDs[id]; !pending && m.sessions[id] == nil {
 			if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSocket != 0 {
 				if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
@@ -262,7 +287,6 @@ func (m *manager) discover(id, name string, recovering bool) (*workerHandle, err
 				}
 			}
 		}
-		m.mu.Unlock()
 		return nil, err
 	}
 	if err != nil && !recovering {
@@ -270,18 +294,14 @@ func (m *manager) discover(id, name string, recovering bool) (*workerHandle, err
 	}
 	if err == nil && !ack.readyFor(id) {
 		if recovering && ack.endingFor(id) {
-			m.mu.Lock()
 			if _, registered := m.registry[id]; registered {
 				m.registryEndLocked(id)
 				m.trackDrainingLocked(id, path)
 			}
-			m.mu.Unlock()
 		}
 		return nil, fmt.Errorf("%w: probe op=%q uuid=%q ok=%t reason=%q", errNotReady, ack.Op, ack.UUID, ack.OK, ack.Reason)
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	reg, registered := m.registry[id]
 	if _, pending := m.pendingIDs[id]; pending || reg.EndedAt != nil {
 		return nil, errNotFound
@@ -643,10 +663,14 @@ func (m *manager) removeDrainingLocked(id, path string) error {
 	return nil
 }
 
-// dropStale is only for a live handle whose socket has failed dialing.
 func (m *manager) dropStale(id string, h *workerHandle) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.dropStaleLocked(id, h)
+}
+
+// dropStaleLocked is only for a live handle whose socket has failed dialing.
+func (m *manager) dropStaleLocked(id string, h *workerHandle) {
 	if m.markEnded(id, h) {
 		if err := m.removeDrainingLocked(id, h.socketPath); err != nil {
 			log.Print(err)
@@ -654,11 +678,17 @@ func (m *manager) dropStale(id string, h *workerHandle) {
 	}
 }
 
-func (m *manager) reconcileDraining(id, path string) bool {
+func (m *manager) reconcileDrainingContext(ctx context.Context, id, path string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	_, statErr := os.Lstat(path)
 	stale := errors.Is(statErr, os.ErrNotExist)
 	if !stale {
-		_, err := probeWorker(path, id)
+		_, err := probeWorkerContext(ctx, path, id)
+		if ctx.Err() != nil {
+			return false
+		}
 		stale = staleSocket(err)
 		if err != nil && !stale {
 			log.Printf("探测收尾中的 worker %s 失败: %v", id, err)
@@ -666,6 +696,9 @@ func (m *manager) reconcileDraining(id, path string) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
 	if _, pending := m.pendingIDs[id]; pending || m.sessions[id] != nil || m.registry[id].EndedAt == nil {
 		return false
 	}
@@ -699,18 +732,30 @@ func (m *manager) applyStatus(h *workerHandle, snapshot statusSnapshot) {
 }
 
 func (m *manager) reconcileWorker(h *workerHandle) {
-	ack, err := probeWorker(h.socketPath, h.uuid)
+	m.reconcileWorkerContext(context.Background(), h)
+}
+
+func (m *manager) reconcileWorkerContext(ctx context.Context, h *workerHandle) {
+	if ctx.Err() != nil {
+		return
+	}
+	ack, err := probeWorkerContext(ctx, h.socketPath, h.uuid)
+	if ctx.Err() != nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	switch {
 	case staleSocket(err):
-		m.dropStale(h.uuid, h)
+		m.dropStaleLocked(h.uuid, h)
 	case err != nil:
 		log.Printf("对账 worker %s 失败: %v", h.uuid, err)
 	case ack.endingFor(h.uuid):
-		m.mu.Lock()
 		m.markEnded(h.uuid, h)
-		m.mu.Unlock()
 	case ack.readyFor(h.uuid):
-		m.mu.Lock()
 		if m.sessions[h.uuid] == h {
 			if reg := m.registry[h.uuid]; reg.Cwd == "" && ack.Cwd != "" {
 				reg.Cwd = ack.Cwd
@@ -725,7 +770,6 @@ func (m *manager) reconcileWorker(h *workerHandle) {
 			h.advanceActivityLocked(ack.LastActive)
 			m.applyStatus(h, ack.statusSnapshot)
 		}
-		m.mu.Unlock()
 	default:
 		log.Printf("对账 worker %s 握手不符: op=%q uuid=%q ok=%t reason=%q", h.uuid, ack.Op, ack.UUID, ack.OK, ack.Reason)
 	}
@@ -745,12 +789,33 @@ func (m *manager) reconcileWorkersContext(ctx context.Context) {
 		workers = append(workers, h)
 	}
 	m.mu.Unlock()
-	for _, h := range workers {
-		if ctx.Err() != nil {
-			return
+	m.reconcileWorkerBatch(ctx, workers)
+}
+
+// reconcileWorkerBatch sorts by immutable identity fields for list assembly.
+func (m *manager) reconcileWorkerBatch(ctx context.Context, workers []*workerHandle) {
+	sort.Slice(workers, func(i, j int) bool {
+		a, b := workers[i], workers[j]
+		if a.createdAt.Equal(b.createdAt) {
+			return a.uuid < b.uuid
 		}
-		m.reconcileWorker(h)
+		return a.createdAt.Before(b.createdAt)
+	})
+	slots := make(chan struct{}, maxConcurrentProbes)
+	var wg sync.WaitGroup
+schedule:
+	for _, h := range workers {
+		select {
+		case <-ctx.Done():
+			break schedule
+		case slots <- struct{}{}:
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			m.reconcileWorkerContext(ctx, h)
+		})
 	}
+	wg.Wait()
 }
 
 type listedSession struct {
@@ -766,7 +831,11 @@ type listedSession struct {
 
 // list publishes only the HTTP display fields. CLI and registry retain the launch directory.
 func (m *manager) list() []map[string]any {
-	items := m.listSessions()
+	return m.listContext(context.Background())
+}
+
+func (m *manager) listContext(ctx context.Context) []map[string]any {
+	items := m.listSessionsContext(ctx)
 	out := make([]map[string]any, 0, len(items))
 	home, _ := os.UserHomeDir()
 	for _, item := range items {
@@ -851,46 +920,43 @@ func (m *manager) workspaces() []string {
 }
 
 func (m *manager) listSessions() []listedSession {
-	_, _ = m.scanWorkers(false)
-	type workerSnapshot struct {
-		handle *workerHandle
-		state  workerHandle
+	return m.listSessionsContext(context.Background())
+}
+
+func (m *manager) listSessionsContext(ctx context.Context) []listedSession {
+	_, _ = m.scanWorkersContext(ctx, false)
+	if ctx.Err() != nil {
+		return nil
 	}
 	m.mu.Lock()
-	workers := make([]workerSnapshot, 0, len(m.sessions))
+	workers := make([]*workerHandle, 0, len(m.sessions))
 	for _, h := range m.sessions {
-		workers = append(workers, workerSnapshot{handle: h, state: *h})
+		workers = append(workers, h)
 	}
 	m.mu.Unlock()
-	sort.Slice(workers, func(i, j int) bool {
-		a, b := workers[i].state, workers[j].state
-		if a.createdAt.Equal(b.createdAt) {
-			return a.uuid < b.uuid
-		}
-		return a.createdAt.Before(b.createdAt)
-	})
+	m.reconcileWorkerBatch(ctx, workers)
 
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil
+	}
 	out := make([]listedSession, 0, len(workers))
-	for _, worker := range workers {
-		h, state := worker.handle, worker.state
-		m.reconcileWorker(h)
-		m.mu.Lock()
-		if m.sessions[state.uuid] != h {
-			m.mu.Unlock()
+	for _, h := range workers {
+		if m.sessions[h.uuid] != h {
 			continue
 		}
-		reg := m.registry[state.uuid]
+		reg := m.registry[h.uuid]
 		var lastActive string
 		if !h.lastActive.IsZero() {
 			lastActive = h.lastActive.Format(lastActiveLayout)
 		}
 		out = append(out, listedSession{
-			ID: state.uuid, Name: h.name, Attached: h.attached,
-			Created: state.createdAt.Format(time.RFC3339), Cwd: reg.Cwd, Cmd: reg.Cmd,
+			ID: h.uuid, Name: h.name, Attached: h.attached,
+			Created: h.createdAt.Format(time.RFC3339), Cwd: reg.Cwd, Cmd: reg.Cmd,
 			LastActive:     lastActive,
 			statusSnapshot: h.statusSnapshot,
 		})
-		m.mu.Unlock()
 	}
 	return out
 }

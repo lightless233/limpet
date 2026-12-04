@@ -31,7 +31,11 @@ func (w *wsConn) close(code websocket.StatusCode, reason string) {
 
 // probeWorker 探测一台 worker，不占 viewer。
 func probeWorker(path, uuid string) (handshakeAck, error) {
-	return workerOp(path, handshakeReq{Op: "probe", UUID: uuid}, 2*time.Second)
+	return probeWorkerContext(context.Background(), path, uuid)
+}
+
+func probeWorkerContext(ctx context.Context, path, uuid string) (handshakeAck, error) {
+	return workerOpContext(ctx, path, handshakeReq{Op: "probe", UUID: uuid}, 2*time.Second)
 }
 
 // killWorker 请求回收会话，worker 应答后自行回收与清理 socket。
@@ -45,7 +49,11 @@ func attachWorker(path, uuid string) (*frameConn, handshakeAck, error) {
 }
 
 func workerOp(path string, req handshakeReq, readBudget time.Duration) (handshakeAck, error) {
-	fc, ack, err := openWorker(path, req, readBudget)
+	return workerOpContext(context.Background(), path, req, readBudget)
+}
+
+func workerOpContext(ctx context.Context, path string, req handshakeReq, readBudget time.Duration) (handshakeAck, error) {
+	fc, ack, err := openWorkerContext(ctx, path, req, readBudget)
 	if err == nil {
 		_ = fc.close()
 	}
@@ -127,7 +135,7 @@ func (m *manager) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ws, err := websocket.Accept(w, r, nil)
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionContextTakeover})
 	if err != nil {
 		return // Accept 已写 HTTP 错误响应。
 	}

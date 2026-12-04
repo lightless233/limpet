@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -78,7 +80,8 @@ func TestHandshakeAndCrossOriginGuards(t *testing.T) {
 	t.Run("WS 同源升级与跨站拦截", func(t *testing.T) {
 		url := server.URL + "/api/ws/term/" + h.uuid
 		conn, res, err := websocket.Dial(ctx, url, &websocket.DialOptions{
-			HTTPHeader: http.Header{"Origin": {"https://cross-site.invalid"}},
+			HTTPHeader:      http.Header{"Origin": {"https://cross-site.invalid"}},
+			CompressionMode: websocket.CompressionContextTakeover,
 		})
 		if conn != nil {
 			conn.CloseNow()
@@ -87,18 +90,106 @@ func TestHandshakeAndCrossOriginGuards(t *testing.T) {
 			t.Fatalf("跨站 WS 响应=%v, err=%v", res, err)
 		}
 
-		conn, _, err = websocket.Dial(ctx, url, &websocket.DialOptions{
+		conn, res, err = websocket.Dial(ctx, url, &websocket.DialOptions{
 			HTTPHeader: http.Header{"Origin": {server.URL}},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer conn.CloseNow()
+		if ext := res.Header.Get("Sec-WebSocket-Extensions"); ext != "" {
+			t.Fatalf("未提供压缩 offer，服务端仍返回 %q", ext)
+		}
 		kind, body, err := conn.Read(ctx)
 		if err != nil || kind != websocket.MessageText || string(body) != `{"type":"ready","cols":80,"rows":24,"fullWidth":true}` {
 			t.Fatalf("同源接入的首帧 = %v %q, err=%v", kind, body, err)
 		}
 	})
+}
+
+func TestTerminalWSCompression(t *testing.T) {
+	m := testManager(t)
+	id := newID()
+	path := filepath.Join(m.workersDir, id+".sock")
+	m.sessions[id] = &workerHandle{uuid: id, socketPath: path}
+	listener, err := listenWorker(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	attached := make(chan net.Conn, 1)
+	go func() {
+		c, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		kind, body, err := readFrame(c)
+		var req handshakeReq
+		if err != nil || kind != ftHandshake || json.Unmarshal(body, &req) != nil || req.Op != "attach" || req.UUID != id {
+			_ = c.Close()
+			return
+		}
+		if err := writeJSONFrame(c, ftHandshakeAck, handshakeAck{Op: "attach", UUID: id, OK: true}); err != nil {
+			_ = c.Close()
+			return
+		}
+		attached <- c
+	}()
+
+	server := httptest.NewServer(m.handler())
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, res, err := websocket.Dial(ctx, server.URL+"/api/ws/term/"+id, &websocket.DialOptions{
+		CompressionMode: websocket.CompressionContextTakeover,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	var worker net.Conn
+	select {
+	case worker = <-attached:
+		defer worker.Close()
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if ext := res.Header.Get("Sec-WebSocket-Extensions"); ext != "permessage-deflate" {
+		t.Fatalf("终端协商扩展 = %q", ext)
+	}
+	check := func(frame frameType, payload []byte, wantKind websocket.MessageType, want []byte) {
+		t.Helper()
+		if err := writeFrame(worker, frame, payload); err != nil {
+			t.Fatal(err)
+		}
+		kind, body, err := conn.Read(ctx)
+		if err != nil || kind != wantKind || !bytes.Equal(body, want) {
+			t.Fatalf("收到消息类型 %v、长度 %d，期待类型 %v、长度 %d 且内容一致: %v", kind, len(body), wantKind, len(want), err)
+		}
+	}
+	check(ftReady, mustJSON(sizeMsg{Cols: 80, Rows: 24, FullWidth: true}), websocket.MessageText,
+		[]byte(`{"type":"ready","cols":80,"rows":24,"fullWidth":true}`))
+	output := bytes.Repeat([]byte("\x1b[1;1H\x1b[32mworking\x1b[0m"), 512)
+	check(ftOutput, output, websocket.MessageBinary, output)
+	check(ftOutput, output, websocket.MessageBinary, output)
+	check(ftLive, nil, websocket.MessageText, []byte(`{"type":"live"}`))
+
+	paste := bytes.Repeat([]byte("x"), wsReadLimit+1)
+	if err := conn.Write(ctx, websocket.MessageBinary, paste[:wsReadLimit]); err != nil {
+		t.Fatal(err)
+	}
+	kind, data, err := readFrame(worker)
+	if err != nil || kind != ftInput || !bytes.Equal(data, paste[:wsReadLimit]) {
+		t.Fatalf("解压后输入类型 %v、长度 %d，期待 %d 字节完整转发: %v", kind, len(data), wsReadLimit, err)
+	}
+	if err := conn.Write(ctx, websocket.MessageBinary, paste); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
+		t.Fatalf("解压后超限的关闭状态 = %v: %v", websocket.CloseStatus(err), err)
+	}
 }
 
 func TestRelayLegacyReadyAndExplicitResize(t *testing.T) {

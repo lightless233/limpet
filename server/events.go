@@ -211,7 +211,7 @@ func (m *manager) watchWorkers(ctx context.Context, interval time.Duration) {
 			if ctx.Err() != nil {
 				return
 			}
-			m.reconcileDraining(id, path)
+			m.reconcileDrainingContext(ctx, id, path)
 		}
 	}
 }

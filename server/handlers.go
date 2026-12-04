@@ -273,9 +273,13 @@ func (m *manager) handleCreateDir(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleList GET /api/term。活会话实时查询（逐 worker 探测）。
+// handleList GET /api/term。活会话实时查询。
 func (m *manager) handleList(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, m.list())
+	items := m.listContext(r.Context())
+	if r.Context().Err() != nil {
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
 }
 
 // handleClose POST /api/term/{id}/close。worker 回收整棵会话进程树
