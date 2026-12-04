@@ -1,7 +1,7 @@
 # Spec 026：全宽显示（替代锁定原宽）
 
 - **日期**：2026-12-04
-- **状态**：草案（修订二，待终审）
+- **状态**：已实施，待复核与真机终验
 - **关联与范围**：
   - 取代 [Spec 007](007-2026-11-26-web-ui-pwa-and-lock-width.md) 与 [Spec 018](018-2026-12-02-lock-width-restore-and-mobile-bracketed-paste.md) 中的「锁定原宽」交互与控制协议；
   - 涉及 `server/`（协议帧、Bridge 中继、Worker 尺寸决策）与 `web/`（顶栏按钮、轻提示、偏好与视口状态机）；不修改 SQLite schema、`deploy/install.sh` 或正式服配置；
