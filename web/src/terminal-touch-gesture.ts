@@ -6,7 +6,7 @@ import {
 } from './terminal-touch-scroll'
 import { canStartPinch } from './mobile-input'
 
-const DEAD_ZONE = 8
+export const TOUCH_DEAD_ZONE = 8
 const LONG_PRESS_MS = 420
 
 type ScrollGeometry = { cellHeight: number; outerTop: number; outerMax: number }
@@ -302,7 +302,7 @@ export function terminalTouchGesture(
       const { id, origin, time } = gesture
       const dx = point.clientX - origin.x
       const dy = point.clientY - origin.y
-      if (Math.hypot(dx, dy) < DEAD_ZONE) return
+      if (Math.hypot(dx, dy) < TOUCH_DEAD_ZONE) return
       options.interruptTap()
       resetGesture({ kind: 'blocked' })
       if (!event.cancelable || Math.abs(dy) <= Math.abs(dx)) return
@@ -342,7 +342,7 @@ export function terminalTouchGesture(
       return
     }
     if (ended.kind === 'consumed' || ended.kind === 'handle') consume(event)
-    if (ended.kind === 'pending' && Math.hypot(point.clientX - ended.origin.x, point.clientY - ended.origin.y) < DEAD_ZONE) {
+    if (ended.kind === 'pending' && Math.hypot(point.clientX - ended.origin.x, point.clientY - ended.origin.y) < TOUCH_DEAD_ZONE) {
       if (ended.exit) {
         consume(event)
         selection.clear()

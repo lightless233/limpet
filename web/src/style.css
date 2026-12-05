@@ -712,6 +712,7 @@ dialog.session-dialog[open]::backdrop {
     -webkit-user-select: none;
     user-select: none;
   }
+  .terminal-host .xterm-helper-textarea { pointer-events: none; }
   .terminal-viewport:not(.terminal-locked) .terminal-frame {
     overflow: hidden auto;
     overscroll-behavior: contain;

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { parseUnifiedDiff, alignSplitDiff } from '../src/project-diff.ts'
-import { extractProjectPaths, projectTerminalLinks } from '../src/project-terminal-links.ts'
+import { extractProjectPaths, parseProjectOscURI, projectTerminalLinks } from '../src/project-terminal-links.ts'
 import { projectPanelWidths } from '../src/project-panel-layout.ts'
 import { projectMarkdownLink } from '../src/project-markdown.ts'
 
@@ -75,6 +75,29 @@ test('soft-wrapped project paths map logical text back to wide cells including a
   }]
   assert.deepEqual(projectTerminalLinks(buffer, 9, 1), expected)
   assert.deepEqual(projectTerminalLinks(buffer, 9, 2), expected)
+})
+
+test('OSC 8 local file URIs decode paths and carry an optional line and column', () => {
+  for (const [uri, path, line, column] of [
+    ['file:///repo/%E4%B8%AD%E6%96%87%20file.go', '/repo/中文 file.go'],
+    ['file://localhost/repo/plan.md#L10', '/repo/plan.md', 10],
+    ['file:///repo/plan.md#L10-L20', '/repo/plan.md', 10],
+    ['file:///repo/demo.go:42', '/repo/demo.go', 42],
+    ['file:///repo/demo.go:42:5', '/repo/demo.go', 42, 5],
+  ]) {
+    assert.deepEqual(parseProjectOscURI(uri), { kind: 'file', target: { path, line, column } }, uri)
+  }
+})
+
+test('OSC 8 URI whitelist allows only web URLs and well-formed local file URIs', () => {
+  for (const href of ['https://example.test/ref', 'http://example.test/ref']) {
+    assert.deepEqual(parseProjectOscURI(href), { kind: 'external', href })
+  }
+  for (const uri of [
+    'file://evil.com/repo/demo.go', 'file:///repo/bad%ZZ.go', 'file:///repo/bad%E4.go', 'file:///repo/%00.go',
+    'javascript:window.__xss=1', 'data:text/plain,hi', 'vbscript:msgbox(1)', 'blob:https://example.test/id',
+    'mailto:dev@example.test', 'ftp://example.test/ref', '/repo/demo.go',
+  ]) assert.equal(parseProjectOscURI(uri), undefined, uri)
 })
 
 test('three-column layout yields within the desktop breakpoint while retaining usable panes', () => {

@@ -291,14 +291,15 @@
 ### 4.3 终端路径点击跳转契约
 - **识别与宽字符坐标映射**：
   - 在 `TerminalView.vue` 注册自定义 xterm `ILinkProvider`（注册顺序保持 OSC 8 与 `WebLinksAddon` 优先，不拦截 `http(s)://` / `mailto:`）；
+  - OSC 8 链接使用底层 URI，显示文字可以是「Spec 005」等标签。仅接受 `http:`、`https:` 和 host 为空或 `localhost` 的 `file:`。本地文件解码百分号编码，支持 `#L10`、`#L10-L20`（定位起始行）及路径末尾的 `:42`、`:42:5`。拒绝远端文件 host、畸形文件编码和其他协议；
   - 合并 xterm `isWrapped` 软折行后提取路径候选（`path:line`、`path:line:col`、`path(line,col)`、`path#Lline`、`./...`、`a/` `b/`、项目内绝对路径与常见根目录文件名），过滤 URL 与 `host:port`；
   - 将正则字符串索引经 buffer cell 宽度映射到 xterm 一基闭区间 `range`（参考 `@xterm/addon-web-links` 的 `_mapStrIdx` 宽字符处理），保证含中文、emoji、组合字及软折行的文本点击坐标零偏移（明确边界：TUI 自行插入硬换行或框线 `│` 切碎的路径不做启发式拼接）。
 - **桌面端事件归属（`pointer: fine`）**：
-  - 普通终端（`terminal.modes.mouseTrackingMode === 'none'`）：走原生 xterm `ILinkProvider`（悬停下划线、无选区 `!terminal.hasSelection()` 单击触发 `/resolve`）；
-  - **TUI 鼠标追踪开启时（`terminal.modes.mouseTrackingMode !== 'none'`）**：普通单击完全归 TUI，绝不同时触发面板打开；**仅 `Ctrl`（Windows/Linux）或 `Cmd`（macOS）+ 左键单击**触发路径跳转，且不依赖被拦截后失活的 `Linkifier` 冒泡——在终端容器 `mousedown`（capture）阶段直接复用宽字符 buffer cell 路径查找函数命中候选路径，记录待激活目标并阻断按下事件传播；在无拖动的匹配 `mouseup`（capture）阶段同样阻断抬起事件传播（确保该次点击不向 PTY 发送任何鼠标帧），并独立调用同一 `/resolve` + 面板跳转入口；
+  - 普通终端（`terminal.modes.mouseTrackingMode === 'none'`）：无选区时，明文路径通过 xterm `ILinkProvider` 单击触发 `/resolve`。OSC 8 由 xterm `linkHandler` 接管，本地文件走同一个 `/resolve`，网页用带 `noopener,noreferrer` 的新窗口打开。刷新并重新接入后，快照重放中的 OSC 8 文件链接仍支持定位；
+  - **TUI 鼠标追踪开启时（`terminal.modes.mouseTrackingMode !== 'none'`）**：普通单击归 TUI。**仅 `Ctrl`（Windows/Linux）或 `Cmd`（macOS）+ 左键单击**激活链接，capture 阶段先用 buffer cell 命中悬停 OSC 8 范围，再查明文路径。命中后阻断 `mousedown` 和匹配的 `mouseup`，确认无拖动后按普通模式打开文件或网页，该次点击向 PTY 上报零鼠标帧；
   - 命中文件则打开面板定位并高亮目标行（Markdown 带行号自动切源码）；命中目录则进入该目录；未命中弹轻提示「项目内未找到：<target>」不抢终端焦点。
 - **移动端事件归属（`pointer: coarse`）**：
-  - 不依赖 xterm 的 `ILink.activate` 兼容鼠标路径；直接复用 `terminal-touch-gesture.ts` 已判定的**干净短轻点**（无长按选区、无捏合、无滚动位移），按触点映射 buffer cell 查该逻辑行是否命中候选路径；
+  - 明文路径直接复用 `terminal-touch-gesture.ts` 判定的**干净短轻点**（无长按选区、无捏合、无滚动位移），按触点映射 buffer cell。OSC 8 的兼容鼠标激活还须匹配同一次轻点的触点和链接范围，并在 500 ms 内发生。仅本地文件链接可触发胶囊，网页链接不触发应用导航；
   - 命中候选时静默请求 `/resolve`，请求绑定 `(sessionId, connectionEpoch, tapToken)`，期间若发生滚动、输入、切会话或失活立即作废；
   - 仅当回包 `exists === true` 且代次仍有效时，在快捷键条上方弹出可关闭胶囊 `打开 <短路径>[:行号]`（胶囊携带该次 `/resolve` 返回的 `projectKey`，与选区浮条、OSC 52 提示协调互斥，滚动/输入/切会话/6s 后自动收起）；未命中静默忽略，不打扰输入与手势；点胶囊以该 `projectKey` 对齐并打开全屏抽屉直达目标文件与行号。
 
