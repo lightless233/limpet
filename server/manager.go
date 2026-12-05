@@ -49,6 +49,7 @@ type workerHandle struct {
 	name       string
 	createdAt  time.Time
 	lastActive time.Time // guarded by manager.mu
+	pid        int       // guarded by manager.mu
 	socketPath string
 	logPath    string
 	attached   bool
@@ -308,6 +309,7 @@ func (m *manager) discoverContext(ctx context.Context, id, name string, recoveri
 	}
 	if h := m.sessions[id]; h != nil {
 		if err == nil {
+			h.pid = ack.PID
 			h.advanceActivityLocked(ack.LastActive)
 			m.applyStatus(h, ack.statusSnapshot)
 		}
@@ -350,10 +352,10 @@ func (m *manager) discoverContext(ctx context.Context, id, name string, recoveri
 	h := &workerHandle{
 		uuid: id, name: reg.Name, createdAt: reg.CreatedAt,
 		socketPath: path, logPath: filepath.Join(m.workersDir, id+".log"),
-		attached: ack.Busy,
 	}
 	m.sessions[id] = h
 	if err == nil {
+		h.pid, h.attached = ack.PID, ack.Busy
 		h.advanceActivityLocked(ack.LastActive)
 		m.applyStatus(h, ack.statusSnapshot)
 	}
@@ -495,7 +497,7 @@ func (m *manager) create(name string, config *webLaunchConfig, autoName bool) (*
 
 	h := &workerHandle{
 		uuid: id, name: name, createdAt: createdAt,
-		socketPath: sockPath, logPath: logPath, attached: readyAck.Busy,
+		socketPath: sockPath, logPath: logPath, pid: readyAck.PID, attached: readyAck.Busy,
 	}
 	m.mu.Lock()
 	reg := regEntry{Name: name, CreatedAt: h.createdAt, Cwd: config.Cwd, Cmd: config.Cmd}
@@ -757,6 +759,7 @@ func (m *manager) reconcileWorkerContext(ctx context.Context, h *workerHandle) {
 		m.markEnded(h.uuid, h)
 	case ack.readyFor(h.uuid):
 		if m.sessions[h.uuid] == h {
+			h.pid = ack.PID
 			if reg := m.registry[h.uuid]; reg.Cwd == "" && ack.Cwd != "" {
 				reg.Cwd = ack.Cwd
 				if reg.Cmd == "" {
