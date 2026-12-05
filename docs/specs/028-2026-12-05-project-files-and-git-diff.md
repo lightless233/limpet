@@ -1,7 +1,7 @@
 # Spec 028：项目文件只读浏览、Git Diff 审阅与终端路径跳转
 
 - **日期**：2026-12-05（修订三）
-- **状态**：已实施，待复核
+- **状态**：已实施并验收
 - **关联与范围**：
   - 涉及 `server/`（worker PID 记录、按需 `/proc` 实时工作目录探测、基于 `os.Root` 的只读项目文件与 Git 查询 HTTP API、路径解析与跨请求项目身份校验）与 `web/`（桌面三栏可调宽面板 / 移动全屏抽屉、变更与最近 Commit Diff 查看器、文件树与代码/Markdown/图片预览、终端路径点击跳转）；
   - 不修改 worker 二进制协议、SQLite schema、`tests/limet-reconnect-browser-test.mjs` 或 `deploy/install.sh`；
