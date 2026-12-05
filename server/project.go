@@ -166,7 +166,7 @@ func projectRelative(root, path string) (string, bool) {
 func projectGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	flags := []string{"--no-pager", "-C", dir, "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", args[0]}
 	if args[0] == "diff" || args[0] == "diff-tree" {
-		flags = append(flags, "--no-ext-diff", "--no-textconv")
+		flags = append(flags, "--no-ext-diff", "--no-textconv", "--no-color")
 	}
 	cmd := exec.CommandContext(ctx, "git", append(flags, args[1:]...)...)
 	for _, entry := range os.Environ() {
