@@ -31,6 +31,25 @@ test('project paths recognize common file references while leaving URLs and host
   ])
 })
 
+test('terminal path wrappers keep line positions and preserve brackets in filenames', () => {
+  const cases = [
+    ['`server/handlers.go:42`', 'server/handlers.go', 42, 'server/handlers.go:42'],
+    ['`server/handlers.go`:42', 'server/handlers.go', 42, 'server/handlers.go`:42'],
+    ['[server/handlers.go:42]', 'server/handlers.go', 42, 'server/handlers.go:42'],
+    ['src/[id].vue:10', 'src/[id].vue', 10, 'src/[id].vue:10'],
+    ['[src/[id].vue:10]', 'src/[id].vue', 10, 'src/[id].vue:10'],
+    ['[dir]/file[name]', '[dir]/file[name]', undefined, '[dir]/file[name]'],
+    ['`sub/space name.go`:15', 'sub/space name.go', 15, 'sub/space name.go`:15'],
+  ]
+  for (const [token, path, line, range] of cases) {
+    const source = '中文 ' + token
+    const hits = extractProjectPaths(source)
+    assert.equal(hits.length, 1, token)
+    const [hit] = hits
+    assert.deepEqual([hit.path, hit.line, source.slice(hit.start, hit.end)], [path, line, range], token)
+  }
+})
+
 test('soft-wrapped project paths map logical text back to wide cells including a surrogate pair', () => {
   const lines = [
     { chars: ['中', '', ' ', 's', 'r', 'c', '/', '😀', ''], widths: [2, 0, 1, 1, 1, 1, 1, 2, 0] },

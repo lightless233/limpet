@@ -42,6 +42,17 @@ var (
 	}
 )
 
+func projectFileLanguage(name string) string {
+	switch strings.ToLower(path.Base(name)) {
+	case "makefile", "gnumakefile":
+		return "makefile"
+	case "dockerfile", "containerfile":
+		return "dockerfile"
+	default:
+		return projectLanguages[strings.ToLower(path.Ext(name))]
+	}
+}
+
 func cleanProjectPath(raw string, allowRoot bool) (string, error) {
 	if strings.HasPrefix(raw, "/") || strings.ContainsAny(raw, "\x00\\") {
 		return "", projectError{http.StatusBadRequest, errors.New("路径必须为项目相对路径")}
@@ -286,13 +297,7 @@ func (m *manager) handleProjectFile(w http.ResponseWriter, r *http.Request) {
 				result.Kind = "binary"
 			} else {
 				result.Kind, result.Content = "text", string(content)
-				result.Language = projectLanguages[ext]
-				switch strings.ToLower(result.Name) {
-				case "makefile", "gnumakefile":
-					result.Language = "makefile"
-				case "dockerfile", "containerfile":
-					result.Language = "dockerfile"
-				}
+				result.Language = projectFileLanguage(name)
 				result.IsMarkdown = result.Language == "markdown"
 				result.LineCount = projectLineCount(content)
 			}

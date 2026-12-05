@@ -11,20 +11,43 @@ export interface ProjectTerminalLink extends ProjectPathTarget {
   range: IBufferRange
 }
 
-const tokenPattern = /"[^"\n]+"(?::\d+(?::\d+)?|#L\d+|\(\d+(?:,\d+)?\))?|'[^'\n]+'(?::\d+(?::\d+)?|#L\d+|\(\d+(?:,\d+)?\))?|[^\s<>"'|│]+/g
+const tokenPattern = /(?:"[^"\n]+"|'[^'\n]+'|`[^`\n]+`)(?::\d+(?::\d+)?|#L\d+|\(\d+(?:,\d+)?\))?|[^\s<>"'|│]+/g
 const positions = /(?::(\d+)(?::(\d+))?|\((\d+)(?:,(\d+))?\)|#L(\d+))$/
 const commonFiles = /^(?:Makefile|GNUmakefile|Dockerfile|Containerfile|Gemfile|Rakefile|LICENSE|COPYING)$/i
+
+function hasOuterBrackets(text: string) {
+  if (!text.startsWith('[') || !text.endsWith(']')) return false
+  let depth = 0
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '[') depth++
+    else if (text[i] === ']' && --depth === 0) return i === text.length - 1
+  }
+  return false
+}
 
 export function extractProjectPaths(line: string) {
   const paths: (ProjectPathTarget & { start: number; end: number })[] = []
   for (const match of line.matchAll(tokenPattern)) {
     const token = match[0]
     const opening = /^[({]+/.exec(token)?.[0].length ?? 0
+    let start = match.index + opening
     let text = token.slice(opening).replace(/[.,;:!?}]+$/, '')
     while (text.endsWith(')') && !positions.test(text)) text = text.slice(0, -1)
+    if (hasOuterBrackets(text)) {
+      text = text.slice(1, -1)
+      start++
+    }
+    if (text.startsWith('`') && text.endsWith('`')) {
+      text = text.slice(1, -1)
+      start++
+    }
+    const end = start + text.length
     const suffix = positions.exec(text)
     let path = suffix ? text.slice(0, suffix.index) : text
-    if (/^["']/.test(path) && path.endsWith(path[0]!)) path = path.slice(1, -1)
+    if (/^["'`]/.test(path) && path.endsWith(path[0]!)) {
+      if (path.startsWith('`')) start++
+      path = path.slice(1, -1)
+    }
     if (path.startsWith('file://')) path = path.slice('file://'.length)
     if (!path || path === '.' || path === '..' || /^(?:\w+:|\/\/)/.test(path) ||
       /^\d+(?:\.\d+)*$/.test(path)) continue
@@ -34,7 +57,7 @@ export function extractProjectPaths(line: string) {
     paths.push({
       path, line: number === undefined ? undefined : Number(number),
       column: column === undefined ? undefined : Number(column),
-      start: match.index + opening, end: match.index + opening + text.length,
+      start, end,
     })
   }
   return paths

@@ -254,7 +254,7 @@ function activateSession(id?: string, name?: string) {
 }
 
 type PageState = { limpetEpoch: string; limpetSession?: string; limpetName?: string; limpetPanel?: true }
-const pageEpoch = crypto.randomUUID()
+const pageEpoch = crypto.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
 let panelBackPending = false
 let afterPanelBack: (() => void) | undefined
 

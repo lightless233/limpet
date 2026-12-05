@@ -7,7 +7,7 @@ import { alignSplitDiff, parseUnifiedDiff } from '../project-diff'
 import { highlightCode, highlightFileLines } from '../project-highlight'
 import { markdownSlug, projectMarkdownLink } from '../project-markdown'
 import {
-  ProjectAPIError, ProjectChanged, projectURL, requestProject,
+  ProjectChanged, projectURL, requestProject,
   type ProjectChanges, type ProjectCommit, type ProjectCommitChange, type ProjectCommitDetails,
   type ProjectDiff, type ProjectDirectory, type ProjectFile, type ProjectInfo,
   type ProjectLocation, type ProjectRequest, type ProjectScope, type ProjectWorkingChange,
@@ -27,7 +27,6 @@ const expanded = shallowRef<ProjectCommitDetails>()
 const directory = shallowRef<ProjectDirectory>()
 const file = shallowRef<ProjectFile>()
 const diff = shallowRef<ProjectDiff>()
-const original = shallowRef<ProjectFile>()
 const selected = shallowRef<{ change: ProjectWorkingChange | ProjectCommitChange; hash?: string }>()
 const tab = ref<'changes' | 'files'>('changes')
 const showHidden = ref(false)
@@ -43,16 +42,16 @@ const mode = ref<'unified' | 'split'>('unified')
 const body = useTemplateRef<HTMLElement>('body')
 const shell = useTemplateRef<HTMLElement>('shell')
 const markdown = useTemplateRef<HTMLElement>('markdown')
-const width = ref(0)
+const canSplit = ref(false)
 let requestController: AbortController | undefined
 
 watch(shell, (element, _, onCleanup) => {
   if (!element) return
-  const observer = new ResizeObserver(([entry]) => { width.value = entry!.contentRect.width })
+  const observer = new ResizeObserver(([entry]) => { canSplit.value = entry!.contentRect.width >= 560 })
   observer.observe(element)
   onCleanup(() => observer.disconnect())
 })
-watch(width, value => { if (value < 560) mode.value = 'unified' })
+watch(canSplit, value => { if (!value) mode.value = 'unified' })
 
 const fileLines = computed(() => file.value?.kind === 'text' && !(file.value.isMarkdown && markdownPreview.value)
   ? highlightFileLines(file.value.content, file.value.language) : [])
@@ -63,8 +62,20 @@ const markdownHTML = computed(() => file.value?.isMarkdown && markdownPreview.va
       FORBID_ATTR: ['style', 'srcset', 'target'],
     })
   : '')
-const diffLines = computed(() => parseUnifiedDiff(diff.value?.diff ?? ''))
-const splitRows = computed(() => mode.value === 'split' ? alignSplitDiff(diffLines.value) : [])
+const diffLines = computed(() => {
+  const patch = diff.value
+  return parseUnifiedDiff(patch?.diff ?? '').map(row => ({
+    ...row, html: row.kind === 'meta' ? '' : highlightCode(row.text, patch?.language),
+  }))
+})
+const splitRows = computed(() => alignSplitDiff(diffLines.value))
+const canOpenDiffFile = computed(() => {
+  const change = selected.value?.change
+  if (change && 'conflicted' in change && change.conflicted) {
+    return change.staged !== 'D' || change.unstaged !== 'D'
+  }
+  return diff.value?.fileExists === true
+})
 const breadcrumbs = computed(() => (directory.value?.path ?? '').split('/').filter(Boolean).map((name, index, parts) => ({
   name, path: parts.slice(0, index + 1).join('/'),
 })))
@@ -114,6 +125,12 @@ async function readFile(path: string, key: string, signal: AbortSignal, targetLi
   if (next && !signal.aborted) showFile(next, targetLine, targetFragment)
 }
 
+function readLocation(target: ProjectLocation, signal: AbortSignal) {
+  return target.kind === 'dir'
+    ? readDirectory(target.path, target.projectKey, signal)
+    : readFile(target.path, target.projectKey, signal, target.line)
+}
+
 function showFile(next: ProjectFile, targetLine?: number, targetFragment = '') {
   file.value = next
   tab.value = 'files'
@@ -136,7 +153,6 @@ async function load(target?: ProjectLocation) {
   file.value = undefined
   selected.value = undefined
   diff.value = undefined
-  original.value = undefined
   await run(async signal => {
     const next = await get<ProjectInfo>('project', signal)
     if (!next || signal.aborted) return
@@ -144,8 +160,7 @@ async function load(target?: ProjectLocation) {
     tab.value = next.isGit ? 'changes' : 'files'
     const key = next.projectKey
     if (target?.sessionId === props.sessionId && target.projectKey === key) {
-      if (target.kind === 'dir') await readDirectory(target.path, key, signal)
-      else await readFile(target.path, key, signal, target.line)
+      await readLocation(target, signal)
       return
     }
     if (next.isGit) {
@@ -163,7 +178,14 @@ async function load(target?: ProjectLocation) {
   })
 }
 
-watch(() => [props.sessionId, props.location] as const, ([, target]) => { void load(target) }, { immediate: true })
+watch(() => [props.sessionId, props.location] as const, ([sessionId, target]) => {
+  const loaded = project.value
+  if (target && loaded?.sessionId === sessionId && target.sessionId === sessionId && loaded.projectKey === target.projectKey) {
+    void run(signal => readLocation(target, signal))
+  } else {
+    void load(target)
+  }
+}, { immediate: true })
 watch(() => props.authExpired, value => {
   if (value) {
     requestController?.abort()
@@ -232,30 +254,21 @@ function readDiff() {
   const key = project.value?.projectKey
   if (!current || !key) return
   diff.value = undefined
-  original.value = undefined
   const { change, hash } = current
-  const conflicted = 'conflicted' in change && change.conflicted
-  const deleted = 'status' in change ? change.status === 'D' : (
-    scope.value === 'staged' && change.staged === 'D' ||
-    scope.value === 'unstaged' && change.unstaged === 'D' ||
-    scope.value === 'all' && !change.untracked && (change.unstaged === 'D' || change.staged === 'D')
-  )
   void run(async signal => {
-    if (!conflicted) {
-      const params: Record<string, string> = { path: change.path }
-      if (hash) params.commit = hash
-      else params.scope = scope.value
-      const next = await get<ProjectDiff>('git/diff', signal, params, key)
-      if (signal.aborted) return
-      diff.value = next
+    if ('conflicted' in change && change.conflicted) return
+    const params: Record<string, string> = { path: change.path }
+    if (hash) params.commit = hash
+    else params.scope = scope.value
+    // A porcelain rename belongs to its own scope. Git resolves the net pair for "all".
+    const status = 'scopes' in change
+      ? (scope.value === 'staged' ? change.staged : scope.value === 'unstaged' ? change.unstaged : '')
+      : change.status
+    if (change.oldPath && (status === 'R' || status === 'C')) {
+      params.oldPath = change.oldPath
     }
-    if (deleted) return
-    try {
-      const currentFile = await get<ProjectFile>('file', signal, { path: change.path }, key)
-      if (!signal.aborted) original.value = currentFile
-    } catch (failure) {
-      if (!(failure instanceof ProjectAPIError && [400, 403, 404].includes(failure.status))) throw failure
-    }
+    const next = await get<ProjectDiff>('git/diff', signal, params, key)
+    if (!signal.aborted) diff.value = next
   })
 }
 
@@ -263,7 +276,6 @@ function closeDiff() {
   requestController?.abort()
   selected.value = undefined
   diff.value = undefined
-  original.value = undefined
 }
 
 function toggleHidden(event: Event) {
@@ -271,9 +283,9 @@ function toggleHidden(event: Event) {
   openDirectory(directory.value?.path ?? project.value?.initialDir ?? '')
 }
 
-function checkRaw(current: ProjectFile, download: boolean) {
+function checkRaw(path: string, download: boolean) {
   const key = project.value?.projectKey
-  if (!key || file.value !== current && original.value !== current) return
+  if (!key) return
   void run(async signal => {
     const next = await get<ProjectInfo>('project', signal)
     if (!next || signal.aborted) return
@@ -282,11 +294,9 @@ function checkRaw(current: ProjectFile, download: boolean) {
       error.value = '图片加载失败'
       return
     }
-    const target = new URL(current.rawUrl, window.location.origin)
-    target.searchParams.set('download', '1')
     const link = document.createElement('a')
-    link.href = target.href
-    link.download = current.name
+    link.href = projectURL(props.sessionId, 'file/raw', { root: key, path, download: '1' })
+    link.download = path.split('/').at(-1) ?? path
     link.target = '_blank'
     link.rel = 'noopener'
     link.click()
@@ -388,13 +398,14 @@ function relativeCommitDate(date: string) {
               @click="scope = item; readDiff()">{{ scopeNames[item] }}</button>
           </div>
           <div class="project-diff-tools">
-            <div v-if="width >= 560 && diff?.diff" class="segmented" role="group" aria-label="Diff 布局">
+            <div v-if="canSplit && diff?.diff" class="segmented" role="group" aria-label="Diff 布局">
               <button type="button" :aria-pressed="mode === 'unified'" @click="mode = 'unified'">Unified</button>
               <button type="button" :aria-pressed="mode === 'split'" @click="mode = 'split'">Split</button>
             </div>
             <button v-if="diff?.diff" type="button" class="control" :aria-pressed="wrap" @click="wrap = !wrap">软换行</button>
-            <button v-if="original" type="button" class="control" @click="showFile(original)">查看完整文件</button>
-            <button v-if="original && diff && (diff.binary || diff.tooLarge)" type="button" class="control" @click="checkRaw(original, true)">下载</button>
+            <button v-if="canOpenDiffFile" type="button" class="control" @click="openFile(selected.change.path)">查看完整文件</button>
+            <button v-if="canOpenDiffFile && diff && (diff.binary || diff.tooLarge)" type="button" class="control"
+              @click="checkRaw(selected.change.path, true)">下载</button>
           </div>
           <p v-if="('conflicted' in selected.change && selected.change.conflicted) || diff?.conflicted" class="project-note">文件存在合并冲突</p>
           <p v-else-if="diff?.tooLarge" class="project-note">Diff 超过 {{ formatSize(diff.limitBytes) }}，无法预览</p>
@@ -407,11 +418,11 @@ function relativeCommitDate(date: string) {
               <div v-else class="project-split-row">
                 <div class="project-diff-line" :data-kind="row.left?.kind">
                   <span>{{ row.left?.oldLine }}</span>
-                  <code v-html="highlightCode(row.left?.text ?? '', original?.language)" />
+                  <code v-html="row.left?.html ?? ''" />
                 </div>
                 <div class="project-diff-line" :data-kind="row.right?.kind">
                   <span>{{ row.right?.newLine }}</span>
-                  <code v-html="highlightCode(row.right?.text ?? '', original?.language)" />
+                  <code v-html="row.right?.html ?? ''" />
                 </div>
               </div>
             </template>
@@ -421,7 +432,7 @@ function relativeCommitDate(date: string) {
               <div v-if="row.kind === 'meta'" class="project-diff-meta">{{ row.text }}</div>
               <div v-else class="project-diff-line" :data-kind="row.kind">
                 <span>{{ row.oldLine }}</span><span>{{ row.newLine }}</span>
-                <code v-html="highlightCode(row.text, original?.language)" />
+                <code v-html="row.html" />
               </div>
             </template>
           </div>
@@ -491,7 +502,7 @@ function relativeCommitDate(date: string) {
               <button type="button" class="icon-btn" aria-label="复制全文" title="复制全文" @click="copyFile"><AppIcon name="copy" /></button>
             </template>
             <span v-if="file.kind !== 'text'" class="project-file-size">{{ formatSize(file.size) }}</span>
-            <button type="button" class="control" @click="checkRaw(file, true)">下载</button>
+            <button type="button" class="control" @click="checkRaw(file.path, true)">下载</button>
           </div>
           <template v-if="file.kind === 'text'">
             <article v-if="file.isMarkdown && markdownPreview" ref="markdown" class="project-markdown" v-html="markdownHTML"
@@ -504,7 +515,7 @@ function relativeCommitDate(date: string) {
             </div>
           </template>
           <figure v-else-if="file.kind === 'image'" class="project-image">
-            <img :key="file.rawUrl" :src="file.rawUrl" :alt="file.name" @error="checkRaw(file, false)" />
+            <img :key="file.rawUrl" :src="file.rawUrl" :alt="file.name" @error="checkRaw(file.path, false)" />
           </figure>
           <p v-else class="project-note">
             {{ file.kind === 'binary' ? '二进制文件无法预览' : '文件超过 ' + formatSize(file.limitBytes ?? 1048576) + ' 预览上限' }}

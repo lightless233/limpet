@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -40,7 +41,8 @@ func TestProjectGitWorkingTreeHTTP(t *testing.T) {
 	write("index.js", "base\n")
 	testProjectGit(t, root, "add", "--", "index.js")
 	write("index.js", "base\nunstaged\n")
-	if got := diff("index.js", "all", 200); !strings.Contains(got["diff"].(string), "+unstaged") {
+	if got := diff("index.js", "all", 200); !strings.Contains(got["diff"].(string), "+unstaged") ||
+		got["language"] != "javascript" || got["fileExists"] != true {
 		t.Fatalf("unborn all omitted unstaged text: %v", got)
 	}
 	if got := diff("index.js", "staged", 200); strings.Contains(got["diff"].(string), "+unstaged") {
@@ -122,6 +124,59 @@ func TestProjectGitWorkingTreeHTTP(t *testing.T) {
 	request("commit/--help", nil, 400)
 	request("commit/0000000", nil, 404)
 	request("diff", url.Values{"path": {"index.js"}, "commit": {"--help"}}, 400)
+}
+
+func TestProjectCommitsUnbornBranchHTTP(t *testing.T) {
+	root, request := projectGitFixture(t)
+	testProjectGit(t, root, "commit", "--allow-empty", "-m", "existing history")
+	testProjectGit(t, root, "switch", "--orphan", "new-branch")
+	if got := request("commits", nil, http.StatusOK); got["isGit"] != true ||
+		got["emptyRepo"] != true || len(got["commits"].([]any)) != 0 {
+		t.Fatalf("unborn branch with history on another branch = %v", got)
+	}
+}
+
+func TestProjectGitDiffFileMetadataHTTP(t *testing.T) {
+	root, request := projectGitFixture(t)
+	name := filepath.Join(root, "demo.go")
+	writeLaunchFixture(t, name, "package demo\n", 0o600)
+	testProjectGit(t, root, "add", "--", "demo.go")
+	testProjectGit(t, root, "commit", "-m", "add Go source")
+	commit := testProjectGit(t, root, "rev-parse", "HEAD")
+	inside := filepath.Join(root, "inside")
+	outside := filepath.Join(t.TempDir(), "outside")
+	writeLaunchFixture(t, inside, "inside\n", 0o600)
+	writeLaunchFixture(t, outside, "outside\n", 0o600)
+
+	for _, tc := range []struct {
+		name   string
+		create func() error
+		exists bool
+	}{
+		{"regular", nil, true},
+		{"deleted", nil, false},
+		{"in-project absolute link", func() error { return os.Symlink(inside, name) }, true},
+		{"outside link", func() error { return os.Symlink(outside, name) }, false},
+		{"dangling link", func() error { return os.Symlink("missing", name) }, false},
+		{"directory", func() error { return os.Mkdir(name, 0o700) }, false},
+		{"FIFO", func() error { return syscall.Mkfifo(name, 0o600) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.create != nil {
+				if err := tc.create(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := request("diff", url.Values{"path": {"demo.go"}, "commit": {commit}}, http.StatusOK)
+			if got["language"] != "go" || got["fileExists"] != tc.exists ||
+				!strings.Contains(got["diff"].(string), "+package demo") {
+				t.Fatalf("historical diff and working-tree metadata = %v", got)
+			}
+			if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		})
+	}
 }
 
 func TestProjectGitMergeAndConflictHTTP(t *testing.T) {

@@ -34,8 +34,8 @@ export function parseUnifiedDiff(text: string): DiffLine[] {
   return result
 }
 
-export function alignSplitDiff(lines: DiffLine[]) {
-  const rows: { left?: DiffLine; right?: DiffLine; meta?: DiffLine }[] = []
+export function alignSplitDiff<T extends DiffLine>(lines: T[]) {
+  const rows: { left?: T; right?: T; meta?: T }[] = []
   let i = 0
   while (i < lines.length) {
     const line = lines[i]!
@@ -46,8 +46,8 @@ export function alignSplitDiff(lines: DiffLine[]) {
       rows.push({ left: line, right: line })
       i++
     } else {
-      const left: DiffLine[] = []
-      const right: DiffLine[] = []
+      const left: T[] = []
+      const right: T[] = []
       while (i < lines.length) {
         const change = lines[i]!
         if (change.kind === 'delete') left.push(change)

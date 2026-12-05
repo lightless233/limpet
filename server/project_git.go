@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -252,13 +254,22 @@ func (m *manager) handleProjectGitStatus(w http.ResponseWriter, r *http.Request)
 	result.Truncated = len(changes) > projectChangesLimit
 	result.Changes = changes[:min(len(changes), projectChangesLimit)]
 	if len(result.Changes) != 0 {
-		staged, err := p.gitStats(ctx, "--cached")
-		if err != nil {
-			writeProjectError(w, err)
-			return
+		var needStaged, needUnstaged bool
+		for _, row := range result.Changes {
+			needStaged = needStaged || slices.Contains(row.Scopes, "staged")
+			needUnstaged = needUnstaged || slices.Contains(row.Scopes, "unstaged")
 		}
-		unstaged, err := p.gitStats(ctx)
-		if err != nil {
+		var staged, unstaged map[string]projectGitCounts
+		var stagedErr, unstagedErr error
+		var stats sync.WaitGroup
+		if needStaged {
+			stats.Go(func() { staged, stagedErr = p.gitStats(ctx, "--cached") })
+		}
+		if needUnstaged {
+			stats.Go(func() { unstaged, unstagedErr = p.gitStats(ctx) })
+		}
+		stats.Wait()
+		if err := errors.Join(stagedErr, unstagedErr); err != nil {
 			writeProjectError(w, err)
 			return
 		}
@@ -316,27 +327,25 @@ func (m *manager) handleProjectCommits(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ctx := r.Context()
-	head, err := p.gitHead(ctx)
-	if err != nil {
-		writeProjectError(w, err)
-		return
-	}
 	result := struct {
 		ProjectKey string             `json:"projectKey"`
 		IsGit      bool               `json:"isGit"`
 		EmptyRepo  bool               `json:"emptyRepo"`
 		Commits    []projectGitCommit `json:"commits"`
-	}{p.key, p.isGit, head.EmptyRepo, []projectGitCommit{}}
-	if p.isGit && !head.EmptyRepo {
+	}{ProjectKey: p.key, IsGit: p.isGit, Commits: []projectGitCommit{}}
+	if p.isGit {
 		limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
 		if err != nil {
 			limit = 20
 		}
-		out, err := p.git(ctx, "log", "--no-show-signature", "-z", "-n", strconv.Itoa(min(50, max(1, limit))), projectCommitFormat)
+		out, err := p.git(r.Context(), "log", "--no-show-signature", "-z", "-n", strconv.Itoa(min(50, max(1, limit))), projectCommitFormat)
 		if err != nil {
-			writeProjectError(w, err)
-			return
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || !strings.Contains(string(exit.Stderr), "does not have any commits yet") {
+				writeProjectError(w, err)
+				return
+			}
+			result.EmptyRepo = true
 		}
 		fields := gitNULFields(out)
 		if len(fields)%5 != 0 {
@@ -437,6 +446,8 @@ type projectGitDiff struct {
 	TooLarge     bool   `json:"tooLarge"`
 	LimitBytes   int    `json:"limitBytes"`
 	EmptyNetDiff bool   `json:"emptyNetDiff"`
+	Language     string `json:"language"`
+	FileExists   bool   `json:"fileExists"`
 	Diff         string `json:"diff"`
 }
 
@@ -466,6 +477,18 @@ func (m *manager) handleProjectDiff(w http.ResponseWriter, r *http.Request) {
 			writeProjectError(w, err)
 		}
 		return
+	}
+	diff.Language = projectFileLanguage(name)
+	root, err := os.OpenRoot(p.root)
+	if err != nil {
+		writeProjectError(w, projectDiskError(err))
+		return
+	}
+	defer root.Close()
+	if relative, err := p.diskRelative(filepath.Join(p.root, name)); err == nil {
+		if info, err := root.Stat(relative); err == nil {
+			diff.FileExists = info.Mode().IsRegular()
+		}
 	}
 	writeJSON(w, http.StatusOK, diff)
 }
@@ -553,9 +576,6 @@ func (p projectContext) fileDiff(ctx context.Context, name, requestedOld, scope,
 	}
 	result.OldPath = change.OldPath
 	args := append(base, "-p", "--unified=3")
-	if change.Status == "C" {
-		args = append(args, "-C", "--diff-filter=C")
-	}
 	args = append(args, "--", literal)
 	if change.OldPath != "" {
 		args = append(args, ":(literal)"+change.OldPath)

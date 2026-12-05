@@ -98,6 +98,8 @@ export interface ProjectDiff {
   tooLarge: boolean
   limitBytes: number
   emptyNetDiff: boolean
+  language: string
+  fileExists: boolean
   diff: string
 }
 
