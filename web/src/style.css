@@ -80,19 +80,24 @@
 
 @media (min-width: 64rem) {
   .limpet-layout { grid-template-columns: var(--limpet-sidebar-width, 18rem) minmax(0, 1fr); }
+  .limpet-layout[data-project-panel] {
+    grid-template-columns: var(--limpet-sidebar-width) minmax(0, 1fr) var(--limpet-project-width);
+  }
 }
 
-.sidebar-resizer {
+.sidebar-resizer, .project-resizer {
   position: absolute;
   inset-block: 0;
-  left: calc(var(--limpet-sidebar-width, 18rem) - 3px);
   z-index: 10;
   width: 6px;
   cursor: col-resize;
   touch-action: none;
 }
 
-.sidebar-resizer::before {
+.sidebar-resizer { left: calc(var(--limpet-sidebar-width, 18rem) - 3px); }
+.project-resizer { right: calc(var(--limpet-project-width) - 3px); }
+
+:is(.sidebar-resizer, .project-resizer)::before {
   position: absolute;
   inset: 0 0 0 calc(50% - 0.5px);
   width: 1px;
@@ -102,19 +107,20 @@
   content: "";
 }
 
-.sidebar-resizer:hover::before {
+:is(.sidebar-resizer, .project-resizer):hover::before {
   opacity: 1;
   transition-delay: 150ms;
 }
 
-.sidebar-resizer:focus-visible,
-[data-sidebar-resizing="true"] .sidebar-resizer {
+:is(.sidebar-resizer, .project-resizer):focus-visible,
+[data-sidebar-resizing="true"] .sidebar-resizer,
+[data-project-resizing="true"] .project-resizer {
   outline: none;
   background: linear-gradient(var(--limpet-accent), var(--limpet-accent)) center / 2px 100% no-repeat;
 }
 
-[data-sidebar-resizing="true"],
-[data-sidebar-resizing="true"] * {
+:is([data-sidebar-resizing="true"], [data-project-resizing="true"]),
+:is([data-sidebar-resizing="true"], [data-project-resizing="true"]) * {
   cursor: col-resize !important;
   -webkit-user-select: none !important;
   user-select: none !important;
@@ -407,6 +413,10 @@ dialog.session-dialog[open]::backdrop {
 .terminal-keys [aria-pressed="true"] { color: var(--limpet-accent); }
 .terminal-status[data-status="reconnecting"] { color: var(--limpet-warn); }
 .terminal-status:is([data-status="error"], [data-status="authExpired"]) { color: var(--limpet-danger); }
+.terminal-header button[aria-label="项目文件"][aria-pressed="true"] { color: var(--limpet-accent); }
+@media (width < 64rem) {
+  .terminal-header { gap: 0.125rem; }
+}
 
 @layer components {
   @media (pointer: coarse) {
@@ -539,7 +549,7 @@ dialog.session-dialog[open]::backdrop {
 
 .terminal-canvas-toolbar .control { pointer-events: auto; white-space: nowrap; }
 .terminal-canvas-toolbar[hidden] { display: none; }
-:root:has(dialog[open], [popover]:not([role="tooltip"]):popover-open) .terminal-canvas-toolbar { visibility: hidden; }
+:root:has(dialog[open], .project-modal, [popover]:not([role="tooltip"]):popover-open) .terminal-canvas-toolbar { visibility: hidden; }
 
 .terminal-copy-feedback {
   position: absolute;
@@ -571,7 +581,14 @@ dialog.session-dialog[open]::backdrop {
 }
 
 .terminal-osc52-offer .control { min-width: 24px; min-height: 24px; }
-:root:has(dialog[open], [popover]:not([role="tooltip"]):popover-open) .terminal-osc52-offer,
+.terminal-project-offer {
+  top: auto;
+  bottom: 0.5rem;
+  max-width: calc(100% - 1rem);
+  border-radius: 999px;
+}
+.terminal-project-offer .control { min-height: 32px; }
+:root:has(dialog[open], .project-modal, [popover]:not([role="tooltip"]):popover-open) .terminal-osc52-offer,
 .terminal-body:has(.terminal-canvas-overlay:not([hidden]) .terminal-canvas-toolbar:not([hidden]), .terminal-pinch-size) .terminal-osc52-offer {
   visibility: hidden;
 }
@@ -708,6 +725,15 @@ dialog.session-dialog[open]::backdrop {
 }
 
 /* 项目文件与 Git 审阅 */
+.project-dock { min-width: 0; min-height: 0; border-inline-start: 1px solid var(--limpet-line); }
+.project-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom);
+  background: var(--limpet-surface);
+}
+
 .project-panel {
   display: flex;
   flex-direction: column;

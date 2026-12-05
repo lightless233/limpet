@@ -58,6 +58,8 @@ import {
 import { clamp, isTouchContextMenu, type ContextGesture } from '../terminal-selection'
 import { terminalCanvasSelection, type CanvasSelection, type SelectionOverlay } from '../terminal-canvas-selection'
 import { terminalTouchGesture } from '../terminal-touch-gesture'
+import { projectURL, requestProject, type ProjectLocation, type ProjectRequest, type ProjectResolution } from '../project-api'
+import { projectPathAtPoint, projectTerminalLinks, type ProjectPathTarget } from '../project-terminal-links'
 import { activeContentScrollTop, needsMobileFit, type MobileFitBaseline } from '../terminal-viewport'
 import {
   cancelClipboardCandidate, clipboardBusy, nextClipboardEntryId, parseOsc52,
@@ -79,6 +81,8 @@ const props = defineProps<{
   sessionsLoading: boolean; sessionsRefreshing: boolean; sessionsError: string; authExpired: boolean
   scrollback: number
   sidebarResizing?: boolean
+  projectPanelOpen: boolean
+  projectRequest: ProjectRequest
   order: SessionOrder
   openWorkspaces: OpenWorkspace[]
   loadScrollback: () => Promise<number>
@@ -87,6 +91,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   back: []; openSession: [id: string, name: string]; evict: []
   refreshSessions: [options?: { silent: boolean }]; sessionAuthExpired: []
+  toggleProject: []; openProject: [location: ProjectLocation]
 }>()
 // 快速切换弹窗与侧边栏共用一套分组排序：「临时工作区」有会话时才出现且排最底
 // （不传 includeEmptyTemp，空分组不占位）。
@@ -100,7 +105,7 @@ function switchStatus(session: SessionItem) {
 const BACKOFF_START_MS = 1000
 const BACKOFF_MAX_MS = 30_000
 const WRITE_HIGH_WATERMARK = 16 * 1024 * 1024
-const OPEN_OVERLAY = 'dialog[open], [popover]:not([role="tooltip"]):popover-open'
+const OPEN_OVERLAY = 'dialog[open], .project-modal[aria-modal="true"], [popover]:not([role="tooltip"]):popover-open'
 const LOCK_WIDTH = '{"type":"resize","cols":0,"rows":0}'
 const RESTORE_WIDTH = '{"type":"resize","cols":0,"rows":0,"restore":true}'
 const WIDEST_FEEDBACK = '当前已是最宽终端'
@@ -129,6 +134,9 @@ let copyFeedbackTimer = 0
 const clipboardOwner = Symbol()
 const clipboardBar = useTemplateRef<HTMLElement>('clipboardBar')
 const clipboardOffer = shallowRef<{ id: number; text: string; current: Connection; epoch: number }>()
+const projectOffer = shallowRef<{ location: ProjectLocation; caption: string }>()
+let projectResolve: AbortController | undefined
+let projectOfferTimer = 0
 let clipboardEpoch = 1
 let clipboardRequest = 0
 let clipboardTimer = 0
@@ -289,6 +297,7 @@ onBeforeUnmount(() => {
 })
 
 function disposeConnection() {
+  clearProjectOffer()
   invalidateClipboard()
   if (!composerOpen.value) invalidatePaste()
   gen++
@@ -876,6 +885,20 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
     terminal.unicode.activeVersion = '11'
     terminal.loadAddon(new WebLinksAddon())
     terminal.open(host)
+    terminal.registerLinkProvider({
+      provideLinks(row, callback) {
+        const links = coarsePointer.matches ? [] : projectTerminalLinks(terminal.buffer.active, terminal.cols, row)
+        callback(links.map((link) => ({
+          text: link.text,
+          range: link.range,
+          activate(event) {
+            if (!coarsePointer.matches && event.button === 0 && !terminal.hasSelection() && terminal.modes.mouseTrackingMode === 'none') {
+              void resolveProjectPath(current, link, false)
+            }
+          },
+        })))
+      },
+    })
     current.screen = host.querySelector<HTMLElement>('.xterm-screen')!
     const fit = measureTerminalViewport(current, terminal)
     const width = widthLaunch(current.launchMode, current.fullWidthProtocol, current.preferenceSnapshot,
@@ -1015,6 +1038,7 @@ function sendInput(bytes: Uint8Array): boolean {
 
 function sendUserInput(bytes: Uint8Array): boolean {
   if (!props.active) return false
+  clearProjectOffer()
   const sent = sendInput(bytes)
   if (sent) {
     connection?.canvas?.clear()
@@ -1025,6 +1049,7 @@ function sendUserInput(bytes: Uint8Array): boolean {
 
 function onData(chunk: string) {
   if (!props.active && (!chunk.startsWith('\x1b') || chunk.startsWith('\x1b[M') || chunk.startsWith('\x1b[<'))) return
+  if (!chunk.startsWith('\x1b[M') && !chunk.startsWith('\x1b[<')) clearProjectOffer()
   if (ctrlSticky.value && chunk.length === 1) {
     let code = chunk.charCodeAt(0)
     if (code >= 97 && code <= 122) code -= 32
@@ -1089,6 +1114,7 @@ function syncViewport() {
 }
 
 function deactivate() {
+  clearProjectOffer()
   invalidateClipboard()
   invalidatePaste()
   const root = terminalPage.value
@@ -1178,7 +1204,7 @@ async function reconcileActive() {
   const focus = document.activeElement
   if (!coarsePointer.matches && focus !== realtimeInput.value && focus !== composerInput.value &&
       focus !== terminalFrame.value &&
-      !focus?.closest('button[popovertarget], .sidebar-resizer') && !document.querySelector(OPEN_OVERLAY)) {
+      !focus?.closest('button[popovertarget], .sidebar-resizer, .project-resizer, .project-dock') && !document.querySelector(OPEN_OVERLAY)) {
     terminal.focus()
   }
 }
@@ -1235,6 +1261,50 @@ function scheduleFit(current: Connection, immediate = false) {
   })
 }
 
+function clearProjectOffer() {
+  projectResolve?.abort()
+  projectResolve = undefined
+  clearTimeout(projectOfferTimer)
+  projectOffer.value = undefined
+}
+
+async function resolveProjectPath(current: Connection, target: ProjectPathTarget, mobile: boolean) {
+  if (!props.active || props.authExpired || connection !== current) return
+  clearProjectOffer()
+  const controller = new AbortController()
+  projectResolve = controller
+  const { signal } = controller
+  try {
+    const result = await requestProject<ProjectResolution>(props.projectRequest,
+      projectURL(props.sessionId, 'resolve', { target: target.path }), signal)
+    if (!result || signal.aborted || !props.active || connection !== current) return
+    if (!result.exists) {
+      if (!mobile) showFeedback('项目内未找到：' + target.path, 2400)
+      return
+    }
+    const location: ProjectLocation = {
+      sessionId: props.sessionId, projectKey: result.projectKey, kind: result.kind, path: result.path, line: target.line,
+    }
+    if (!mobile) emit('openProject', location)
+    else if (!clipboardOffer.value && !copyFeedback.value && !current.canvas?.active && !props.projectPanelOpen) {
+      const parts = result.path.split('/')
+      const caption = parts.slice(-2).join('/') + (target.line === undefined ? '' : ':' + target.line)
+      projectOffer.value = { location, caption }
+      projectOfferTimer = window.setTimeout(clearProjectOffer, 6000)
+    }
+  } catch (error) {
+    if (!mobile && !signal.aborted) showFeedback(error instanceof Error ? error.message : String(error), 3200)
+  } finally {
+    if (projectResolve === controller) projectResolve = undefined
+  }
+}
+
+function openProjectOffer() {
+  const offer = projectOffer.value
+  clearProjectOffer()
+  if (offer) emit('openProject', offer.location)
+}
+
 function observeLayout(current: Connection, terminal: Terminal, host: HTMLElement, textarea: HTMLTextAreaElement) {
   const frame = terminalFrame.value!
   const locked = current.mountedLocked
@@ -1261,9 +1331,47 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
       applyFontSize(pinchFontSize(pinch.size, pinch.distance, distance, pinch.pastDeadZone))
     },
     endPinch,
+    tap({ x, y }) {
+      clearProjectOffer()
+      const target = hitPath(x, y)
+      if (target && !selection.active && !pinching) void resolveProjectPath(current, target, true)
+    },
+    interruptTap: clearProjectOffer,
   })
+  const { signal } = listeners
+  const apple = /Mac/.test(navigator.platform)
+  function hitPath(x: number, y: number) {
+    return projectPathAtPoint(terminal.buffer.active, terminal.cols, terminal.rows, screen.getBoundingClientRect(), x, y)
+  }
+  let pendingLink: { target: ProjectPathTarget; x: number; y: number } | undefined
+  host.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || !(apple ? e.metaKey : e.ctrlKey) || coarsePointer.matches || !props.active ||
+        terminal.modes.mouseTrackingMode === 'none') return
+    const target = hitPath(e.clientX, e.clientY)
+    if (!target) return
+    pendingLink = { target, x: e.clientX, y: e.clientY }
+    e.preventDefault()
+    e.stopImmediatePropagation()
+  }, { capture: true, signal })
+  document.addEventListener('mouseup', (e) => {
+    if (e.button !== 0 || !pendingLink) return
+    const { target, x, y } = pendingLink
+    pendingLink = undefined
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    if (!props.active || Math.hypot(e.clientX - x, e.clientY - y) >= 5) return
+    const end = hitPath(e.clientX, e.clientY)
+    if (end?.path === target.path && end.line === target.line && end.column === target.column) {
+      void resolveProjectPath(current, target, false)
+    }
+  }, { capture: true, signal })
+  window.addEventListener('blur', () => { pendingLink = undefined }, { signal })
+  terminal.onScroll(clearProjectOffer)
   terminal.onResize(touch.cancel)
-  frame.addEventListener('wheel', touch.cancel, { capture: true, passive: true, signal: listeners.signal })
+  frame.addEventListener('wheel', () => {
+    touch.cancel()
+    clearProjectOffer()
+  }, { capture: true, passive: true, signal })
 
   function cancelFollow() {
     cancelAnimationFrame(followFrame)
@@ -1304,7 +1412,6 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   }) : undefined
 
   const verticalBar = host.querySelector<HTMLElement>('.xterm-scrollable-element > .scrollbar.vertical')!
-  const { signal } = listeners
   function syncTextarea() {
     const coarse = coarsePointer.matches
     textarea.readOnly = coarse
@@ -1364,6 +1471,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   observer.observe(screen)
   frame.addEventListener('scroll', () => {
     if (!props.active) return
+    clearProjectOffer()
     if (frame.clientHeight === lastHeight) {
       const atBottom = frame.scrollHeight - frame.clientHeight - frame.scrollTop <= 1
       following = atBottom || (!locked && frame.scrollTop >= followedTop - 1)
@@ -1892,6 +2000,7 @@ function showCanvasOverlay(overlay?: SelectionOverlay) {
   if (!layer) return
   layer.hidden = !overlay
   if (!overlay) return
+  clearProjectOffer()
   const { clip, toolbar, start, end, dragging } = overlay
   const width = clip.right - clip.left
   layer.style.left = clip.left + 'px'
@@ -1961,6 +2070,7 @@ function clearCopyFeedback() {
 }
 
 function showFeedback(message: string, duration: number) {
+  clearProjectOffer()
   clearTimeout(copyFeedbackTimer)
   copyFeedback.value = message
   copyFeedbackTimer = window.setTimeout(() => { copyFeedback.value = '' }, duration)
@@ -2002,6 +2112,7 @@ function offerClipboardWrite(current: Connection, epoch: number, text: string) {
   const canWrite = () => document.visibilityState === 'visible' && document.hasFocus() &&
     typeof navigator.clipboard?.writeText === 'function'
   const showOffer = () => {
+    clearProjectOffer()
     clearClipboardOffer()
     clearCopyFeedback()
     clipboardOffer.value = { id, text, current, epoch }
@@ -2167,6 +2278,10 @@ function reloadPage() {
         :disabled="status !== 'connected' || !supportsFullWidth" @click="toggleFullWidth">
         <AppIcon name="fullWidth" />
       </button>
+      <button class="icon-btn" aria-label="项目文件" title="项目文件" :aria-pressed="projectPanelOpen"
+        :disabled="authExpired" @click="emit('toggleProject')">
+        <AppIcon name="folder" />
+      </button>
       <button class="icon-btn" aria-label="终端工具" title="终端工具" :popovertarget="toolsId">
         <AppIcon name="more" />
       </button>
@@ -2282,6 +2397,10 @@ function reloadPage() {
           <div v-else-if="clipboardOffer" :key="clipboardOffer.id" ref="clipboardBar" class="terminal-osc52-offer text-sm">
             <button type="button" class="control" :value="clipboardOffer.id" @click="copyClipboardOffer">点击复制</button>
             <button type="button" class="control" :value="clipboardOffer.id" aria-label="关闭复制提示" @click="dismissClipboardOffer">×</button>
+          </div>
+          <div v-else-if="projectOffer" class="terminal-project-offer terminal-osc52-offer text-sm">
+            <button type="button" class="control truncate" @click="openProjectOffer">打开 {{ projectOffer.caption }}</button>
+            <button type="button" class="control shrink-0" aria-label="关闭路径提示" @click="clearProjectOffer">×</button>
           </div>
         </div>
       </div>

@@ -32,6 +32,8 @@ export function terminalTouchGesture(
     beginPinch: (distance: number) => void
     movePinch: (distance: number) => void
     endPinch: () => void
+    tap: (point: ScreenPoint) => void
+    interruptTap: () => void
   },
 ) {
   const scrollArea = screen.parentElement!
@@ -215,6 +217,7 @@ export function terminalTouchGesture(
     const onFrame = frame.contains(target)
     if (event.touches.length > 1) {
       if (!gesture && !onFrame) return
+      options.interruptTap()
       if (gesture?.kind === 'handle') {
         event.preventDefault()
         return
@@ -300,6 +303,7 @@ export function terminalTouchGesture(
       const dx = point.clientX - origin.x
       const dy = point.clientY - origin.y
       if (Math.hypot(dx, dy) < DEAD_ZONE) return
+      options.interruptTap()
       resetGesture({ kind: 'blocked' })
       if (!event.cancelable || Math.abs(dy) <= Math.abs(dx)) return
       const geometry = scrollGeometry()
@@ -338,10 +342,13 @@ export function terminalTouchGesture(
       return
     }
     if (ended.kind === 'consumed' || ended.kind === 'handle') consume(event)
-    if (ended.kind === 'pending' && ended.exit &&
-        Math.hypot(point.clientX - ended.origin.x, point.clientY - ended.origin.y) < DEAD_ZONE) {
-      consume(event)
-      selection.clear()
+    if (ended.kind === 'pending' && Math.hypot(point.clientX - ended.origin.x, point.clientY - ended.origin.y) < DEAD_ZONE) {
+      if (ended.exit) {
+        consume(event)
+        selection.clear()
+      } else if (options.coarse.matches && !event.touches.length && event.timeStamp - ended.time < LONG_PRESS_MS && options.ready()) {
+        options.tap(coordinates(point))
+      }
     }
     if (ended.kind === 'scroll') {
       event.preventDefault()
