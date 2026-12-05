@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {
   ArrowDownToLine, ArrowLeft, Check, ChevronDown, ChevronRight, CircleAlert,
-  ClipboardPaste, Copy, CornerDownLeft, Ellipsis, Folder, FolderOpen, FolderPlus, GripVertical,
+  ClipboardPaste, Copy, CornerDownLeft, Ellipsis, FileText, Folder, FolderOpen, FolderPlus, GitBranch, GripVertical,
   Info, LoaderCircle, MessageSquareText, Minus, Moon, MoveHorizontal,
   PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Sun, Terminal, X,
 } from '@lucide/vue'
@@ -30,6 +30,8 @@ const icons = {
   folder: Folder,
   folderOpen: FolderOpen,
   folderPlus: FolderPlus,
+  file: FileText,
+  branch: GitBranch,
   sun: Sun,
   moon: Moon,
   grip: GripVertical,
