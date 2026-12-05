@@ -1,6 +1,6 @@
 # Spec 028：项目文件只读浏览、Git Diff 审阅与终端路径跳转
 
-- **日期**：2026-12-05（修订一）
+- **日期**：2026-12-05（修订二）
 - **状态**：待复审确认
 - **关联与范围**：
   - 涉及 `server/`（worker PID 记录、按需 `/proc` 实时工作目录探测、基于 `os.Root` 的只读项目文件与 Git 查询 HTTP API、路径解析与跨请求项目身份校验）与 `web/`（桌面三栏可调宽面板 / 移动全屏抽屉、变更与最近 Commit Diff 查看器、文件树与代码/Markdown/图片预览、终端路径点击跳转）；
@@ -43,8 +43,8 @@
 对 `effectiveCwd` 执行 `filepath.EvalSymlinks` 得到真实目录 `realCwd`：
 - 后端执行 `git -C <realCwd> rev-parse --show-toplevel`（带统一只读环境、超时 `3s` 且绑定请求 `ctx`）：
   - **命中 Git 仓库**（含普通仓库、Git worktree、已初始化子模块）：仅剥离 stdout 末尾换行符（`\r?\n`，绝不使用 `strings.TrimSpace` 误伤末尾含空格的目录名），对结果执行 `EvalSymlinks` 得到 `projectRoot`，并复核 `realCwd` 确实位于 `projectRoot` 内；设置 `isGit = true`、`initialDir = filepath.Rel(projectRoot, realCwd)`（`.` 归一为空串 `""`）；
-  - **明确降级为非 Git 目录**：仅当宿主机未安装 `git`（`exec.ErrNotFound`）或 `git` 明确报非仓库（stderr 含 `not a git repository`）时，设 `projectRoot = realCwd`、`isGit = false`、`initialDir = ""`；
-  - **保留真实探测失败**：其余错误（如 `rev-parse` 超时、`.git` 权限不足或配置损坏）**不得静默降级为非 Git 目录**，直接返回 `500`/`504` 与可读原因，避免面板悄悄把根缩回 `cwd` 或误切文件页。
+  - **明确降级为非 Git 目录**：仅当宿主机未安装 `git`（`exec.ErrNotFound`），或 `rev-parse` 返回明确仓库发现失败（stderr 含 `not a git repository (or any of the parent directories): .git`）且从 `realCwd` 向上遍历未发现任何 `.git` 文件/目录时，才设 `projectRoot = realCwd`、`isGit = false`、`initialDir = ""`；
+  - **保留真实探测失败**：其余错误（如 `rev-parse` 超时、`.git` 权限不足、配置损坏，或存在 `.git` 文件但指向失效 gitdir 的损坏 worktree）**不得静默降级为非 Git 目录**，直接返回 `500`/`504` 与可读原因，避免面板悄悄把根缩回 `cwd` 或误切文件页。
 - **跨请求项目身份 `projectKey`**：
   - 定义 `projectKey = hex(sha256(projectRoot))[:16]`（16 位小写十六进制）；
   - 同一 Git 仓库内在不同子目录间 `cd` 时 `projectRoot` 不变，`projectKey` 保持稳定，旧的根相对路径不失效；
@@ -59,7 +59,10 @@
 所有磁盘读写接口均使用相对 `projectRoot` 的 `/` 分隔路径 `relPath`（空串表示 `projectRoot`）：
 1. **词法校验**：拒绝包含 NUL 字节、前导 `/`、反斜杠 `\`、或清洗后等于 `..` / 以 `../` 开头的路径（返回 `400 Bad Request`）；
 2. **无 TOCTOU 的项目根隔离读取（Go `os.Root`）**：
-   - 使用 Go 标准库 `os.OpenRoot(projectRoot)` 打开项目根句柄，目录列举、文件预览、`/file/raw` 流式读取、untracked 统计/合成 diff 与 `/resolve` 均经该 `Root` 执行实际打开，并对**同一个已打开文件描述符 `f.Stat()`** 验证常规文件类型与大小上限，消除检查与打开之间的替换窗口；
+   - 使用 Go 标准库 `os.OpenRoot(projectRoot)` 打开项目根句柄：
+     - 常规文件读取入口（`/file`、`/file/raw`、untracked 行统计与合成 diff）统一通过 `root.OpenFile(relPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)` 非阻塞打开，避免目录中无写端的 FIFO 命名管道阻塞 goroutine；打开后立即对**同一个已打开文件描述符 `f.Stat()`** 验证 `Mode().IsRegular()`（非常规文件如目录/FIFO/设备/socket 立即关闭并返 `400 Bad Request`）及大小上限，消除检查与打开之间的 TOCTOU 窗口；
+     - 仅需判断存在性与类型的 `/resolve` 直接走受限 `root.Stat()`，不打开文件流；
+     - 目录列举通过 `root.Open(relDir)` 读取单层目录项；
    - **项目内绝对符号链接兼容**：`os.Root` 原生安全放行项目内相对符号链接并拒绝越界链接；当遇到指向 `projectRoot` 内部的绝对符号链接时，先经 `EvalSymlinks` 核对目标确在 `projectRoot` 内并换算为规范相对路径，再经同一个 `os.Root` 打开；
    - **越界与悬空符号链接**：
      - 指向 `projectRoot` 之外的符号链接：目录列表保留条目并标注 `outsideRoot: true`（前端置灰不可点击），直读返回 `403 Forbidden`（`{"error": "路径指向当前项目目录之外，已禁止访问"}`）；
@@ -121,7 +124,7 @@
      - 各自独立解析后按 `path` 关联到对应 `staged` / `unstaged` 统计，绝不混用字段顺序；
   3. 未跟踪文件行统计仅经 `os.Root` 对 `<= 256 KiB` 非二进制常规文件计数，超出或二进制记 `0` 并置 `binary: true`（若为二进制）。
 - **每条变更的 `scopes` 与统计语义**：
-  - 同一路径保持单条记录，明确返回实际可用的 `scopes` 数组（按顺序取自 `"staged"`、`"unstaged"`、`"untracked"`，例如同文件同时有暂存删除 + 未跟踪新建时为 `["staged", "untracked"]`；冲突项设 `conflicted: true`、`scopes: ["unstaged"]`）；
+  - 同一路径保持单条记录，明确返回实际可用的 `scopes` 数组（按顺序取自 `"staged"`、`"unstaged"`、`"untracked"`，例如同文件同时有暂存删除 + 未跟踪新建时为 `["staged", "untracked"]`；合并冲突项设 `conflicted: true`、`scopes: []`，首期不进入普通 2-way diff 解析器，改为直接引导查看含冲突标记的完整文件）；
   - 分别返回 `stagedAdditions`/`stagedDeletions` 与 `unstagedAdditions`/`unstagedDeletions`（未跟踪归入 `unstagedAdditions`），同时提供总计 `additions`/`deletions` 方便列表单行紧凑展示；
   - 列表上限 `500` 条，超出截断并置 `truncated: true`、`totalCount` 保留总数。
 ```json
@@ -161,17 +164,20 @@
 
 ### 3.4 单个 Commit 变更文件清单：`GET /api/term/{id}/git/commit/{hash}?root=<projectKey>`
 - `hash` 必须匹配 `^[0-9a-fA-F]{4,40}$`（否则 `400`）；未知提交返回 `404`；
-- 统一使用 `git diff-tree --root -m --first-parent --no-commit-id -r -M --name-status -z <hash>` 与对应的 `--numstat -z`（`--root` 兼容仓库首提交，`-m --first-parent` 确保 merge commit 相对第一父提交正常展开而不显示为空）；
+- 统一使用 `git diff-tree --root --diff-merges=first-parent --no-commit-id -r -M --name-status -z <hash>` 与对应的 `--numstat -z`（`--root` 兼容仓库首提交，`--diff-merges=first-parent` 严格仅输出相对第一父提交的改动，不混入第二父提交）；
 - 同样按 `name-status -z` 与 `numstat -z` 各自字段顺序解析并关联，返回 `hash`、`shortHash`、`subject`、`body`、`author`、`committedAt`、`truncated`、`totalCount` 与 `files`（每项含 `path`、`oldPath`、`status`、`additions`、`deletions`、`binary`，上限 `500` 条）。
 
 ### 3.5 单文件 Diff：`GET /api/term/{id}/git/diff`
 查询参数：`root`（项目身份，前端必传）、`path`（必填，相对项目根）、`oldPath`（可选，重命名/复制时的旧相对路径）、`commit`（可选，4–40 位 hex）、`scope`（`commit` 为空时有效，枚举：`all` | `unstaged` | `staged` | `untracked`，默认 `all`）。
 
-- **字面路径与重命名保真**：
+- **字面路径、重命名精确配对与单文件保证**：
   - 严禁裸传 `-- <path>`（防止 `[id].vue`、`*` 等被当成 glob pathspec 或展开目录）；所有路径参数均包装为 **`-- :(literal)<path>`**（同时兼容合法前导连字符文件名如 `-foo.txt`）；
-  - 当 `oldPath` 非空（例如重命名文件），同时传入 `:(literal)<oldPath>` 与 `:(literal)<path>`（配合 `-M`），确保输出真实重命名增量 diff 而不是退化成全量新增；若目标路径是目录而非变更文件，经对应 scope/commit 核对拒绝展开多文件；
+  - 服务端在生成 patch 前，先按当前目标 `commit` 或 `scope` 的变更项核对目标文件身份：
+    - 仅当 `path` 在该 `commit`/`scope` 中确认为 rename/copy 且配对源为 `oldPath` 时，才同时传入 `:(literal)<oldPath>` 与 `:(literal)<path>`（配合 `-M`）输出单个重命名增量 diff；
+    - 绝不接受不成对的 `oldPath` 导致输出两份独立文件的 diff，也拒绝将目录参数展开为多文件；
+    - 若目标在工作区处于合并冲突态（`conflicted`），直接返回 `conflicted: true`、`diff: ""`，不将 Git combined diff 交给普通 2-way 解析器；
 - **各模式行为**：
-  - `commit` 非空：`git diff-tree --root -m --first-parent -p -M --unified=3 --no-ext-diff --no-textconv <commit> -- :(literal)...`；
+  - `commit` 非空：`git diff-tree --root --diff-merges=first-parent -p -M --unified=3 --no-ext-diff --no-textconv <commit> -- :(literal)...`；
   - `scope=staged`：`git diff --cached -M --unified=3 --no-ext-diff --no-textconv -- :(literal)...`；
   - `scope=unstaged`：`git diff -M --unified=3 --no-ext-diff --no-textconv -- :(literal)...`；
   - `scope=untracked`：经 `os.Root` 安全读取目标文件，若为二进制则 `binary: true`，否则合成为标准 unified diff（含 `diff --git`、`--- /dev/null`、`+++ b/<path>`、空文件处理、无末尾换行时补 `\ No newline at end of file`），按**最终合成 patch 字节数 `<= 512 KiB`** 封顶；
@@ -190,6 +196,7 @@
   "scope": "all",
   "commit": "",
   "binary": false,
+  "conflicted": false,
   "tooLarge": false,
   "limitBytes": 524288,
   "emptyNetDiff": false,
@@ -207,7 +214,7 @@
 - 排序：目录优先于文件，同类按名称不区分大小写升序（同串按区分大小写决胜）。
 
 ### 3.7 文件预览元数据与内容：`GET /api/term/{id}/file?root=<projectKey>&path=<relPath>`
-- 经 `os.Root` 打开并对同一 `fd` 执行 `Stat()`；指向目录返 `400`，越界软链返 `403`，不存在/悬空链返 `404`；
+- 经 `os.Root` 非阻塞打开（`O_RDONLY|O_NONBLOCK`）并对同一 `fd` 执行 `Stat()`；目录/FIFO/非常规文件返 `400`，越界软链返 `403`，不存在/悬空链返 `404`；
 - 分类顺序与上限：
   1. **安全图片白名单**（`.png/.jpg/.jpeg/.gif/.webp/.bmp/.avif/.ico/.svg`）：`<= 10 MiB` 返回 `kind: "image"` + `mime` + `rawUrl`（带 `root=<projectKey>`）；`> 10 MiB` 返回 `kind: "too_large"`、`limitBytes: 10485760`；
   2. **超大文本**：`> 1 MiB`（`1048576`）直接返回 `kind: "too_large"`、`limitBytes: 1048576`，不读入内存；
@@ -215,7 +222,7 @@
   4. **文本文件**：返回 `kind: "text"`、`content`、`lineCount`、`language`、`isMarkdown`、`rawUrl`。
 
 ### 3.8 原始文件流 / 下载：`GET /api/term/{id}/file/raw?root=<projectKey>&path=<relPath>&download=0|1`
-- 校验 `root` 身份与 `os.Root` 打开常规文件，按 §2.4 响应头流式输出（不将大文件整块读入内存）。
+- 校验 `root` 身份并经 `os.Root` 非阻塞打开常规文件（`O_RDONLY|O_NONBLOCK` + 单 `fd` `Stat()`），按 §2.4 响应头流式输出（不将大文件整块读入内存）。
 
 ### 3.9 终端路径解析：`GET /api/term/{id}/resolve?target=<rawTarget>`
 1. 预处理：去掉前导 `file://`；
@@ -244,15 +251,20 @@
   - 顶栏新增同一「项目文件」图标按钮；在 `375px` 宽度下顶栏保持单行、无横向溢出、相邻标题与按钮不重叠（`scrollWidth <= clientWidth`）；
   - 打开面板呈现全屏模态抽屉（`<div role="dialog" aria-modal="true" aria-label="项目文件">`），具备模态焦点管理并纳入 `TerminalView.vue` 的 `OPEN_OVERLAY` 浮层判断；
   - **统一历史栈状态机（由 `App.vue` 单一入口管理）**：
-    - 仅移动端从终端打开面板时压入 `{ limpetSession, limpetName, limpetPanel: true }`；
-    - 点击面板关闭按钮优先 `history.back()`（由 `popstate` 统一收敛关闭面板回到终端）；
-    - 若在处于 `limpetPanel` 历史层时发生「切换会话」、「返回会话列表」或「窗口拉宽跨过 `>= 64rem`」：先同步/按序消费掉 `limpetPanel` 历史层再推进目标动作，**严禁直接对 `limpetPanel` 栈顶 `replaceState` 为新会话**（防止后退复活旧会话）；
-    - 页面刷新重载（`onMounted`）时，若 `history.state` 带有本页 `limpetPanel` 或 `limpetSession` 标记，统一归位清理，守住既有 S4 刷新后落点与单步返回列表语义；
+    - 每次页面加载生成一次性内存 `pageEpoch`，写入本页压入/替换的所有 `history.state`（`{ limpetSession, limpetName, limpetPanel?, limpetEpoch: pageEpoch }`）；
+    - 仅移动端从终端打开面板时压入 `{ limpetSession, limpetName, limpetPanel: true, limpetEpoch: pageEpoch }`；点击关闭按钮优先 `history.back()`（由 `popstate` 收敛关闭面板回到终端）；
+    - 若在处于 `limpetPanel` 历史层时发生「切换会话」、「返回会话列表」或「窗口拉宽跨过 `>= 64rem`」：先关闭面板并消费掉该面板层再推进目标动作，**严禁直接对 `limpetPanel` 栈顶 `replaceState` 为新会话**；
+    - **`popstate` 防复活校验**：
+      - 任何 `state.limpetEpoch !== pageEpoch` 的条目（包含刷新前残留的一层终端项或两层面板项），一律视为过期条目——绝不激活旧会话，直接归位到会话列表并原地清理；
+      - 同轮页面内收到 `state.limpetPanel === true` 时，仅当 `state.limpetSession === activeId.value && !desktop.value` 才打开面板；若为切会话后残留的旧会话前进项，绝不复活旧会话，直接保持面板关闭并原地 `replaceState` 修正为当前有效状态；
+    - 页面刷新重载（`onMounted`）时清理当前栈顶残留标记（配合 `pageEpoch` 使退栈落回旧层时同样安全归位），守住既有 S4 刷新落点与单步返回列表语义；
     - 活跃的已结束会话（`slot.ended`）保持可开面板只读审阅，关面板回到该结束会话页。
-- **会话切换、刷新与鉴权**：
+- **会话切换、刷新、鉴权与 `/file/raw` `409` 恢复**：
   - 面板由 `App.vue` 单实例托管并绑定 `activeId`；切换活跃会话立即中止上一会话的在途请求并重新加载；面板从关闭切为打开时自动刷新最新状态，平时不轮询（提供显式刷新按钮）；
   - 所有 JSON API 请求复用现有 `request()` 的 `redirect: 'manual'` + `cache: 'no-store'` + `opaqueredirect → store.authExpired.value = true` 机制；
-  - 图片 `<img>` `onerror` 时额外发起一次轻量鉴权探测（命中 `opaqueredirect` 即置 `authExpired = true`），避免 Access 过期仅显示破图；大文件下载走浏览器流式导航（明确在 Access 过期时会按浏览器常规跳转重新登录）。
+  - **图片与下载的 `409` / 鉴权统一恢复**：
+    - 图片 `<img>` `onerror` 时通过 `request()` 探测一次 `GET /api/term/{id}/project`：若命中 `opaqueredirect` 置 `authExpired = true`；若返回 `200` 且新 `projectKey !== currentKey` 则自动刷新面板上下文并轻提示「项目目录已切换」；若 `projectKey` 未变则显示图片加载失败；
+    - 点击下载按钮前先用 `request()` 核对一次 `/project` 的 `projectKey`（若已切换则先刷新面板并提示重新选择，避免浏览器导航落入 `409` 错误页）；核对一致后发起带 `root=<projectKey>` 的原生流式下载（Access 过期或中途失败按浏览器下载/重登上下文处理）。
 
 ### 4.2 面板双 Tab 内容交互
 面板顶部紧凑栏：项目名 + 分支徽标 + 「变更 / 文件」切换 + 刷新 + 关闭。**严禁在面板内使用匹配 `header [data-status]` 的元素**，不得使用 `<main>` 或 `<aside aria-label="会话列表">`。
@@ -260,7 +272,7 @@
 1. **「变更」Tab（Git 仓库默认打开；非 Git 目录自动切到「文件」Tab，手动切回时提示「当前目录不是 Git 仓库」）**：
    - **未提交变更**：展示状态标签（`已暂存`/`未暂存`/`新增`/`删除`/`重命名`/`类型变更`/`冲突`）与行统计；
      - 同一文件具备多个可用 `scopes` 时，Diff 顶部提供 `全部 / 未暂存 / 已暂存`（或 `未跟踪`）切换；若 `scope=all` 返回 `emptyNetDiff: true`，给出明确提示「相对 HEAD 净差异为空，可切换已暂存 / 未暂存查看」；
-     - 冲突项（`conflicted: true`）标「冲突」徽标，默认展示未暂存冲突 diff 并提供「查看完整文件」；
+     - 冲突项（`conflicted: true`）标「冲突」徽标，点击后直接展示合并冲突状态说明与「查看完整文件」按钮（首期不将 combined diff 送入普通 Unified/Split 解析器）；
      - 工作区干净时显示「工作区无未提交改动」，下方紧接最近提交列表；
    - **最近提交**：默认展示前 20 条（短 hash、提交标题、相对时间），点击展开该提交改动文件列表（含 merge commit 第一父改动与首提交），点文件查该提交下的 diff；
    - **Diff 查看器**：窄面板/移动端（`< 560px`）默认 **Unified**，宽面板（`>= 560px`）支持 `Unified / Split` 切换；展示旧/新行号、增删高亮、轻量语法高亮（`highlight.js/lib/core` 按需语言子集，适配深/浅双主题）、软换行开关；仅当文件在当前工作区存在且未被删除时显示「查看完整文件」按钮，已删除或不存在的历史文件不提供必然 `404` 的工作树查看/下载入口；超过 `512 KiB` 的大 diff 展示清晰降级提示（含 `512 KiB` 上限说明）。
@@ -281,13 +293,13 @@
   - 合并 xterm `isWrapped` 软折行后提取路径候选（`path:line`、`path:line:col`、`path(line,col)`、`path#Lline`、`./...`、`a/` `b/`、项目内绝对路径与常见根目录文件名），过滤 URL 与 `host:port`；
   - 将正则字符串索引经 buffer cell 宽度映射到 xterm 一基闭区间 `range`（参考 `@xterm/addon-web-links` 的 `_mapStrIdx` 宽字符处理），保证含中文、emoji、组合字及软折行的文本点击坐标零偏移（明确边界：TUI 自行插入硬换行或框线 `│` 切碎的路径不做启发式拼接）。
 - **桌面端事件归属（`pointer: fine`）**：
-  - 普通终端（`terminal.modes.mouseTrackingMode === 'none'`）：悬停下划线、无选区（`!terminal.hasSelection()`）单击触发 `/resolve`；
-  - **TUI 鼠标追踪开启时（`terminal.modes.mouseTrackingMode !== 'none'`）**：普通单击完全归 TUI，绝不同时触发面板打开；**仅按住 `Ctrl`（Windows/Linux）或 `Cmd`（macOS）+ 单击**才触发路径跳转，并在按下阶段（capture）拦截该修饰点击避免同时下发给 TUI；
+  - 普通终端（`terminal.modes.mouseTrackingMode === 'none'`）：走原生 xterm `ILinkProvider`（悬停下划线、无选区 `!terminal.hasSelection()` 单击触发 `/resolve`）；
+  - **TUI 鼠标追踪开启时（`terminal.modes.mouseTrackingMode !== 'none'`）**：普通单击完全归 TUI，绝不同时触发面板打开；**仅 `Ctrl`（Windows/Linux）或 `Cmd`（macOS）+ 左键单击**触发路径跳转，且不依赖被拦截后失活的 `Linkifier` 冒泡——在终端容器 `mousedown`（capture）阶段直接复用宽字符 buffer cell 路径查找函数命中候选路径，记录待激活目标并阻断按下事件传播；在无拖动的匹配 `mouseup`（capture）阶段同样阻断抬起事件传播（确保该次点击不向 PTY 发送任何鼠标帧），并独立调用同一 `/resolve` + 面板跳转入口；
   - 命中文件则打开面板定位并高亮目标行（Markdown 带行号自动切源码）；命中目录则进入该目录；未命中弹轻提示「项目内未找到：<target>」不抢终端焦点。
 - **移动端事件归属（`pointer: coarse`）**：
   - 不依赖 xterm 的 `ILink.activate` 兼容鼠标路径；直接复用 `terminal-touch-gesture.ts` 已判定的**干净短轻点**（无长按选区、无捏合、无滚动位移），按触点映射 buffer cell 查该逻辑行是否命中候选路径；
   - 命中候选时静默请求 `/resolve`，请求绑定 `(sessionId, connectionEpoch, tapToken)`，期间若发生滚动、输入、切会话或失活立即作废；
-  - 仅当回包 `exists === true` 且代次仍有效时，在快捷键条上方弹出可关闭胶囊 `打开 <短路径>[:行号]`（与选区浮条、OSC 52 提示协调互斥，滚动/输入/切会话/6s 后自动收起）；未命中静默忽略，不打扰输入与手势；点胶囊打开全屏抽屉直达目标文件与行号。
+  - 仅当回包 `exists === true` 且代次仍有效时，在快捷键条上方弹出可关闭胶囊 `打开 <短路径>[:行号]`（胶囊携带该次 `/resolve` 返回的 `projectKey`，与选区浮条、OSC 52 提示协调互斥，滚动/输入/切会话/6s 后自动收起）；未命中静默忽略，不打扰输入与手势；点胶囊以该 `projectKey` 对齐并打开全屏抽屉直达目标文件与行号。
 
 ---
 
@@ -304,20 +316,20 @@
 ## 六、验收标准
 
 ### 6.1 后端 Go 单测（`go test -race -count=1 ./server`）
-1. **实时 `cwd` 与项目根锚定**：覆盖 Web 启动与 **CLI 首次 `start`（多线程 goroutine 启动 PTY）** 两条路径、真实子进程 `cd` 实时跟随、子目录 Git 仓库与非 Git 目录、已结束会话回退 `reg.Cwd`、`rev-parse` 非仓库降级 vs 超时/权限/损坏配置保留报错、目录名末尾空格保留；
-2. **跨请求身份与 `os.Root` 边界**：覆盖 `root=<projectKey>` 一致放行、项目切换返 `409`（`code: project_changed`）、同仓子目录 `cd` 不失效；覆盖 `..`/前导 `/`/NUL/越界软链（`403`）/项目内绝对软链放行/悬空软链（目录标 `dangling`、直读 `404`）；覆盖 `/file/raw` 安全头（`nosniff`、`sandbox` CSP、非白名单强制 `attachment`）；
-3. **Git 只读契约**：覆盖空仓库（0 commit，含 unborn `scope=all`）、首个 root commit、merge commit（`-m --first-parent`）、含空格/中文/方括号 `[id].vue`/前导 `-` 路径、rename 双路径增量 diff 与 `status -z`/`numstat -z` 字段顺序、同文件 staged+unstaged（含净 diff 为空 `emptyNetDiff`）、`T` 与 unmerged 冲突态、untracked 合成 diff（含空文件与无末尾换行）、二进制与 >512 KiB 超限中止（进程组清理无泄漏）、`--no-ext-diff --no-textconv` 屏蔽外部 diff、`hash` 防注入。
+1. **实时 `cwd` 与项目根锚定**：覆盖 Web 启动与 **CLI 首次 `start`（多线程 goroutine 启动 PTY）** 两条路径、真实子进程 `cd` 实时跟随、子目录 Git 仓库与非 Git 目录、已结束会话回退 `reg.Cwd`、`rev-parse` 非仓库降级 vs 超时/权限/损坏配置/**移动后失效 worktree** 保留报错、目录名末尾空格保留；
+2. **跨请求身份与 `os.Root` 边界**：覆盖 `root=<projectKey>` 一致放行、项目切换返 `409`（`code: project_changed`）、同仓子目录 `cd` 不失效；覆盖 `..`/前导 `/`/NUL/越界软链（`403`）/项目内绝对软链放行/悬空软链（目录标 `dangling`、直读 `404`）/无写端 FIFO 非阻塞拒绝（`400`，不阻塞）；覆盖 `/file/raw` 安全头（`nosniff`、`sandbox` CSP、非白名单强制 `attachment`）；
+3. **Git 只读契约**：覆盖空仓库（0 commit，含 unborn `scope=all`）、首个 root commit、merge commit（`--diff-merges=first-parent`，验证不包含第二父独有改动）、含空格/中文/方括号 `[id].vue`/前导 `-` 路径、rename 精确配对双路径增量 diff（及拒绝伪配对输出双文件）与 `status -z`/`numstat -z` 字段顺序、同文件 staged+unstaged（含净 diff 为空 `emptyNetDiff`）、`T` 与 unmerged 冲突态（返回 `conflicted: true` 不输出 combined diff）、untracked 合成 diff（含空文件与无末尾换行）、二进制与 >512 KiB 超限中止（进程组清理无泄漏）、`--no-ext-diff --no-textconv` 屏蔽外部 diff、`hash` 防注入。
 
 ### 6.2 前端单测与构建（`pnpm --dir web test` & `pnpm --dir web build`）
 1. 纯逻辑单测覆盖：Unified Diff 解析与 Split 对齐、终端路径提取与中文/emoji 宽字符 cell 坐标映射（含软折行）、三栏有效宽度让宽算子（含 `1024px` + 左栏 `480px` 偏好不溢出且不改偏好）；
 2. TypeScript 检查与生产构建零报错，依赖精简（不引入空壳 `@types/dompurify`）。
 
 ### 6.3 内嵌构建与真实浏览器端到端验收（独立隔离临时 `LIMPET_HOME`）
-1. **Git 变更与自动 Commit 审阅**：未提交改动（staged + unstaged + untracked + 冲突/删除）与普通/merge commit 展开、Unified/Split 切换、已删除文件不给工作树下载按钮、`cd` 切仓后点击旧列表触发 `409` 自动刷新；
+1. **Git 变更与自动 Commit 审阅**：未提交改动（staged + unstaged + untracked + 冲突/删除）与普通/merge commit（仅第一父改动）展开、Unified/Split 切换、冲突项展示说明与查看完整文件、已删除文件不给工作树下载按钮、`cd` 切仓后点击旧列表与旧图片预览触发 `409`/探测自动刷新；
 2. **文件浏览、预览与安全**：多级目录懒加载、隐藏文件、代码高亮行号、Markdown 预览与源码切换（验证 `<img onerror>`/`<script>` 清洗、子目录 `.md` 相对链接跳转、`#fragment` 锚点）、图片正常加载、>1 MiB/二进制降级下载、越界与悬空软链置灰且接口拒绝、面板接口 `302` 触发 `authExpired` 登录失效提示；
 3. **终端路径点击跳转**：
-   - 桌面普通终端单击 `sub/demo.go:15`、中文行内路径与软折行路径直达高亮；`README.md:5` 自动切源码定位；TUI 鼠标追踪开启时普通单击归 TUI、不误开面板，`Ctrl/Cmd + 单击` 才跳转；
-   - 移动 `375px` 干净轻点真实路径出胶囊、点胶囊开全屏抽屉；开面板后切换会话、跨 `64rem` 断点及刷新重载后返回均无脏历史项复活旧会话；
+   - 桌面普通终端单击 `sub/demo.go:15`、中文行内路径与软折行路径直达高亮；`README.md:5` 自动切源码定位；TUI 鼠标追踪开启时普通单击归 TUI、不误开面板，`Ctrl/Cmd + 单击` 独立命中打开目标文件且断言未向 PTY 发送鼠标上报帧；
+   - 移动 `375px` 干净轻点真实路径出胶囊、点胶囊开全屏抽屉；实测「开面板后切会话 + 触发前进/后退」「跨 `64rem` 断点」「刷新重载后后退」均无脏历史项复活旧会话；
 4. **量化布局与既有回归**：
    - 桌面 `1024px`（左栏设最大偏好 `480px`）与移动 `375px` 视口下，DOM 量化校验顶栏单行无溢出、三栏不挤压溢出、右侧拖拽期间零 WS `resize` 帧、松手恢复 `fit`/Spec 026 收敛；
    - 原样运行 `tests/limet-reconnect-browser-test.mjs` 验证 `S1–S10` 全绿。
