@@ -14,7 +14,7 @@
 //   S6 Shell 内 exit → 「会话已结束」，不再重连
 //   S7 列表里关闭会话 → 「会话已结束」
 //   S8 worker 被 kill -9 → 核对后「会话已结束」
-//   S9 移动视口（375）：接入、快捷键、输入条发送和重连保稿
+//   S9 移动视口（375）：接入、快捷键、全屏草稿、显式发送和重连保稿
 //   S10 列表：表单提示与单会话关闭中状态
 // 设置环境变量 SHOTS=<目录> 时保存截图（接入后的桌面与移动视口各一张）。
 import { execFileSync, spawn } from 'node:child_process'
@@ -444,6 +444,11 @@ try {
   const s9 = await createSession('重连-S9')
   await openInPage('重连-S9')
   has('移动视口下徽标为「已连接」', (await badgeText()) === '已连接', await badgeText())
+  const action = (name) => page.getByRole('button', { name, exact: true })
+  const shortcuts = page.getByRole('group', { name: '终端快捷键' })
+  has('默认收起快捷键', await action('快捷键').getAttribute('aria-expanded') === 'false' && !await shortcuts.isVisible())
+  await action('快捷键').click()
+  has('展开九键', (await shortcuts.getByRole('button').allTextContents()).join(' ') === '⇧↵ Tab Ctrl+C Ctrl ↑ ↓ ← → Esc')
   const ctrl = page.getByRole('button', { name: 'Ctrl', exact: true })
   const ctrlC = page.getByRole('button', { name: 'Ctrl+C', exact: true })
   await ctrl.click()
@@ -454,23 +459,44 @@ try {
   await typeLine(markLine('MARK-9'))
   has('移动视口下按键到达 Shell', (await markCount('MARK-9', 1)) === 1)
 
-  await page.getByRole('button', { name: '输入条', exact: true }).click()
+  await action('实时').click()
   const draft = page.getByRole('textbox', { name: '终端输入' })
+  const send = action('发送')
   const hasFocus = () => draft.evaluate((el) => document.activeElement === el)
   const draftText = '# 输入条保留草稿'
+  has('空草稿禁止发送，并隐藏远端快捷键', await send.isDisabled() && !await shortcuts.isVisible())
   await draft.fill(draftText)
   const beforeIME = inputFrames.length
-  const imeCanceled = await draft.evaluate((el) => [
-    { isComposing: true },
-    { keyCode: 229 },
-  ].every((ime) => !el.dispatchEvent(new KeyboardEvent('keydown', {
-    key: 'Enter', bubbles: true, cancelable: true, ...ime,
-  }))))
-  has('IME 确认候选词时拦截 Enter 并保留草稿',
-    imeCanceled && await draft.inputValue() === draftText && inputFrames.length === beforeIME)
-  await draft.press('End')
-  await draft.press('Shift+Enter')
-  has('Shift+Enter 换行', await draft.inputValue() === draftText + '\n')
+  await draft.dispatchEvent('compositionstart')
+  for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
+    await draft.dispatchEvent('keydown', { key: 'Enter', ...ime })
+  }
+  has('IME 确认候选时不提交', await send.isDisabled() &&
+    await draft.inputValue() === draftText && inputFrames.length === beforeIME)
+  await draft.dispatchEvent('compositionend')
+  for (const view of ['普通', '全屏']) {
+    if (view === '全屏') await action('全屏编辑').click()
+    await draft.press('End')
+    await draft.press('Enter')
+    await draft.press('Shift+Enter')
+    has(view + '草稿回车仅本地换行', await draft.inputValue() === draftText + '\n\n' && inputFrames.length === beforeIME)
+    await draft.fill(draftText)
+  }
+  await draft.evaluate((el) => el.setSelectionRange(2, 5))
+  await action('收起全屏').click()
+  has('收起后选区不丢失', await draft.evaluate((el) => el.selectionStart === 2 && el.selectionEnd === 5))
+
+  await draft.fill('多行草稿\n'.repeat(60) + '末行')
+  await draft.press('Control+End')
+  for (const button of ['全屏编辑', '收起全屏']) {
+    await action(button).click()
+    await page.waitForFunction(() => {
+      const el = document.activeElement
+      return el instanceof HTMLTextAreaElement && el.selectionEnd === el.value.length &&
+        el.scrollHeight > el.clientHeight && el.scrollHeight - el.clientHeight - el.scrollTop <= 1
+    }, undefined, { timeout: 3000 })
+    has(button + '后长稿末行与光标可见', true)
+  }
   await draft.fill(draftText)
 
   let resumeCheck
@@ -484,34 +510,30 @@ try {
     relayCut('terminal')
     await checkingComposerSession
     await waitBadge('重连中')
-    await draft.press('Enter')
-    has('重连中提交失败时保留草稿',
-      await page.getByRole('button', { name: '发送', exact: true }).isDisabled() &&
+    has('重连中禁止提交并保留草稿', await send.isDisabled() &&
       await draft.inputValue() === draftText && inputFrames.length === beforeIME)
   } finally {
     resumeCheck()
   }
   await waitBadge('已连接')
-  has('重连就绪不抢输入条焦点，草稿完整', await hasFocus() && await draft.inputValue() === draftText)
+  has('重连就绪不抢焦点、不重放草稿', await hasFocus() &&
+    await draft.inputValue() === draftText && inputFrames.length === beforeIME)
 
-  const onlyText = '# 仅发字'
-  const submitText = ' 发送'
-  const bracketed = terminalStream.bracketed
-  const wrap = (text) => '\x1b[200~' + text + '\x1b[201~'
-  const expected = bracketed ? [wrap(onlyText), wrap(submitText), '\r'] : [onlyText, submitText + '\r']
-  const beforeComposer = inputFrames.length
-  await draft.fill(onlyText)
-  await page.getByRole('button', { name: '仅发字', exact: true }).click()
-  has('仅发字成功后清空草稿', await draft.inputValue() === '')
-  await draft.fill(submitText)
-  await draft.press('Enter')
-  const frameDeadline = Date.now() + 3000
-  while (inputFrames.length < beforeComposer + expected.length && Date.now() < frameDeadline) await sleep(25)
-  const sent = inputFrames.slice(beforeComposer)
-  has(`仅发字与发送按终端 2004 ${bracketed ? '开启' : '关闭'}状态分帧`,
-    sent.length === expected.length && sent.every((frame, i) => frame === expected[i]),
-    JSON.stringify(sent))
-  has('发送成功后清空草稿并保留输入条焦点', await draft.inputValue() === '' && await hasFocus())
+  for (const view of ['普通', '全屏']) {
+    if (view === '全屏') await action('全屏编辑').click()
+    const text = '# ' + view + '发送'
+    await draft.fill(text)
+    const expected = terminalStream.bracketed ? ['\x1b[200~' + text + '\x1b[201~', '\r'] : [text + '\r']
+    const before = inputFrames.length
+    await send.click()
+    const deadline = Date.now() + 3000
+    while (inputFrames.length < before + expected.length && Date.now() < deadline) await sleep(25)
+    const sent = inputFrames.slice(before)
+    has(view + '点击发送按终端 2004 状态分帧', sent.length === expected.length &&
+      sent.every((frame, i) => frame === expected[i]), JSON.stringify(sent))
+    has(view + '发送后回到空的普通草稿并保留焦点',
+      await action('全屏编辑').isVisible() && await draft.inputValue() === '' && await hasFocus())
+  }
   await shot(mpage, 'browser-mobile.png')
   await mctx.close()
 

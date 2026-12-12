@@ -28,6 +28,17 @@ watch(store.authExpired, (expired) => {
   if (expired) pool.retainActive(activeId.value)
 }, { flush: 'sync' })
 
+const keysOpen = ref(false)
+const keysPreference = 'limpet.terminal.keysOpen'
+try {
+  keysOpen.value = localStorage.getItem(keysPreference) === '1'
+} catch { /* Storage may be unavailable. */ }
+watch(keysOpen, (open) => {
+  try {
+    localStorage.setItem(keysPreference, open ? '1' : '0')
+  } catch { /* Keep the preference in this tab. */ }
+})
+
 const sidebarId = useId()
 const desktopMedia = matchMedia('(min-width: 64rem)')
 const desktop = ref(desktopMedia.matches)
@@ -428,6 +439,7 @@ onBeforeUnmount(() => {
       <TerminalView
         v-for="slot in pool.mounted"
         :key="slot.id"
+        v-model:keys-open="keysOpen"
         :active="slot.id === activeId"
         :ended="slot.ended"
         :session-id="slot.id"

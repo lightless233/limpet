@@ -123,11 +123,21 @@ const toolsId = idPrefix + '-terminal-tools'
 const scrollbackId = idPrefix + '-terminal-scrollback'
 const scrollbackHintId = idPrefix + '-scrollback-hint'
 const scrollbackErrorId = idPrefix + '-scrollback-error'
-const draftId = idPrefix + '-terminal-draft'
+const keysOpen = defineModel<boolean>('keysOpen', { required: true })
+const keyRow = useTemplateRef('keyRow')
+const desktopInput = matchMedia('(min-width: 768px) and (pointer: fine)')
+const desktopInputActive = ref(desktopInput.matches)
+function syncDesktopInput() {
+  desktopInputActive.value = desktopInput.matches
+  if (desktopInput.matches) closeEditor()
+}
 const terminalPage = useTemplateRef('terminalPage')
 const terminalFrame = useTemplateRef('terminalFrame')
 const terminalHost = useTemplateRef('terminalHost')
 const composerInput = useTemplateRef('composerInput')
+const editorDialog = useTemplateRef('editorDialog')
+const editorId = idPrefix + '-editor'
+const fullscreen = ref(false)
 const realtimeInput = useTemplateRef('realtimeInput')
 const canvasOverlay = useTemplateRef('canvasOverlay')
 const startHandle = useTemplateRef('startHandle')
@@ -274,6 +284,7 @@ let unmounted = false
 onMounted(() => {
   window.addEventListener('online', reconnectNow)
   desktopMedia.addEventListener('change', closeDesktopQuickSwitch)
+  desktopInput.addEventListener('change', syncDesktopInput)
   document.addEventListener('keydown', selectionEscape, true)
   document.addEventListener('visibilitychange', reconnectNow)
   document.addEventListener('visibilitychange', syncClipboardTimer)
@@ -290,6 +301,7 @@ onBeforeUnmount(() => {
   invalidatePaste()
   window.removeEventListener('online', reconnectNow)
   desktopMedia.removeEventListener('change', closeDesktopQuickSwitch)
+  desktopInput.removeEventListener('change', syncDesktopInput)
   document.removeEventListener('keydown', selectionEscape, true)
   document.removeEventListener('visibilitychange', reconnectNow)
   document.removeEventListener('visibilitychange', syncClipboardTimer)
@@ -1147,6 +1159,7 @@ function syncViewport() {
 }
 
 function deactivate() {
+  closeEditor()
   clearProjectOffer()
   invalidateClipboard()
   invalidatePaste()
@@ -1236,7 +1249,7 @@ async function reconcileActive() {
     current.followOuter?.(false)
   }
   const focus = document.activeElement
-  if (!coarsePointer.matches && focus !== realtimeInput.value && focus !== composerInput.value &&
+  if (!coarsePointer.matches && !fullscreen.value && focus !== realtimeInput.value && focus !== composerInput.value &&
       focus !== terminalFrame.value &&
       !focus?.closest('button[popovertarget], .sidebar-resizer, .project-resizer, .project-dock') && !document.querySelector(OPEN_OVERLAY)) {
     terminal.focus()
@@ -1623,8 +1636,46 @@ function endPinch(settle = true) {
 }
 
 const composerOpen = ref(false)
+const keysVisible = computed(() => keysOpen.value && !composerOpen.value && !desktopInputActive.value)
+watch(keysVisible, (visible) => {
+  if (!visible) ctrlSticky.value = false
+})
+
+function syncKeyEdges() {
+  const row = keyRow.value
+  if (!row) return
+  const end = row.scrollWidth - row.clientWidth
+  row.toggleAttribute('data-left', end > 0 && row.scrollLeft > 1)
+  row.toggleAttribute('data-right', end > 0 && end - row.scrollLeft > 1)
+}
+
+watch(keyRow, (row, _, onCleanup) => {
+  if (!row) return
+  const observer = new ResizeObserver(syncKeyEdges)
+  observer.observe(row)
+  for (const key of row.children) observer.observe(key)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
+
+function inputActionDown(event: PointerEvent) {
+  if (!event.isPrimary || event.button !== 0) return
+  keepInputFocus(event)
+  const button = event.currentTarget
+  if (button instanceof HTMLButtonElement) button.toggleAttribute('data-down', true)
+}
+
+function inputActionUp(event: PointerEvent) {
+  const button = event.currentTarget
+  if (event.isPrimary && button instanceof HTMLButtonElement) button.removeAttribute('data-down')
+}
+
+const actionEvents = {
+  pointerdown: inputActionDown, pointerup: inputActionUp, pointercancel: inputActionUp,
+  pointerleave: inputActionUp, lostpointercapture: inputActionUp,
+}
+
 const draft = ref('')
-let composerComposing = false
+const composerComposing = ref(false)
 let pasteSeq = 0
 const activePasteId = ref(0)
 
@@ -1650,7 +1701,7 @@ watch(status, () => {
 async function pasteClipboard(event: MouseEvent) {
   const intoDraft = composerOpen.value
   if (!canPaste(intoDraft) || activePasteId.value) return
-  if (intoDraft ? composerComposing : composition && !composition.ended) return
+  if (intoDraft ? composerComposing.value : composition && !composition.ended) return
   if (!intoDraft && composition?.ended && !flushComposition(composition)) return
 
   const clipboard = navigator.clipboard
@@ -1685,16 +1736,17 @@ async function pasteClipboard(event: MouseEvent) {
     }
 
     const input = composerInput.value
-    if (!input || composerComposing) return
+    if (!input || composerComposing.value) return
     const normalized = text.replace(/\r\n?/g, '\n')
     const start = input.selectionStart ?? draft.value.length
     const end = input.selectionEnd ?? start
     draft.value = draft.value.slice(0, start) + normalized + draft.value.slice(end)
     await nextTick()
-    if (!valid() || composerInput.value !== input || composerComposing) return
+    if (!valid() || composerInput.value !== input || composerComposing.value) return
     const caret = start + normalized.length
     input.setSelectionRange(caret, caret)
-    if (!document.querySelector(OPEN_OVERLAY) && (document.activeElement === input ||
+    revealDraftCaret(input)
+    if ((fullscreen.value || !document.querySelector(OPEN_OVERLAY)) && (document.activeElement === input ||
         document.activeElement === button || (buttonHadFocus && document.activeElement === document.body))) {
       input.focus({ preventScroll: true })
     }
@@ -1705,37 +1757,94 @@ async function pasteClipboard(event: MouseEvent) {
   }
 }
 
+// 程序化粘贴和软键盘缩高不会像原生按键一样自动滚到光标处。
+function revealDraftCaret(input: HTMLTextAreaElement) {
+  if (input.scrollHeight <= input.clientHeight) return
+  const caret = input.selectionDirection === 'backward' ? input.selectionStart : input.selectionEnd
+  if (caret === input.value.length) {
+    input.scrollTop = input.scrollHeight
+    return
+  }
+  // 用相同排版测量光标前的软换行，只在中段粘贴或改变视口时执行。
+  const probe = input.cloneNode(false)
+  if (!(probe instanceof HTMLTextAreaElement)) return
+  probe.style.cssText = `position:absolute;visibility:hidden;height:0;width:${input.offsetWidth}px`
+  probe.value = input.value.slice(0, caret) + '\u200b'
+  input.after(probe)
+  const bottom = probe.scrollHeight
+  probe.remove()
+  const top = bottom - parseFloat(getComputedStyle(input).lineHeight)
+  input.scrollTop = Math.max(bottom - input.clientHeight, Math.min(input.scrollTop, top))
+}
+
+watch(composerInput, (input, _, onCleanup) => {
+  if (!input) return
+  const observer = new ResizeObserver(() => {
+    if (document.activeElement === input && !composerComposing.value) revealDraftCaret(input)
+  })
+  observer.observe(input)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
+
 function toggleComposer() {
+  if (composerComposing.value) return
+  if (composition && (!composition.ended || !flushComposition(composition))) return
   invalidatePaste()
-  composerComposing = false
   connection?.canvas?.clear()
   resetRealtimeInput()
   composerOpen.value = !composerOpen.value
   void nextTick(() => {
     if (!props.active) return
-    if (composerOpen.value) composerInput.value?.focus({ preventScroll: true })
-    else if (!coarsePointer.matches) term.value?.focus()
+    if (composerOpen.value) composerInput.value?.focus()
+    else realtimeInput.value?.focus({ preventScroll: true })
   })
 }
 
-function sendDraft(enter: boolean) {
-  const bracketed = term.value?.modes.bracketedPasteMode ?? false
-  const body = encodePaste(draft.value, bracketed)
-  const separateEnter = enter && bracketed && !!body
-  if (!sendUserInput(encoder.encode(body + (enter && !separateEnter ? '\r' : '')))) return
-  draft.value = ''
-  if (separateEnter) sendUserInput(encoder.encode('\r'))
-  composerInput.value?.focus({ preventScroll: true })
+function closeEditor() {
+  if (!fullscreen.value) return
+  fullscreen.value = false
+  editorDialog.value?.close()
 }
 
-function composerEnter(e: KeyboardEvent) {
-  if (e.isComposing || e.keyCode === 229) {
-    e.preventDefault()
+function setEditorFullscreen(open: boolean) {
+  const input = composerInput.value
+  const dialog = editorDialog.value
+  if (!input || !dialog || composerComposing.value) return
+  const { selectionStart, selectionEnd, selectionDirection } = input
+  if (open) {
+    dialog.showModal()
+    fullscreen.value = true
+  } else {
+    closeEditor()
+  }
+  void nextTick(() => {
+    if (!props.active || desktopInput.matches) return
+    input.setSelectionRange(selectionStart, selectionEnd, selectionDirection)
+    input.focus()
+  })
+}
+
+const draftReady = computed(() => canPaste(true) && status.value === 'connected' &&
+  !composerComposing.value && !activePasteId.value && draft.value.length > 0)
+
+function sendDraft() {
+  if (!draftReady.value) return
+  const bracketed = term.value?.modes.bracketedPasteMode ?? false
+  const body = encodePaste(draft.value, bracketed)
+  if (!body) {
+    showFeedback('没有可发送的内容', 2000)
     return
   }
-  if (e.shiftKey) return
-  e.preventDefault()
-  composerInput.value?.form?.requestSubmit()
+  if (!sendUserInput(encoder.encode(bracketed ? body : body + '\r')) ||
+      (bracketed && !sendUserInput(encoder.encode('\r')))) {
+    showFeedback('发送未完成，请先核对终端', 4000)
+    return
+  }
+  draft.value = ''
+  closeEditor()
+  void nextTick(() => {
+    if (props.active) composerInput.value?.focus({ preventScroll: true })
+  })
 }
 
 let inputGen = 0
@@ -2458,7 +2567,7 @@ function reloadPage() {
             <div ref="terminalHost" class="terminal-host"></div>
           </div>
           <output v-if="pinchLabel" class="terminal-pinch-size">{{ fontSize }} px</output>
-          <output v-if="copyFeedback" class="terminal-copy-feedback text-sm" role="status">{{ copyFeedback }}</output>
+          <output v-if="copyFeedback && !fullscreen" class="terminal-copy-feedback text-sm" role="status">{{ copyFeedback }}</output>
           <div v-else-if="clipboardOffer" :key="clipboardOffer.id" ref="clipboardBar" class="terminal-osc52-offer text-sm">
             <button type="button" class="control" :value="clipboardOffer.id" @click="copyClipboardOffer">点击复制</button>
             <button type="button" class="control" :value="clipboardOffer.id" aria-label="关闭复制提示" @click="dismissClipboardOffer">×</button>
@@ -2470,53 +2579,69 @@ function reloadPage() {
         </div>
       </div>
 
-      <form v-if="composerOpen" autocomplete="off"
-        class="terminal-footer flex shrink-0 items-end gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] py-1"
-        @submit.prevent="sendDraft(true)">
-        <label :for="draftId" class="sr-only">终端输入</label>
-        <textarea :id="draftId" ref="composerInput" v-model="draft" rows="2"
-          class="terminal-draft min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-control)] px-2 py-1.5"
-          autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" @keydown.enter="composerEnter"
-          @compositionstart="composerComposing = true" @compositionend="composerComposing = false"></textarea>
-        <button type="button" class="control shrink-0 text-sm" :disabled="status !== 'connected' || !draft" @click="sendDraft(false)">仅发字</button>
-        <button type="submit" class="control control-primary shrink-0 text-sm" :disabled="status !== 'connected'">发送</button>
-      </form>
-
-      <div class="terminal-footer terminal-keys min-w-0 shrink-0 flex-col gap-1 border-t border-[var(--limpet-line)] bg-[var(--limpet-surface)] pt-1">
-        <div class="terminal-key-row flex min-w-0 items-stretch gap-1">
-          <div class="flex min-w-0 flex-1 items-start gap-1 overflow-x-auto overscroll-x-contain"
-            aria-label="终端快捷键">
-            <button type="button" class="control shrink-0 text-sm" aria-label="Shift+Enter" title="换行（Shift+Enter）"
-              @pointerdown="keepInputFocus" @click="sendRealtimeControl(SHIFT_ENTER, true)">⇧↵</button>
-            <button type="button" class="control shrink-0 text-sm" @pointerdown="keepRealtimeFocus" @click="sendKey('\t')">Tab</button>
-            <button type="button" class="control shrink-0 text-sm" @pointerdown="keepRealtimeFocus" @click="sendKey('\x03')">Ctrl+C</button>
-            <button type="button" class="control shrink-0 text-sm" title="粘性 Ctrl：点亮后下一个字母以 Ctrl 组合发送"
-              :aria-pressed="ctrlSticky" @pointerdown="keepRealtimeFocus" @click="toggleCtrl">Ctrl</button>
-            <button v-for="k in KEY_DEFS" :key="k.label" type="button" class="control shrink-0 text-sm"
-              @pointerdown="keepRealtimeFocus" @click="sendKey(k.bytes)">{{ k.label }}</button>
-          </div>
-          <div class="flex shrink-0 items-start gap-1 border-l border-[var(--limpet-line)] pl-1">
-            <button type="button" class="control" aria-label="粘贴" title="粘贴" :disabled="!canPaste(composerOpen) || activePasteId !== 0"
-              @pointerdown="keepInputFocus" @click="pasteClipboard">
-              <AppIcon name="paste" />
+      <div class="terminal-keys">
+        <dialog ref="editorDialog" :id="editorId" class="terminal-editor" aria-label="编辑指令"
+          :style="{ height: viewportHeight === undefined ? '100dvh' : viewportHeight + 'px', top: viewportTop + 'px' }"
+          @cancel.prevent="setEditorFullscreen(false)">
+          <output v-if="fullscreen && copyFeedback" class="terminal-copy-feedback" role="status">{{ copyFeedback }}</output>
+        </dialog>
+        <Teleport defer :to="'#' + editorId" :disabled="!fullscreen">
+          <div class="terminal-input" :class="{ 'is-draft': composerOpen }">
+            <template v-if="fullscreen">
+              <button type="button" aria-label="收起全屏" @pointerdown="keepInputFocus" @click="setEditorFullscreen(false)">
+                <AppIcon name="down" :size="20" />
+              </button>
+              <div class="editor-title">编辑指令 <span class="truncate">{{ sessionName }}</span></div>
+            </template>
+            <button v-else type="button" class="input-mode" @pointerdown="keepInputFocus" @click="toggleComposer">
+              {{ composerOpen ? '草稿' : '实时' }}
             </button>
-            <button type="button" class="control" aria-label="输入条" title="输入条" :aria-expanded="composerOpen" @click="toggleComposer">
-              <AppIcon name="composer" />
+            <form v-if="!composerOpen" class="contents" autocomplete="off" @submit.prevent="submitRealtime">
+              <input ref="realtimeInput" type="search" name="limpet-terminal-input" aria-label="实时输入" placeholder="实时输入"
+                class="terminal-realtime"
+                autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" :disabled="status !== 'connected'"
+                @focus="realtimeFocus" @click="restoreSentinelCaret" @blur="realtimeBlur"
+                @keydown="realtimeKey" @beforeinput="realtimeBeforeInput"
+                @input="realtimeEdit" @compositionstart="startComposition" @compositionend="endComposition" @paste="realtimePaste" />
+            </form>
+            <textarea v-show="composerOpen" ref="composerInput" v-model="draft" rows="3"
+              class="terminal-draft" aria-label="终端输入" placeholder="输入草稿" enterkeyhint="enter"
+              autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+              @compositionstart="composerComposing = true" @compositionend="composerComposing = false"></textarea>
+            <button type="button" class="input-paste" :class="{ 'input-action': !fullscreen }" aria-label="粘贴" title="粘贴"
+              :disabled="!canPaste(composerOpen) || activePasteId !== 0" v-on="actionEvents" @click="pasteClipboard">
+              <AppIcon name="paste" :size="18" /><span v-if="fullscreen">粘贴</span>
+            </button>
+            <button v-if="!composerOpen" type="button" class="input-action" aria-label="快捷键" title="快捷键"
+              :aria-expanded="keysOpen" v-on="actionEvents" @click="keysOpen = !keysOpen">
+              <AppIcon name="keyboard" :size="18" />
+            </button>
+            <button v-if="composerOpen && !fullscreen" type="button" class="input-action" aria-label="全屏编辑"
+              title="全屏编辑" v-on="actionEvents" @click="setEditorFullscreen(true)">
+              <AppIcon name="expand" :size="18" />
+            </button>
+            <button v-if="composerOpen" type="button" class="input-primary" aria-label="发送" title="发送"
+              :disabled="!draftReady" @pointerdown="keepInputFocus" @click="sendDraft">
+              <template v-if="fullscreen">发送</template>
+              <AppIcon v-else name="send" :size="20" />
+            </button>
+            <button v-else type="button" class="input-primary" aria-label="发送回车" title="发送回车"
+              :disabled="status !== 'connected'" @pointerdown="keepDesktopRealtimeFocus" @click="submitRealtime">
+              <AppIcon name="enter" :size="20" />
             </button>
           </div>
+        </Teleport>
+        <div v-if="keysVisible" ref="keyRow" class="terminal-key-row" role="group" aria-label="终端快捷键"
+          @scroll.passive="syncKeyEdges">
+          <button type="button" class="control shrink-0 text-sm" aria-label="Shift+Enter" title="换行（Shift+Enter）"
+            @pointerdown="keepInputFocus" @click="sendRealtimeControl(SHIFT_ENTER, true)">⇧↵</button>
+          <button type="button" class="control shrink-0 text-sm" @pointerdown="keepRealtimeFocus" @click="sendKey('\t')">Tab</button>
+          <button type="button" class="control shrink-0 text-sm" @pointerdown="keepRealtimeFocus" @click="sendKey('\x03')">Ctrl+C</button>
+          <button type="button" class="control shrink-0 text-sm" title="粘性 Ctrl：点亮后下一个字母以 Ctrl 组合发送"
+            :aria-pressed="ctrlSticky" @pointerdown="keepRealtimeFocus" @click="toggleCtrl">Ctrl</button>
+          <button v-for="k in KEY_DEFS" :key="k.label" type="button" class="control shrink-0 text-sm"
+            @pointerdown="keepRealtimeFocus" @click="sendKey(k.bytes)">{{ k.label }}</button>
         </div>
-        <form v-if="!composerOpen" class="flex min-w-0 gap-1" autocomplete="off" @submit.prevent="submitRealtime">
-          <input ref="realtimeInput" type="search" name="limpet-terminal-input" aria-label="实时输入" placeholder="实时输入"
-            class="terminal-realtime min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-control)] px-2"
-            autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" :disabled="status !== 'connected'"
-            @focus="realtimeFocus" @click="restoreSentinelCaret" @blur="realtimeBlur"
-            @keydown="realtimeKey" @beforeinput="realtimeBeforeInput"
-            @input="realtimeEdit" @compositionstart="startComposition" @compositionend="endComposition" @paste="realtimePaste" />
-          <button type="submit" class="control shrink-0" aria-label="发送回车" title="发送回车"
-            :disabled="status !== 'connected'" @pointerdown="keepDesktopRealtimeFocus">
-            <AppIcon name="enter" />
-          </button>
-        </form>
       </div>
 
       <div v-if="!fatalError" ref="canvasOverlay" class="terminal-canvas-overlay"

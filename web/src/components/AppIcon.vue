@@ -2,8 +2,8 @@
 import {
   ArrowDownToLine, ArrowLeft, Check, ChevronDown, ChevronRight, CircleAlert,
   ClipboardPaste, Copy, CornerDownLeft, Ellipsis, FileText, Folder, FolderOpen, FolderPlus, GitBranch, GripVertical,
-  Info, LoaderCircle, MessageSquareText, Minus, Moon, MoveHorizontal,
-  PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Sun, Terminal, X,
+  Info, Keyboard, LoaderCircle, Maximize2, Minus, Moon, MoveHorizontal,
+  PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, SendHorizontal, Sun, Terminal, X,
 } from '@lucide/vue'
 
 const icons = {
@@ -21,7 +21,9 @@ const icons = {
   more: Ellipsis,
   minus: Minus,
   bottom: ArrowDownToLine,
-  composer: MessageSquareText,
+  keyboard: Keyboard,
+  expand: Maximize2,
+  send: SendHorizontal,
   enter: CornerDownLeft,
   refresh: RefreshCw,
   activity: LoaderCircle,

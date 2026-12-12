@@ -17,7 +17,7 @@ Built as a single Go binary with an embedded frontend (powered by [`libghostty-v
   - Cohesive dark obsidian palette with explicit CJK sans-serif and monospace font stacks;
   - Installable standalone PWA (`manifest.json` configured with credentialed fetch behind auth proxies);
   - Adjustable terminal font size (`10–18px`, persisted per device);
-  - Scrollable mobile keybar (`Esc`, `Ctrl+C`, `Tab`, arrow keys, `Enter`, sticky `Ctrl`) plus a pinned toggle for an expandable IME/voice-safe text composer;
+  - Live input with a collapsible, scrollable shortcut row. Switch to draft mode for full-screen editing. Enter inserts a newline and only the Send button submits the draft;
   - Desktop dual-pane workspace (`≥1024px`) and mobile quick session switcher;
   - Automatic WebSocket reconnect with silent-drop heartbeat watchdog and zero-duplication replay.
 
