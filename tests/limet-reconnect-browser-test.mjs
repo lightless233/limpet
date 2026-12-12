@@ -227,6 +227,39 @@ async function markCount(marker, want, timeout = 8000) {
   }
 }
 const workerSock = (id) => join(LIMPET_HOME, 'workers', `${id}.sock`)
+const uploadURL = `${ORIGIN}/api/uploads`
+const png = {
+  name: 'screenshot.png', mimeType: 'image/png',
+  buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+}
+const gif = {
+  name: 'other.gif', mimeType: 'image/gif',
+  buffer: Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64'),
+}
+const uploaded = []
+async function recordUpload(route) {
+  const request = route.request()
+  const response = await route.fetch()
+  if (response.ok()) {
+    const { path } = await response.json()
+    if (dirname(path) !== join(LIMPET_HOME, 'uploads') || !basename(path).startsWith('limpet-')) {
+      throw new Error('上传文件不在测试目录中')
+    }
+    uploaded.push(path)
+    if (request.method() !== 'POST' || !readFileSync(path).equals(request.postDataBuffer())) {
+      throw new Error('图片请求体与落盘文件不一致')
+    }
+  }
+  await route.fulfill({ response })
+}
+async function pasteImage(target) {
+  return target.evaluate((el, bytes) => {
+    const data = new DataTransfer()
+    data.setData('text/plain', '伴随文字')
+    data.items.add(new File([new Uint8Array(bytes)], 'image.png', { type: 'image/png' }))
+    return !el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+  }, [...png.buffer])
+}
 // worker socket 消失意味着退出必落盘已完成（socket 在最终落盘之后才移除）。
 async function waitSocketGone(id, timeout = 15000) {
   const t0 = Date.now()
@@ -551,6 +584,15 @@ try {
   await draft.fill(draftText)
 
   await mctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: ORIGIN })
+  await page.route(uploadURL, recordUpload)
+  const upload = action('上传图片')
+  const remove = action('移除图片')
+  async function chooseImages(files) {
+    const picker = page.waitForEvent('filechooser', { timeout: 3000 })
+    await upload.click()
+    await (await picker).setFiles(files)
+  }
+  const waitUpload = () => upload.waitFor({ timeout: 5000 })
   await page.evaluate(() => navigator.clipboard.writeText('本地粘贴'))
   let resumeCheck
   const reconnectCheck = new Promise((resolve) => { resumeCheck = resolve })
@@ -572,11 +614,16 @@ try {
       undefined, { timeout: 3000 })
     has('重连中可本地续写和粘贴草稿', await draft.inputValue() === draftText + '续本地粘贴' &&
       await send.isDisabled() && inputFrames.length === beforeIME)
+    await chooseImages([png])
+    await remove.waitFor({ timeout: 3000 })
+    has('重连中可添加图片但不可提交', await send.isDisabled() && inputFrames.length === beforeIME)
     await draft.fill(draftText)
   } finally {
     resumeCheck()
   }
   await waitBadge('已连接')
+  has('接回后附件仍在且可手动移除', await remove.count() === 1 && await send.isEnabled())
+  await remove.click()
   has('重连就绪不抢焦点、不重放草稿', await hasFocus() &&
     await draft.inputValue() === draftText && inputFrames.length === beforeIME)
 
@@ -846,6 +893,145 @@ try {
   }
 
   await createSession('草稿切换')
+  console.log('S9 图片上传与附件发送')
+  // 真实接口 + 模拟终端，核对每张图的原始字节及最终 PTY 输入。
+  await chooseImages([png, gif])
+  await waitUpload()
+  const [firstImage, secondImage] = uploaded.slice(-2)
+  has('原图按选择顺序串行上传并落盘', readFileSync(firstImage).equals(png.buffer) &&
+    readFileSync(secondImage).equals(gif.buffer))
+  await expectInput('实时多图各自包裹、块外空格、无回车', bracket(firstImage) + ' ' + bracket(secondImage))
+  await readFrames('\x1b[?2004l')
+  has('移动端拦截原生图片粘贴', await pasteImage(realtime))
+  await waitUpload()
+  await expectInput('关闭 2004 时只发路径及尾空格，无伴随文字', uploaded.at(-1) + ' ')
+  await readFrames('\x1b[?2004h')
+
+  const strip = active.getByRole('group', { name: '图片附件' })
+  async function checkLayout(view) {
+    const metrics = await active.locator('.terminal-input').evaluate(el => {
+      const controls = [...el.querySelectorAll('button')].filter(b => !b.closest('.draft-images'))
+      const image = el.querySelector('.input-image').getBoundingClientRect()
+      const boxes = controls.map(b => b.getBoundingClientRect())
+      return {
+        width: document.documentElement.clientWidth,
+        fits: [document.documentElement, el, el.parentElement].every(box => box.scrollWidth <= box.clientWidth),
+        aligned: boxes.every(b => b.left >= 0 && b.right <= innerWidth && b.height >= 44 &&
+          (el.closest('dialog') ? b.top === boxes[0].top || b.top === image.top : b.top === image.top)),
+        imageWidth: image.width,
+      }
+    })
+    has(`${metrics.width}px ${view}外层无溢出、按钮不换行且热区足够`,
+      metrics.fits && metrics.aligned && metrics.imageWidth >= (view === '实时' ? 38 : 44), JSON.stringify(metrics))
+  }
+  for (const [width, height] of [[360, 800], [375, 812]]) {
+    await page.setViewportSize({ width, height })
+    await checkLayout('实时')
+    await action('草稿').click()
+    await chooseImages(Array(9).fill(png))
+    await waitUpload()
+    await checkLayout('普通草稿')
+    const urls = await strip.locator('img').evaluateAll(async images => {
+      await Promise.all(images.map(img => img.decode()))
+      return images.map(img => img.src)
+    })
+    has(`${width}px 九张本地缩略图可横滑至末尾`, urls.length === 9 && urls.every(url => url.startsWith('blob:')) &&
+      await strip.evaluate(el => {
+        el.scrollLeft = el.scrollWidth
+        return el.scrollLeft > 0 && el.lastElementChild.getBoundingClientRect().right <= el.getBoundingClientRect().right
+      }))
+    await remove.last().click()
+    await action('全屏编辑').click()
+    await checkLayout('全屏草稿')
+    has(`${width}px 移除末张后全屏保留其余附件`, await remove.count() === 8 &&
+      await strip.locator('img').last().getAttribute('src') === urls[7])
+    await send.click()
+    await expectInput(`${width}px 仅发图不自动提交`, uploaded.slice(-9, -1).map(bracket).join(' '))
+    has(`${width}px 退回实时并释放已删除和已发送的预览`, await action('草稿').isVisible() &&
+      await page.evaluate(async urls => (await Promise.allSettled(urls.map(url => fetch(url)))).every(r => r.status === 'rejected'), urls))
+  }
+
+  await action('草稿').click()
+  await draft.fill('说明')
+  const sizes = []
+  const requestSize = req => { if (req.url() === uploadURL) sizes.push(req.postDataBuffer().length) }
+  page.on('request', requestSize)
+  await chooseImages([png, { ...png, buffer: Buffer.alloc(10 * 1024 * 1024 + 1) },
+    { ...png, buffer: Buffer.from('invalid') }, gif])
+  await waitUpload()
+  page.off('request', requestSize)
+  has('超限前端拦阻，415 跳过并汇总，两张合法图保留',
+    sizes.join() === [png.buffer.length, 7, gif.buffer.length].join() && await remove.count() === 2 &&
+    await active.getByText(/已添加 2 张.*10 MiB.*仅支持 PNG/).isVisible(), sizes)
+  await action('全屏编辑').click()
+  has('全屏草稿原生贴图拦截伴随文字', await pasteImage(draft))
+  await waitUpload()
+  const paths = uploaded.slice(-3)
+  await expectInput('编辑草稿和添加图片均不发终端', '')
+  // 第一张已送出，后续写入失败。保留整份稿件供核对，不自动补发。
+  await send.evaluate(button => {
+    const original = WebSocket.prototype.send
+    let writes = 0
+    WebSocket.prototype.send = function (data) {
+      if (++writes === 2) throw new Error('模拟附件发送中断')
+      original.call(this, data)
+    }
+    try { button.click() } finally { WebSocket.prototype.send = original }
+  })
+  await expectInput('中途写失败后不继续注入', bracket(paths[0]))
+  has('发送失败保留全屏、全部附件及原文并提示核对', await action('收起全屏').isVisible() &&
+    await remove.count() === 3 && await draft.inputValue() === '说明' &&
+    await active.getByText('发送未完成，请先核对终端').isVisible())
+  await send.click()
+  await expectInput('图文混发按顺序注入并等待手动回车', [...paths, '说明'].map(bracket).join(' '))
+  await action('发送回车').click()
+  await expectInput('回到实时后手动提交一次', '\r')
+  await action('草稿').click()
+  has('图文成功发送后重新打开为空稿', await draft.inputValue() === '' && await remove.count() === 0 && await send.isDisabled())
+  await action('收起草稿').click()
+
+  // 即使请求忽略 abort 并在返回原会话/模式后才成功，旧路径也不能写入。
+  for (const reason of ['主动取消', '切模式', '切会话', '重连']) {
+    await page.evaluate(() => {
+      const original = window.fetch
+      window.fetch = (url, init) => {
+        if (url !== '/api/uploads') return original(url, init)
+        window.fetch = original
+        return new Promise(resolve => {
+          window.finishUpload = () => {
+            resolve(Response.json({ path: '/late.png' }))
+            return init.signal.aborted
+          }
+        })
+      }
+    })
+    await chooseImages([png])
+    await action('取消上传').waitFor()
+    if (reason === '主动取消') {
+      await pasteImage(realtime)
+      await action('取消上传').click()
+    } else if (reason === '切模式') {
+      await action('草稿').click()
+      await action('收起草稿').click()
+    } else if (reason === '切会话') {
+      for (const label of ['草稿切换', '重连-S9']) {
+        await action('切换会话').click()
+        await page.locator('.terminal-switcher:popover-open button').filter({ hasText: testName(label) }).click()
+        await active.locator('header [data-status="connected"]').waitFor()
+        await action('切换会话').filter({ hasText: testName(label) }).waitFor()
+      }
+    } else {
+      const previous = tui
+      await tui.close({ code: 4002 })
+      const until = Date.now() + 5000
+      while (previous === tui && Date.now() < until) await sleep(20)
+      if (previous === tui) throw new Error('未重连模拟终端')
+      await active.locator('header [data-status="connected"]').waitFor()
+      await readFrames('\x1b[?1004l\x1b[?2004h')
+    }
+    has(reason + '中止上传并解除忙态', await page.evaluate(() => window.finishUpload()) && await upload.isVisible())
+    await expectInput(reason + '丢弃迟到结果', '')
+  }
   await action('草稿').click()
   for (const reason of ['失焦', '切会话']) {
     await draft.fill('草稿')
@@ -970,9 +1156,32 @@ try {
   await cdp.detach()
   await mctx.close()
 
+  page = desktop
+  await page.route(uploadURL, recordUpload)
+  await page.routeWebSocket(`**/api/ws/term/${s9}`, socket => {
+    tui = socket
+    socket.onMessage(message => { if (Buffer.isBuffer(message)) reports.push(message) })
+    socket.send(JSON.stringify({ type: 'ready' }))
+  })
+  await openInPage('重连-S9')
+  await readFrames('\x1b[?2004h')
+  const desktopInput = page.locator('main[data-terminal-active="true"] .xterm-helper-textarea')
+  const uploadedBefore = uploaded.length
+  const pasted = page.waitForResponse(uploadURL)
+  has('桌面端阻止原生图片粘贴默认动作', await pasteImage(desktopInput))
+  await pasted
+  await page.locator('main[data-terminal-active="true"] .input-image[aria-label="上传图片"]').waitFor({ state: 'attached' })
+  has('桌面端只上传一次', uploaded.length === uploadedBefore + 1)
+  await expectInput('桌面端阻止 xterm 双发伴随文字', bracket(uploaded.at(-1)))
+  await page.route(uploadURL, route => route.fulfill({
+    status: 302, headers: { location: 'https://login.example.invalid/authorize' },
+  }), { times: 1 })
+  await pasteImage(desktopInput)
+  await sidebarReload.waitFor({ timeout: 5000 })
+  await expectInput('上传收到 302 触发登录失效且不发终端', '')
+
   // ---- S10 ----
   console.log('S10 列表表单与关闭中状态')
-  page = desktop
   const s10 = await createSession('关闭中会话')
   await page.goto(ORIGIN)
   const sidebar = page.getByRole('complementary', { name: '会话列表' })
@@ -1050,6 +1259,7 @@ try {
   await cleanup('关闭测试浏览器', () => browser?.close())
   relay.close()
   await cleanup('停止测试 server', stopServer)
+  for (const path of uploaded) await cleanup('清理本轮上传图片', () => rmSync(path))
   await cleanup('清理输入标记', () => rmSync(markFile, { force: true }))
 }
 console.log(pass ? '=> 通过' : '=> 失败')
