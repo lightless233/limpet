@@ -2137,9 +2137,9 @@ function realtimeEdit(event: InputEvent) {
     resetRealtimeInput()
     return
   }
-  // 部分软键盘只报告删除意图，隐藏框的逻辑值可能没有变化。
-  if (type === 'deleteContentBackward' && inputText(input.value, sentinel, input.selectionEnd) === synced) {
-    sendRealtimeControl('\x7f')
+  if (type === 'deleteContentBackward' && sentinel && !input.value) {
+    if (sendUserInput(Uint8Array.of(0x7f))) writeRealtimeMirror()
+    else resetRealtimeInput()
     return
   }
   if (term.value?.modes.bracketedPasteMode && isBurstInputType(type)) {
@@ -2232,12 +2232,6 @@ function realtimeKey(event: KeyboardEvent) {
     return
   }
   if (composition?.input === event.currentTarget && !composition.ended) return
-  // 可取消的明确退格键在这里消费，避免再经浏览器默认编辑重复发送。
-  if (event.cancelable && !event.shiftKey && (event.key === 'Backspace' || event.keyCode === 8)) {
-    event.preventDefault()
-    sendRealtimeControl('\x7f')
-    return
-  }
   const control = ctrlSticky.value && stickyControl(event.key)
   if (control) {
     event.preventDefault()
