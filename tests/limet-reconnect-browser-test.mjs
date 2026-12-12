@@ -424,6 +424,8 @@ try {
   // ---- S9 ----
   console.log('S9 移动视口 375')
   const mctx = await browser.newContext({ viewport: { width: 375, height: 812 }, hasTouch: true, isMobile: true })
+  // 固定用 DOM 渲染，直接检查画出的光标和 Shell 回显。
+  await mctx.addInitScript(() => { window.OffscreenCanvas = undefined })
   const mpage = await mctx.newPage()
   page = mpage
   const inputFrames = []
@@ -445,7 +447,7 @@ try {
   await openInPage('重连-S9')
   has('移动视口下徽标为「已连接」', (await badgeText()) === '已连接', await badgeText())
   const action = (name) => page.getByRole('button', { name, exact: true })
-  const realtime = page.getByRole('searchbox', { name: '终端实时输入' })
+  const realtime = page.getByLabel('终端实时输入', { exact: true })
   const frame = page.locator('.terminal-frame')
   const focused = () => realtime.evaluate((el) => el === document.activeElement)
   has('连接就绪不主动聚焦实时控件', !await focused())
@@ -455,6 +457,19 @@ try {
   await page.setViewportSize({ width: 375, height: 440 })
   const cdp = await mctx.newCDPSession(page)
   const preview = page.locator('.terminal-preedit')
+  const beforeWords = inputFrames.length
+  let words = ''
+  for (const [text, word] of [['ni', '你'], ['hao', '好'], ['ya', '呀']]) {
+    await cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length })
+    await cdp.send('Input.insertText', { text: word })
+    words += word
+    await page.waitForFunction((expected) => document.querySelector('.xterm-rows').textContent.includes(expected),
+      words, { timeout: 3000 })
+  }
+  has('连续选词按原顺序到达 Shell', inputFrames.slice(beforeWords).join('') === '你好呀')
+  for (let i = 0; i < 3; i++) await page.keyboard.press('Backspace')
+  await page.waitForFunction(() => !document.querySelector('.xterm-rows').textContent.includes('你'), undefined, { timeout: 3000 })
+  has('选词后不按导航键即可逐字删空', inputFrames.slice(beforeWords).join('') === '你好呀\x7f\x7f\x7f')
   const beforeInput = inputFrames.length
   await cdp.send('Input.imeSetComposition', { text: 'zhong', selectionStart: 5, selectionEnd: 5 })
   has('组词只显示在终端上，不写 PTY',
@@ -468,10 +483,10 @@ try {
   const typed = inputFrames.slice(beforeInput)
   has('组词只提交一次，导航清空镜像后退格发送单个 DEL',
     typed.length === 3 && typed.join('') === '中\x1b[F\x7f' && !await preview.isVisible(), JSON.stringify(typed))
-  // xterm 的辅助 textarea 随真实网格光标定位，独立于我们的预编辑浮层。
+  await frame.locator('.xterm.focus .xterm-cursor').waitFor({ state: 'visible', timeout: 3000 })
   const cursorVisible = await frame.evaluate((el) => {
     const box = el.getBoundingClientRect()
-    const cursor = el.querySelector('.xterm-helper-textarea').getBoundingClientRect()
+    const cursor = el.querySelector('.xterm-cursor').getBoundingClientRect()
     return cursor.height > 0 && cursor.top >= box.top - 1 && cursor.bottom <= box.bottom + 1
   })
   has('模拟键盘缩高后终端光标仍在可视范围', cursorVisible)
@@ -598,6 +613,17 @@ try {
   while (reports.length < 6 && Date.now() < reportDeadline) await sleep(25)
   has('重复点击不切换焦点，输入退格和草稿切换按顺序上报',
     await focused() && reports.join('') === '\x1b[O\x1b[Ia\x7f\x1b[O\x1b[I', JSON.stringify(reports))
+  const beforePaste = reports.length
+  await realtime.evaluate((el) => {
+    const clipboardData = new DataTransfer()
+    clipboardData.setData('text/plain', '测试')
+    el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }))
+    el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertLineBreak' }))
+  })
+  const pasteDeadline = Date.now() + 3000
+  while (reports.length < beforePaste + 3 && Date.now() < pasteDeadline) await sleep(25)
+  has('实时粘贴和软键盘回车各发送一次，随后失焦',
+    !await focused() && reports.slice(beforePaste).join('') === '测试\r\x1b[O', JSON.stringify(reports))
   // 提前 detach 会让 Chromium 在下次导航时重置触摸模拟。
   await cdp.detach()
   await mctx.close()

@@ -138,7 +138,7 @@ const composerInput = useTemplateRef('composerInput')
 const editorDialog = useTemplateRef('editorDialog')
 const editorId = idPrefix + '-editor'
 const fullscreen = ref(false)
-const realtimeInput = useTemplateRef('realtimeInput')
+const realtimeInput = shallowRef<HTMLTextAreaElement>()
 const preedit = useTemplateRef('preedit')
 const canvasOverlay = useTemplateRef('canvasOverlay')
 const startHandle = useTemplateRef('startHandle')
@@ -963,7 +963,7 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
       current.preferenceSnapshot = 'true'
     }
     if (width === 'request' && fit) requestFullWidth(current, fit, 'open')
-    const textarea = host.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')!
+    const textarea = terminal.textarea!
     const input = terminalIme(host, textarea, {
       coarsePointer,
       sendControl: (bytes) => {
@@ -1099,9 +1099,6 @@ const FOCUS_OUT = '\x1b[O'
 function onData(chunk: string) {
   // DECSET 1004 也会立即请求当前焦点。协议回报不能清掉一次正在处理的点击。
   if ((chunk === FOCUS_IN || chunk === FOCUS_OUT) && term.value?.modes.sendFocusMode) {
-    if (coarsePointer.matches) {
-      chunk = props.active && document.hasFocus() && document.activeElement === realtimeInput.value ? FOCUS_IN : FOCUS_OUT
-    }
     sendInput(encoder.encode(chunk))
     return
   }
@@ -1135,27 +1132,30 @@ const ctrlSticky = ref(false)
 
 function sendKey(bytes: string) {
   if (!sendRealtimeControl(bytes)) return
-  if (!coarsePointer.matches && document.activeElement !== realtimeInput.value) term.value?.focus()
+  if (!coarsePointer.matches) term.value?.focus()
+}
+
+function focusRealtime() {
+  if (!realtimeActive()) return
+  const input = realtimeInput.value
+  if (input) input.disabled = false
+  term.value?.focus()
 }
 
 function toggleCtrl() {
   ctrlSticky.value = !ctrlSticky.value
   if (ctrlSticky.value && !composerOpen.value) {
-    realtimeInput.value?.focus({ preventScroll: true })
+    focusRealtime()
   }
 }
 
 function keepRealtimeFocus(event: PointerEvent) {
-  if (event.isPrimary && event.button === 0 && document.activeElement === realtimeInput.value) event.preventDefault()
+  if (event.isPrimary && event.button === 0 && document.activeElement === term.value?.textarea) event.preventDefault()
 }
 
 function keepInputFocus(event: PointerEvent) {
   if (event.isPrimary && event.button === 0 &&
-      document.activeElement === (composerOpen.value ? composerInput.value : realtimeInput.value)) event.preventDefault()
-}
-
-function keepDesktopRealtimeFocus(event: PointerEvent) {
-  if (!coarsePointer.matches) keepRealtimeFocus(event)
+      document.activeElement === (composerOpen.value ? composerInput.value : term.value?.textarea)) event.preventDefault()
 }
 
 function syncViewport() {
@@ -1423,7 +1423,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
         Math.hypot(event.clientX - tap.x, event.clientY - tap.y) >= TOUCH_DEAD_ZONE ||
         selection.active || terminal.hasSelection() || screen.classList.contains('xterm-cursor-pointer') ||
         document.querySelector(OPEN_OVERLAY)) return
-    realtimeInput.value?.focus({ preventScroll: true })
+    focusRealtime()
   }, { signal })
 
   function hitPath(x: number, y: number) {
@@ -1524,13 +1524,52 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   })
 
   const verticalBar = host.querySelector<HTMLElement>('.xterm-scrollable-element > .scrollbar.vertical')!
+  // 光标和焦点上报都由 xterm 的原生 textarea 驱动。触屏只在确认轻点后允许聚焦，
+  // 避免 xterm 的 mousedown 在链接、选择或草稿操作时抢先打开输入法。
+  const originalLabel = textarea.getAttribute('aria-label')!
   function syncTextarea() {
     const coarse = coarsePointer.matches
-    // readOnly 仍能被 xterm 在 mousedown 时聚焦，抢走实时输入控件的焦点。
+    if (document.activeElement === textarea) textarea.blur()
+    if (realtimeInput.value) resetRealtimeInput()
+    realtimeInput.value = coarse ? textarea : undefined
     textarea.disabled = coarse
+    textarea.tabIndex = coarse ? -1 : 0
+    textarea.setAttribute('aria-label', coarse ? '终端实时输入' : originalLabel)
+    if (coarse) textarea.enterKeyHint = 'send'
+    else textarea.removeAttribute('enterkeyhint')
   }
   syncTextarea()
   coarsePointer.addEventListener('change', syncTextarea, { signal })
+  textarea.addEventListener('focus', () => {
+    if (coarsePointer.matches) realtimeFocus()
+  }, { signal })
+  // 必须先提交已选中的候选词，xterm 会在 blur 监听器里清空 textarea。
+  textarea.addEventListener('blur', () => {
+    if (composition?.input === textarea && composition.ended) flushComposition(composition)
+  }, { capture: true, signal })
+  textarea.addEventListener('blur', () => {
+    if (!coarsePointer.matches) return
+    if (document.activeElement !== textarea) textarea.disabled = true
+    realtimeBlur()
+  }, { signal })
+
+  // 移动端只走一套编辑逻辑，先于 xterm 的按键、组词与粘贴监听器接收事件。
+  function capture<K extends keyof HTMLElementEventMap>(type: K, handle?: (event: HTMLElementEventMap[K]) => void) {
+    host.addEventListener(type, (event) => {
+      if (!coarsePointer.matches || event.target !== textarea) return
+      event.stopPropagation()
+      handle?.(event)
+    }, { capture: true, signal })
+  }
+  capture('keydown', realtimeKey)
+  capture('keypress')
+  capture('keyup')
+  capture('beforeinput', realtimeBeforeInput)
+  capture('input', (event) => realtimeEdit(event as InputEvent))
+  capture('compositionstart', startComposition)
+  capture('compositionupdate', updateComposition)
+  capture('compositionend', endComposition)
+  capture('paste', realtimePaste)
 
   let gesture: ContextGesture | undefined
   host.addEventListener('pointerdown', (event) => {
@@ -1597,6 +1636,9 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   frame.addEventListener('gesturechange', preventGesture, { passive: false, signal })
 
   current.stopLayout = () => {
+    clearTimeout(compositionTimer)
+    composition = undefined
+    realtimeInput.value = undefined
     cancelFollow()
     parsed.dispose()
     touch.dispose()
@@ -1762,9 +1804,10 @@ async function pasteClipboard(event: MouseEvent) {
 
     if (!intoDraft) {
       const input = realtimeInput.value
-      if (!input || (composition && (!composition.ended || !flushComposition(composition)))) return
+      if (composition && (!composition.ended || !flushComposition(composition))) return
       ctrlSticky.value = false
-      finishRealtimePaste(pasteEdit(synced, realtimeSelection(input), text, term.value?.modes.bracketedPasteMode ?? false))
+      const bracketed = term.value?.modes.bracketedPasteMode ?? false
+      finishRealtimePaste(input ? pasteEdit(synced, realtimeSelection(input), text, bracketed) : encodePaste(text, bracketed))
       return
     }
 
@@ -1830,7 +1873,7 @@ function toggleComposer() {
   void nextTick(() => {
     if (!props.active) return
     if (composerOpen.value) composerInput.value?.focus()
-    else realtimeInput.value?.focus({ preventScroll: true })
+    else focusRealtime()
   })
 }
 
@@ -1886,10 +1929,10 @@ let synced = ''
 let sentinel = false
 let pendingPaste: (PasteSelection & { gen: number; source: 'paste' | 'edit' }) | undefined
 type RealtimeComposition = {
-  gen: number; input: HTMLInputElement; selection: PasteSelection; ended: boolean; data?: string; tailSeen?: boolean
+  gen: number; input: HTMLTextAreaElement; selection: PasteSelection; ended: boolean; data?: string; tailSeen?: boolean
 }
 let composition: RealtimeComposition | undefined
-let committedComposition: { input: HTMLInputElement; raw: string; text: string; inserted: string } | undefined
+let committedComposition: { input: HTMLTextAreaElement; raw: string; text: string; inserted: string } | undefined
 let compositionTimer = 0
 
 function realtimeActive() {
@@ -1914,7 +1957,6 @@ function restoreSentinelCaret() {
 }
 
 function realtimeFocus() {
-  if (coarsePointer.matches && term.value?.modes.sendFocusMode) sendInput(encoder.encode(FOCUS_IN))
   writeRealtimeMirror()
   connection?.followOuter?.()
   queueMicrotask(restoreSentinelCaret)
@@ -1932,7 +1974,7 @@ function resetRealtimeInput(keepCompositionTail = false) {
   else writeRealtimeMirror()
 }
 
-function syncRealtime(input: HTMLInputElement, allowSticky = true): boolean {
+function syncRealtime(input: HTMLTextAreaElement, allowSticky = true): boolean {
   const text = inputText(input.value, sentinel, input.selectionEnd)
   const active = realtimeActive()
   const control = allowSticky && active && ctrlSticky.value && !synced && stickyControl(text)
@@ -1946,7 +1988,7 @@ function syncRealtime(input: HTMLInputElement, allowSticky = true): boolean {
   return true
 }
 
-function acceptRealtimeMirror(input: HTMLInputElement, text: string) {
+function acceptRealtimeMirror(input: HTMLTextAreaElement, text: string) {
   synced = text
   if (text && input.value !== text) {
     const offset = input.value.slice(1) === text ? 1 : 0
@@ -1987,14 +2029,14 @@ function positionPreedit() {
 
 function updateComposition(event: CompositionEvent) {
   if (!composition || composition.ended || composition.gen !== inputGen ||
-      composition.input !== event.currentTarget || !realtimeActive() || !preedit.value) return
+      composition.input !== event.target || !realtimeActive() || !preedit.value) return
   preedit.value.textContent = event.data
   positionPreedit()
 }
 
 function startComposition(event: CompositionEvent) {
   const input = realtimeInput.value
-  if (!input || input !== event.currentTarget || !realtimeActive()) return
+  if (!input || input !== event.target || !realtimeActive()) return
   clearTimeout(compositionTimer)
   pendingPaste = undefined
   committedComposition = undefined
@@ -2034,8 +2076,8 @@ function flushComposition(started: RealtimeComposition, allowSticky = true): boo
 function endComposition(event: CompositionEvent) {
   if (preedit.value) preedit.value.textContent = ''
   const started = composition
-  if (!started || started.input !== event.currentTarget) {
-    if (event.currentTarget === realtimeInput.value) writeRealtimeMirror()
+  if (!started || started.input !== event.target) {
+    if (event.target === realtimeInput.value) writeRealtimeMirror()
     return
   }
   started.ended = true
@@ -2046,10 +2088,10 @@ function endComposition(event: CompositionEvent) {
 }
 
 function realtimeBlur() {
-  if (coarsePointer.matches && term.value?.modes.sendFocusMode) sendInput(encoder.encode(FOCUS_OUT))
   if (preedit.value) preedit.value.textContent = ''
   committedComposition = undefined
-  if (composition?.input !== realtimeInput.value && !synced) writeRealtimeMirror()
+  // xterm 在 blur 时清空 textarea，保留已同步的内容供按钮粘贴和回车使用。
+  if (composition?.input !== realtimeInput.value) writeRealtimeMirror()
 }
 
 function isBurstInputType(type: string) {
@@ -2073,6 +2115,11 @@ function realtimeBeforeInput(event: InputEvent) {
   }
   if (composition?.input === input || event.isComposing) return
   const type = event.inputType ?? ''
+  if (type === 'insertLineBreak' || type === 'insertParagraph') {
+    event.preventDefault()
+    submitRealtime()
+    return
+  }
   if (term.value?.modes.bracketedPasteMode && isBurstInputType(type)) {
     const selection = realtimeSelection(input)
     const data = event.data ?? event.dataTransfer?.getData('text/plain') ?? ''
@@ -2103,7 +2150,7 @@ function sendStickyControl(bytes: Uint8Array) {
 
 function realtimeEdit(event: InputEvent) {
   const input = realtimeInput.value
-  if (!input || event.currentTarget !== input) return
+  if (!input || event.target !== input) return
   const pending = pendingPaste?.gen === inputGen ? pendingPaste : undefined
   pendingPaste = undefined
   const committed = committedComposition
@@ -2155,7 +2202,7 @@ function realtimeEdit(event: InputEvent) {
   syncRealtime(input)
 }
 
-function realtimeSelection(input: HTMLInputElement): PasteSelection {
+function realtimeSelection(input: HTMLTextAreaElement): PasteSelection {
   const start = input.selectionStart ?? input.value.length
   return inputSelection(input.value, sentinel, start, input.selectionEnd ?? start)
 }
@@ -2204,7 +2251,7 @@ function sendRealtimeControl(bytes: string, syncTail = false): boolean {
 }
 
 function submitRealtime() {
-  if (realtimeInput.value && realtimeActive()) sendRealtimeControl('\r', true)
+  if (realtimeActive()) sendRealtimeControl('\r', true)
 }
 
 function realtimeKey(event: KeyboardEvent) {
@@ -2219,7 +2266,7 @@ function realtimeKey(event: KeyboardEvent) {
       event.preventDefault()
       sendRealtimeControl(SHIFT_ENTER)
     } else {
-      // 单行框的隐式表单提交不应把 Shift+Enter 变成普通回车。
+      // 不向实时输入镜像插入换行。
       event.preventDefault()
     }
     return
@@ -2231,7 +2278,7 @@ function realtimeKey(event: KeyboardEvent) {
     sendRealtimeControl(navigation)
     return
   }
-  if (composition?.input === event.currentTarget && !composition.ended) return
+  if (composition?.input === event.target && !composition.ended) return
   const control = ctrlSticky.value && stickyControl(event.key)
   if (control) {
     event.preventDefault()
@@ -2669,15 +2716,6 @@ function reloadPage() {
               <AppIcon v-if="composerOpen" name="down" :size="20" />
               <template v-else><AppIcon name="edit" :size="15" /> 草稿</template>
             </button>
-            <form v-if="!composerOpen" class="contents" autocomplete="off" @submit.prevent="submitRealtime">
-              <input ref="realtimeInput" type="search" name="limpet-terminal-input" aria-label="终端实时输入" tabindex="-1"
-                class="terminal-realtime"
-                autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" :disabled="status !== 'connected'"
-                @focus="realtimeFocus" @blur="realtimeBlur"
-                @keydown="realtimeKey" @beforeinput="realtimeBeforeInput"
-                @input="realtimeEdit" @compositionstart="startComposition" @compositionupdate="updateComposition"
-                @compositionend="endComposition" @paste="realtimePaste" />
-            </form>
             <textarea v-show="composerOpen" ref="composerInput" v-model="draft" rows="3"
               class="terminal-draft" aria-label="终端输入" placeholder="输入草稿" enterkeyhint="enter"
               autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
@@ -2700,7 +2738,7 @@ function reloadPage() {
               <AppIcon v-else name="send" :size="20" />
             </button>
             <button v-else type="button" class="input-primary" aria-label="发送回车" title="发送回车"
-              :disabled="status !== 'connected'" @pointerdown="keepDesktopRealtimeFocus" @click="submitRealtime">
+              :disabled="status !== 'connected'" @pointerdown="keepRealtimeFocus" @click="submitRealtime">
               <AppIcon name="enter" :size="20" />
             </button>
           </div>

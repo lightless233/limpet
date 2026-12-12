@@ -543,24 +543,6 @@ dialog.session-dialog[open]::backdrop {
   background: var(--limpet-accent);
   color: var(--limpet-on-accent);
 }
-.terminal-realtime, .terminal-draft {
-  min-width: 0;
-  font-size: 16px;
-  line-height: 23px;
-  outline: none;
-}
-.terminal-realtime {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  border: 0;
-  opacity: 0;
-  pointer-events: none;
-  caret-color: transparent;
-  -webkit-appearance: none;
-  appearance: none;
-}
 .terminal-preedit:empty { display: none; }
 .terminal-preedit {
   position: absolute;
@@ -576,6 +558,10 @@ dialog.session-dialog[open]::backdrop {
   border-bottom: 1px solid var(--limpet-accent);
 }
 .terminal-draft {
+  min-width: 0;
+  font-size: 16px;
+  line-height: 23px;
+  outline: none;
   grid-area: 1 / 1 / 2 / -1;
   width: 100%;
   height: 78px;
@@ -869,7 +855,15 @@ dialog.session-dialog[open]::backdrop {
     -webkit-user-select: none;
     user-select: none;
   }
-  .terminal-host .xterm-helper-textarea { pointer-events: none; }
+  /* xterm 默认把输入区缩到一个字符宽，Chromium 组词后可能把插入点移到开头。 */
+  .terminal-host .xterm-helpers { width: 100%; }
+  .terminal-host .xterm-helper-textarea {
+    left: 0 !important;
+    width: 100% !important;
+    font-size: 16px;
+    caret-color: transparent;
+    pointer-events: none;
+  }
   .terminal-viewport:not(.terminal-locked) .terminal-frame {
     overflow: hidden auto;
     overscroll-behavior: contain;
