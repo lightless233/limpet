@@ -1479,31 +1479,26 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     if (!locked && !coarsePointer.matches) return
     const max = frame.scrollHeight - frame.clientHeight
     const buffer = terminal.buffer.active
-    // 键盘缩小可视区后，锁宽网格底部可能全是空行。输入期间只滚到能看见光标的位置。
-    if (following && coarsePointer.matches && document.activeElement === realtimeInput.value &&
-        buffer.viewportY === buffer.baseY) {
-      const { x, y, width, height } = cursorInFrame(terminal, screen, frame)
-      const dy = y < 0 ? y : Math.max(0, y + height - frame.clientHeight)
-      const dx = x < 0 ? x : Math.max(0, x + width - frame.clientWidth)
-      if (dy) frame.scrollTop += dy
-      if (dx && locked) frame.scrollLeft += dx
-      followedTop = frame.scrollTop
-      return
-    }
+    const direct = coarsePointer.matches && document.activeElement === realtimeInput.value
     if (max <= 1) {
       following = true
       followedTop = 0
-      return
     }
     if (!following) return
-    if (locked) {
+    if (locked && !direct) {
       followedTop = max
       frame.scrollTop = max
       return
     }
     if (!force && buffer.viewportY !== buffer.baseY) return
+    if (locked) {
+      const { x, width } = cursorInFrame(terminal, screen, frame)
+      const dx = x < 0 ? x : Math.max(0, x + width - frame.clientWidth)
+      if (dx) frame.scrollLeft += dx
+    }
+    if (max <= 1) return
     const cellHeight = screen.getBoundingClientRect().height / terminal.rows
-    followedTop = activeContentScrollTop(buffer, terminal.rows, cellHeight, frameContentHeight(frame), max)
+    followedTop = activeContentScrollTop(buffer, terminal.rows, cellHeight, frameContentHeight(frame), max, direct)
     frame.scrollTop = followedTop
   }
   current.followOuter = followOuter
@@ -1909,6 +1904,8 @@ function restoreSentinelCaret() {
 }
 
 function realtimeFocus() {
+  // 实时输入由独立控件接收，xterm 自身的 textarea 此时处于失焦状态。
+  if (term.value) term.value.options.cursorInactiveStyle = 'block'
   writeRealtimeMirror()
   connection?.followOuter?.()
   queueMicrotask(restoreSentinelCaret)
@@ -2040,6 +2037,7 @@ function endComposition(event: CompositionEvent) {
 }
 
 function realtimeBlur() {
+  if (term.value) term.value.options.cursorInactiveStyle = 'outline'
   if (preedit.value) preedit.value.textContent = ''
   committedComposition = undefined
   if (composition?.input !== realtimeInput.value && !synced) writeRealtimeMirror()
@@ -2130,9 +2128,9 @@ function realtimeEdit(event: InputEvent) {
     resetRealtimeInput()
     return
   }
-  if (type === 'deleteContentBackward' && sentinel && !input.value) {
-    if (sendUserInput(Uint8Array.of(0x7f))) writeRealtimeMirror()
-    else resetRealtimeInput()
+  // 部分软键盘只报告删除意图，隐藏框的逻辑值可能没有变化。
+  if (type === 'deleteContentBackward' && inputText(input.value, sentinel, input.selectionEnd) === synced) {
+    sendRealtimeControl('\x7f')
     return
   }
   if (term.value?.modes.bracketedPasteMode && isBurstInputType(type)) {
@@ -2225,6 +2223,12 @@ function realtimeKey(event: KeyboardEvent) {
     return
   }
   if (composition?.input === event.currentTarget && !composition.ended) return
+  // 可取消的明确退格键在这里消费，避免再经浏览器默认编辑重复发送。
+  if (event.cancelable && !event.shiftKey && (event.key === 'Backspace' || event.keyCode === 8)) {
+    event.preventDefault()
+    sendRealtimeControl('\x7f')
+    return
+  }
   const control = ctrlSticky.value && stickyControl(event.key)
   if (control) {
     event.preventDefault()

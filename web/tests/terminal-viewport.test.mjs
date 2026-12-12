@@ -34,3 +34,16 @@ test('active row positioning uses the cursor and the last nonempty line in the d
   assert.equal(top(0, {}, 'alternate'), 109)
   assert.equal(activeContentScrollTop(buffer(19, {}), 20, 10, 90, 108), 108)
 })
+
+test('direct input keeps trailing status lines visible without scrolling the cursor offscreen', () => {
+  const buffer = {
+    baseY: 0, cursorY: 15, type: 'normal',
+    getLine: row => ({ translateToString: () => row === 18 ? 'status' : '' }),
+  }
+  assert.equal(activeContentScrollTop(buffer, 20, 13, 130, 130, true), 117)
+  assert.equal(activeContentScrollTop(buffer, 20, 13, 39, 221, true), 195)
+  buffer.type = 'alternate'
+  assert.equal(activeContentScrollTop(buffer, 20, 13, 130, 130, true), 130)
+  buffer.cursorY = 0
+  assert.equal(activeContentScrollTop(buffer, 20, 13, 130, 130, true), 0)
+})

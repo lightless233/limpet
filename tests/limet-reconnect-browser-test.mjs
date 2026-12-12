@@ -468,6 +468,23 @@ try {
   const typed = inputFrames.slice(beforeInput)
   has('组词只提交一次，导航清空镜像后退格发送单个 DEL',
     typed.length === 3 && typed.join('') === '中\x1b[F\x7f' && !await preview.isVisible(), JSON.stringify(typed))
+  const beforeDelete = inputFrames.length
+  await page.keyboard.type('abc')
+  const canceled = await realtime.evaluate((el) => {
+    // 一个独立按键、一个仅报告删除的输入事件、一次浏览器已删掉占位符的输入。
+    const key = new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true })
+    el.dispatchEvent(key)
+    const deleted = () => el.dispatchEvent(new InputEvent('input', { inputType: 'deleteContentBackward', bubbles: true }))
+    deleted()
+    el.value = ''
+    deleted()
+    return key.defaultPrevented
+  })
+  const deleteDeadline = Date.now() + 3000
+  while (inputFrames.length < beforeDelete + 6 && Date.now() < deleteDeadline) await sleep(25)
+  const edits = inputFrames.slice(beforeDelete)
+  has('独立退格键、未改值删除和占位符删除各发一个 DEL',
+    canceled && edits.join('') === 'abc\x7f\x7f\x7f', JSON.stringify(edits))
   // xterm 的辅助 textarea 随真实网格光标定位，独立于我们的预编辑浮层。
   const cursorVisible = await frame.evaluate((el) => {
     const box = el.getBoundingClientRect()
