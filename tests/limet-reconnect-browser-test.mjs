@@ -600,6 +600,11 @@ try {
   // 单独模拟启用 DECSET 1004 的 TUI，避免把焦点序列写入上面的普通 Shell。
   const reports = []
   const initialReport = Promise.withResolvers()
+  let events
+  await page.routeWebSocket('**/api/ws/events', (socket) => {
+    socket.connectToServer()
+    events = socket
+  })
   let tui
   let wide = false
   await page.routeWebSocket(`**/api/ws/term/${s9}`, (socket) => {
@@ -754,6 +759,15 @@ try {
   })
   await expectInput('丢弃混合的预编辑与原生粘贴', '')
   has('污染丢弃后恢复哨兵并清除预编辑', await sentinelReady() && !await preview.isVisible())
+  await unfinished(realtime, '未提交')
+  await realtime.evaluate((el) => {
+    const init = { bubbles: true, cancelable: false, inputType: 'insertFromPaste', data: '粘贴' }
+    el.dispatchEvent(new InputEvent('beforeinput', init))
+    el.value += init.data
+    el.dispatchEvent(new InputEvent('input', init))
+  })
+  has('不可取消的粘贴保留组词保护，丢弃混合内容后复位',
+    (await readFrames()).length === 0 && await sentinelReady() && !await preview.isVisible())
 
   if (!await shortcuts.isVisible()) await action('快捷键').click()
   await commit('x')
@@ -864,6 +878,14 @@ try {
       await draft.inputValue() === '' && await send.isDisabled())
     await action('收起全屏').click()
   }
+
+  await action('收起草稿').click()
+  await unfinished(realtime, '结束前')
+  const composingBeforeEnd = await focused() && await preview.isVisible()
+  events.send(JSON.stringify({ type: 'session_ended', id: s9 }))
+  await active.locator('.input-paste:disabled').waitFor({ timeout: 3000 })
+  has('父级先收到会话结束时立即失焦并禁用实时输入', composingBeforeEnd && await active.locator('[data-status="connected"]').isVisible() &&
+    !await focused() && await realtime.isDisabled() && await realtime.inputValue() === '' && !await preview.isVisible())
 
   // 注入带固定网格的全宽终端，模拟横屏非对称安全区和 Codex 的物理 Shift+Enter。
   wide = true

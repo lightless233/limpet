@@ -535,6 +535,7 @@ watch([() => props.ended, () => props.authExpired], ([ended, expired]) => {
   if (ended || expired) {
     invalidateClipboard()
     invalidatePaste()
+    resetRealtimeInput(true)
   }
   if (!reconnectTimer || (!ended && !expired)) return
   clearTimeout(reconnectTimer)
@@ -1991,8 +1992,6 @@ function realtimeBeforeInput(event: InputEvent) {
     if (event.cancelable && text) {
       event.preventDefault()
       sendRealtimePaste(text, true)
-    } else if (composing) {
-      resetRealtimeInput()
     }
     return
   }
