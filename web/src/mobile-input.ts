@@ -2,47 +2,11 @@ export const INPUT_SENTINEL = '\u200b'
 export const MIN_FONT_SIZE = 8
 export const MAX_FONT_SIZE = 22
 
-function sentinelIndex(value: string, sentinel: boolean, caret?: number | null): number {
-  if (!sentinel) return -1
-  const trailing = value.endsWith(INPUT_SENTINEL)
-  if (trailing && caret === value.length - 1) return value.length - 1
-  if (value.startsWith(INPUT_SENTINEL)) return 0
-  return trailing ? value.length - 1 : -1
-}
-
-export function inputText(value: string, sentinel: boolean, caret?: number | null): string {
-  const index = sentinelIndex(value, sentinel, caret)
-  return index < 0 ? value : value.slice(0, index) + value.slice(index + 1)
-}
-
-export type PasteSelection = { start: number; end: number }
-
-export function inputSelection(value: string, sentinel: boolean, start: number, end: number): PasteSelection {
-  const marker = sentinelIndex(value, sentinel, end)
-  const logical = (offset: number) => Array.from(value.slice(0, offset)).length - Number(marker >= 0 && marker < offset)
-  return { start: logical(start), end: logical(end) }
-}
-
-export function inputDelta(synced: string, text: string): string {
-  const before = Array.from(synced)
-  const after = Array.from(text)
-  let prefix = 0
-  while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix++
-  return '\x7f'.repeat(before.length - prefix) + after.slice(prefix).join('')
-}
-
-export function syncInput(
-  synced: string, text: string, connected: boolean, send: (data: string) => boolean,
-): string | null {
-  if (!connected) return null
-  const delta = inputDelta(synced, text)
-  return !delta || send(delta) ? text : null
-}
-
-export function canCommitComposition(
-  startedAt: number | undefined, inputGen: number, active: boolean,
-): boolean {
-  return active && startedAt === inputGen
+// 聚焦时只放一个哨兵。插入点可能在它前面，用户自己的零宽字符必须保留。
+export function inputText(value: string, caret: number): string {
+  if (value.endsWith(INPUT_SENTINEL) && caret === value.length - 1) return value.slice(0, -1)
+  if (value.startsWith(INPUT_SENTINEL)) return value.slice(1)
+  return value.endsWith(INPUT_SENTINEL) ? value.slice(0, -1) : value
 }
 
 type InputKey = {
@@ -72,84 +36,21 @@ export function encodePaste(text: string, bracketed: boolean): string {
   return body ? '\x1b[200~' + body + '\x1b[201~' : ''
 }
 
-export function pasteEdit(synced: string, { start, end }: PasteSelection, pasted: string, bracketed: boolean): string {
-  const before = Array.from(synced)
-  return '\x7f'.repeat(Math.max(0, before.length - start)) + encodePaste(pasted, bracketed) + before.slice(end).join('')
+export function isBurstPaste(text: string): boolean {
+  return /[\r\n]/.test(text) || Array.from(text).length >= 32
 }
 
-export function isBurstPaste(inserted: string): boolean {
-  return /[\r\n]/.test(inserted) || Array.from(inserted).length >= 32
-}
-
-type InputEdit = PasteSelection & { inserted: string }
-
-function changedInputRange(before: string[], after: string[]): InputEdit | undefined {
-  let start = 0
-  while (start < before.length && start < after.length && before[start] === after[start]) start++
-  if (start === before.length && start === after.length) return
-  let end = before.length
-  let afterEnd = after.length
-  while (end > start && afterEnd > start && before[end - 1] === after[afterEnd - 1]) {
-    end--
-    afterEnd--
+export function realtimeEdit(type: string, text: string, composing: boolean) {
+  if (type === 'insertFromPaste') {
+    // 仅收到 input 时，未结束的预编辑与粘贴内容已经混在一起。
+    return { kind: 'paste', text: composing ? '' : text } as const
   }
-  return { start, end, inserted: after.slice(start, afterEnd).join('') }
-}
-
-export function inputEdit(
-  synced: string, text: string, data: string | null, caret: number, selection?: PasteSelection,
-): InputEdit | undefined {
-  const before = Array.from(synced)
-  const after = Array.from(text)
-  const visibleData = data?.replace(/[\r\n]/g, '')
-
-  function confirmed({ start, end }: PasteSelection): InputEdit | undefined {
-    const afterEnd = after.length - (before.length - end)
-    if (start < 0 || start > end || end > before.length || afterEnd < start || afterEnd !== caret) return
-    if (before.slice(0, start).join('') !== after.slice(0, start).join('') ||
-        before.slice(end).join('') !== after.slice(afterEnd).join('')) return
-    const inserted = after.slice(start, afterEnd).join('')
-    if (data && visibleData !== inserted) return
-    return { start, end, inserted: data || inserted }
+  if (composing) return
+  if (type === 'insertLineBreak' || type === 'insertParagraph' || text === '\n' || text === '\r') {
+    return { kind: 'control', text: '\r' } as const
   }
-
-  const selected = selection && confirmed(selection)
-  if (selected) return selected
-  if (data && visibleData !== undefined) {
-    const located = confirmed({ start: caret - Array.from(visibleData).length, end: before.length - after.length + caret })
-    if (located) return located
-  }
-  return changedInputRange(before, after)
-}
-
-export function pasteAfterInput(
-  synced: string, text: string, data: string | null, caret: number,
-  selection: PasteSelection | undefined, compositionPending: boolean, bracketed: boolean,
-): string {
-  // Without a pre-edit selection, the new DOM can contain both preedit and paste.
-  if (!selection && compositionPending) return ''
-  const before = Array.from(synced)
-  const after = Array.from(text)
-  if (selection) {
-    const pasted = data || after.slice(selection.start, after.length - Math.max(0, before.length - selection.end)).join('')
-    return pasteEdit(synced, selection, pasted, bracketed)
-  }
-
-  if (data) {
-    // The post-edit caret resolves same-value replacements and repeated text.
-    // A single-line input drops line breaks, while event.data may retain them.
-    const visible = data.replace(/[\r\n]/g, '')
-    const start = caret - Array.from(visible).length
-    const suffix = after.slice(caret)
-    const end = before.length - suffix.length
-    if (start >= 0 && start <= end && visible === after.slice(start, caret).join('') &&
-        synced.startsWith(after.slice(0, start).join('')) && synced.endsWith(suffix.join(''))) {
-      return pasteEdit(synced, { start, end }, data, bracketed)
-    }
-  }
-
-  const edit = changedInputRange(before, after)
-  return edit ? pasteEdit(synced, edit, edit.inserted, bracketed) : ''
+  if (type === 'deleteContentBackward') return { kind: 'control', text: '\x7f' } as const
+  return { kind: isBurstPaste(text) ? 'paste' : 'text', text } as const
 }
 
 export function stickyControl(key: string): Uint8Array | undefined {
