@@ -440,15 +440,16 @@ try {
       stream.tail = vt.slice(-7)
     })
     socket.on('framesent', ({ payload }) => {
-      if (Buffer.isBuffer(payload)) inputFrames.push(payload.toString('utf8'))
+      if (Buffer.isBuffer(payload)) inputFrames.push(payload)
     })
   })
   const s9 = await createSession('重连-S9')
   await openInPage('重连-S9')
   has('移动视口下徽标为「已连接」', (await badgeText()) === '已连接', await badgeText())
   const action = (name) => page.getByRole('button', { name, exact: true })
-  const realtime = page.getByLabel('终端实时输入', { exact: true })
-  const frame = page.locator('.terminal-frame')
+  const active = page.locator('main[data-terminal-active="true"]')
+  const realtime = active.getByLabel('终端实时输入', { exact: true })
+  const frame = active.locator('.terminal-frame')
   const focused = () => realtime.evaluate((el) => el === document.activeElement)
   has('连接就绪不主动聚焦实时控件', !await focused())
   await frame.tap({ position: { x: 150, y: 200 } })
@@ -456,7 +457,7 @@ try {
     el === document.activeElement && getComputedStyle(el).opacity === '0' && getComputedStyle(el).pointerEvents === 'none'))
   await page.setViewportSize({ width: 375, height: 440 })
   const cdp = await mctx.newCDPSession(page)
-  const preview = page.locator('.terminal-preedit')
+  const preview = active.locator('.terminal-preedit')
   const beforeWords = inputFrames.length
   let words = ''
   for (const [text, word] of [['ni', '你'], ['hao', '好'], ['ya', '呀']]) {
@@ -466,10 +467,10 @@ try {
     await page.waitForFunction((expected) => document.querySelector('.xterm-rows').textContent.includes(expected),
       words, { timeout: 3000 })
   }
-  has('连续选词按原顺序到达 Shell', inputFrames.slice(beforeWords).join('') === '你好呀')
+  has('连续选词按原顺序到达 Shell', Buffer.concat(inputFrames.slice(beforeWords)).toString() === '你好呀')
   for (let i = 0; i < 3; i++) await page.keyboard.press('Backspace')
   await page.waitForFunction(() => !document.querySelector('.xterm-rows').textContent.includes('你'), undefined, { timeout: 3000 })
-  has('选词后不按导航键即可逐字删空', inputFrames.slice(beforeWords).join('') === '你好呀\x7f\x7f\x7f')
+  has('选词后不按导航键即可逐字删空', Buffer.concat(inputFrames.slice(beforeWords)).toString() === '你好呀\x7f\x7f\x7f')
   const beforeInput = inputFrames.length
   await cdp.send('Input.imeSetComposition', { text: 'zhong', selectionStart: 5, selectionEnd: 5 })
   has('组词只显示在终端上，不写 PTY',
@@ -481,8 +482,8 @@ try {
   const deadline = Date.now() + 3000
   while (inputFrames.length < beforeInput + 3 && Date.now() < deadline) await sleep(25)
   const typed = inputFrames.slice(beforeInput)
-  has('组词只提交一次，导航清空镜像后退格发送单个 DEL',
-    typed.length === 3 && typed.join('') === '中\x1b[F\x7f' && !await preview.isVisible(), JSON.stringify(typed))
+  has('组词只提交一次，导航后退格发送单个 DEL',
+    typed.length === 3 && Buffer.concat(typed).toString() === '中\x1b[F\x7f' && !await preview.isVisible(), JSON.stringify(typed))
   await frame.locator('.xterm.focus .xterm-cursor').waitFor({ state: 'visible', timeout: 3000 })
   const cursorVisible = await frame.evaluate((el) => {
     const box = el.getBoundingClientRect()
@@ -549,6 +550,8 @@ try {
   }
   await draft.fill(draftText)
 
+  await mctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: ORIGIN })
+  await page.evaluate(() => navigator.clipboard.writeText('本地粘贴'))
   let resumeCheck
   const reconnectCheck = new Promise((resolve) => { resumeCheck = resolve })
   await page.route(listURL, async (route) => {
@@ -562,6 +565,14 @@ try {
     await waitBadge('重连中')
     has('重连中禁止提交并保留草稿', await send.isDisabled() &&
       await draft.inputValue() === draftText && inputFrames.length === beforeIME)
+    await draft.press('End')
+    await page.keyboard.insertText('续')
+    await action('粘贴').click()
+    await page.waitForFunction(() => document.querySelector('.terminal-draft').value.endsWith('本地粘贴'),
+      undefined, { timeout: 3000 })
+    has('重连中可本地续写和粘贴草稿', await draft.inputValue() === draftText + '续本地粘贴' &&
+      await send.isDisabled() && inputFrames.length === beforeIME)
+    await draft.fill(draftText)
   } finally {
     resumeCheck()
   }
@@ -580,7 +591,7 @@ try {
     while (inputFrames.length < before + expected.length && Date.now() < deadline) await sleep(25)
     const sent = inputFrames.slice(before)
     has(view + '点击发送按终端 2004 状态分帧', sent.length === expected.length &&
-      sent.every((frame, i) => frame === expected[i]), JSON.stringify(sent))
+      sent.every((frame, i) => frame.equals(Buffer.from(expected[i]))), JSON.stringify(sent))
     has(view + '发送后回到空的普通草稿并保留焦点',
       await action('全屏编辑').isVisible() && await draft.inputValue() === '' && await hasFocus())
   }
@@ -589,19 +600,27 @@ try {
   // 单独模拟启用 DECSET 1004 的 TUI，避免把焦点序列写入上面的普通 Shell。
   const reports = []
   const initialReport = Promise.withResolvers()
-  await page.routeWebSocket('**/api/ws/term/*', (socket) => {
+  let tui
+  let wide = false
+  await page.routeWebSocket(`**/api/ws/term/${s9}`, (socket) => {
+    tui = socket
     socket.onMessage((message) => {
       if (!Buffer.isBuffer(message)) return
-      reports.push(message.toString())
+      reports.push(message)
       initialReport.resolve()
     })
-    socket.send(JSON.stringify({ type: 'ready' }))
-    socket.send(Buffer.from('\x1b[?1004h'))
+    if (wide) {
+      socket.send(JSON.stringify({ type: 'ready', cols: 220, rows: 40, fullWidth: true }))
+      socket.send(JSON.stringify({ type: 'fullWidth', status: 'enabled' }))
+    } else {
+      socket.send(JSON.stringify({ type: 'ready' }))
+      socket.send(Buffer.from('\x1b[?1004h'))
+    }
   })
   await openInPage('重连-S9')
   await Promise.race([initialReport.promise, sleep(3000)])
   has('焦点回归使用触屏输入路径', await page.evaluate(() => matchMedia('(pointer: coarse)').matches && navigator.maxTouchPoints > 0))
-  has('启用焦点上报时终端初始未聚焦', reports.join('') === '\x1b[O')
+  has('启用焦点上报时终端初始未聚焦', Buffer.concat(reports).toString() === '\x1b[O')
   await frame.tap({ position: { x: 150, y: 200 } })
   has('开启焦点上报后首次轻点即聚焦实时控件', await focused())
   await frame.tap({ position: { x: 200, y: 280 } })
@@ -612,7 +631,7 @@ try {
   const reportDeadline = Date.now() + 3000
   while (reports.length < 6 && Date.now() < reportDeadline) await sleep(25)
   has('重复点击不切换焦点，输入退格和草稿切换按顺序上报',
-    await focused() && reports.join('') === '\x1b[O\x1b[Ia\x7f\x1b[O\x1b[I', JSON.stringify(reports))
+    await focused() && Buffer.concat(reports).toString() === '\x1b[O\x1b[Ia\x7f\x1b[O\x1b[I', JSON.stringify(reports))
   const beforePaste = reports.length
   await realtime.evaluate((el) => {
     const clipboardData = new DataTransfer()
@@ -623,7 +642,308 @@ try {
   const pasteDeadline = Date.now() + 3000
   while (reports.length < beforePaste + 3 && Date.now() < pasteDeadline) await sleep(25)
   has('实时粘贴和软键盘回车各发送一次，随后失焦',
-    !await focused() && reports.slice(beforePaste).join('') === '测试\r\x1b[O', JSON.stringify(reports))
+    !await focused() && Buffer.concat(reports.slice(beforePaste)).toString() === '测试\r\x1b[O', JSON.stringify(reports))
+  // 以 xterm 的 DSR 回包分隔检查窗口，确认前面的模式切换已生效，输入帧也已到齐。
+  reports.length = 0
+  async function readFrames(output = '') {
+    tui.send(Buffer.from(output + '\x1b[5n'))
+    const deadline = Date.now() + 3000
+    while (reports.at(-1)?.toString() !== '\x1b[0n') {
+      if (Date.now() >= deadline) throw new Error('未收到终端状态回包')
+      await sleep(10)
+    }
+    reports.pop()
+    return reports.splice(0)
+  }
+  async function expectInput(label, expected) {
+    const frames = await readFrames()
+    const actual = Buffer.concat(frames).toString('utf8')
+    has(label, actual === expected, JSON.stringify(actual.slice(0, 200)))
+  }
+  // 交替落点，避免 Chromium 把快速重复的轻点识别成 xterm 双击选词。
+  let tapX = 80
+  async function focusInput() {
+    tapX = 320 - tapX
+    await frame.tap({ position: { x: tapX, y: 100 } })
+    if (!await focused()) throw new Error('轻点后实时输入框没有焦点')
+  }
+  const sentinelReady = () => realtime.evaluate((el) => el === document.activeElement &&
+    el.value === '\u200b' && el.selectionStart === 1 && el.selectionEnd === 1)
+  const ime = (text) => cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length })
+  const commit = (text) => cdp.send('Input.insertText', { text })
+  const paste = (text) => realtime.evaluate((el, text) => {
+    const clipboardData = new DataTransfer()
+    clipboardData.setData('text/plain', text)
+    el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }))
+  }, text)
+  const bracket = (text) => '\x1b[200~' + text + '\x1b[201~'
+  // 人工派发没有 compositionend / change 的中断序列，避免 CDP 自动补齐。
+  const unfinished = (target, text) => target.evaluate((el, text) => {
+    el.focus()
+    el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+    el.setRangeText(text, el.selectionStart, el.selectionEnd, 'end')
+    el.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: text }))
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertCompositionText', isComposing: true, data: text }))
+  }, text)
+
+  await readFrames('\x1b[?1004l\x1b[?2004h')
+  await focusInput()
+  const phrase = '今天天气真好一起去公园散步看看花草树木听听鸟叫然后回家吃饭读书睡觉'
+  for (const word of phrase) {
+    await ime('pin')
+    await commit(word)
+  }
+  await expectInput('连续 30+ 汉字选词含重复字，顺序正确且无 DEL 或粘贴包裹', phrase)
+  has('每次选词后仅留哨兵，插入点在末尾', await sentinelReady())
+
+  const burst = '词'.repeat(31) + '😀'
+  for (const word of ['好', burst]) {
+    await ime('ci')
+    await commit(word)
+    await realtime.evaluate((el, data) => {
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data }))
+    }, word)
+    await expectInput(word === burst ? '32 码点候选尾 input 不双发' : '短候选尾 input 不双发',
+      word === burst ? bracket(word) : word)
+  }
+  const adjacent = await realtime.evaluate((el) => {
+    function compose(text) {
+      el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+      el.value += text
+      el.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: text }))
+    }
+    compose('甲'.repeat(16))
+    el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '甲'.repeat(16) }))
+    const reset = el.value === '\u200b'
+    compose('乙'.repeat(16))
+    return reset
+  })
+  await expectInput('同一任务相邻组词只提交第一轮', '甲'.repeat(16))
+  has('第一轮同步复位，第二轮原生组合与浮层保持完整', adjacent &&
+    await realtime.inputValue() === '\u200b' + '乙'.repeat(16) && await preview.textContent() === '乙'.repeat(16))
+  await realtime.dispatchEvent('compositionend', { data: '乙'.repeat(16) })
+  await expectInput('相邻两轮不合并为突增', '乙'.repeat(16))
+
+  await commit('前')
+  await unfinished(realtime, '失效')
+  await action('草稿').click()
+  await action('粘贴').click()
+  has('组词中切草稿或一键粘贴均保留预编辑', await focused() && await preview.textContent() === '失效')
+  await realtime.blur()
+  has('组词失焦立即清空并禁用', await realtime.isDisabled() && !await preview.isVisible() && await realtime.inputValue() === '')
+  await focusInput()
+  await realtime.evaluate((el) => {
+    el.value += '失效'
+    el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '失效' }))
+  })
+  await commit('后')
+  await page.keyboard.press('Backspace')
+  await paste('粘')
+  await commit('贴')
+  await page.keyboard.press('ArrowLeft')
+  await commit('新')
+  await page.keyboard.press('Backspace')
+  await expectInput('迟到的 compositionend 不提交，失焦、粘贴和导航后无旧正文重放', '前后\x7f' + bracket('粘') + '贴\x1b[D新\x7f')
+  await action('草稿').click()
+  has('中断后可立即切草稿', await hasFocus())
+  await action('收起草稿').click()
+  await unfinished(realtime, '未提交')
+  await realtime.evaluate((el) => {
+    el.value += '混合'
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: '混合' }))
+  })
+  await expectInput('丢弃混合的预编辑与原生粘贴', '')
+  has('污染丢弃后恢复哨兵并清除预编辑', await sentinelReady() && !await preview.isVisible())
+
+  if (!await shortcuts.isVisible()) await action('快捷键').click()
+  await commit('x')
+  await ctrl.click()
+  await commit('c')
+  await expectInput('已有输入时粘性 Ctrl 仍处理软键盘 input', 'x\x03')
+  has('控制字符发送后 Ctrl 自动熄灭', await ctrl.getAttribute('aria-pressed') === 'false')
+  await ctrl.click()
+  await realtime.evaluate((el) => { el.value += 'c' })
+  await action('Shift+Enter').click()
+  await expectInput('快捷键 Shift+Enter 先同步尾差且不消耗 Ctrl', 'c\x1b[13;2u')
+  has('Shift+Enter 保持焦点和粘性 Ctrl', await sentinelReady() && await ctrl.getAttribute('aria-pressed') === 'true')
+  await ctrl.click()
+  await page.keyboard.press('Shift+Enter')
+  await expectInput('普通 Shell 的物理 Shift+Enter 不提交', '')
+
+  await page.evaluate(() => navigator.clipboard.writeText('\n'))
+  for (const mode of ['h', 'l']) {
+    await readFrames('\x1b[?2004' + mode)
+    const prefix = '?2004' + mode + ' '
+    for (const source of ['Enter', 'insertLineBreak', 'insertParagraph', '不可取消 insertLineBreak', '不可取消 insertParagraph', 'insertText']) {
+      if (!await focused()) await focusInput()
+      if (source === 'Enter') await page.keyboard.press('Enter')
+      else await realtime.evaluate((el, source) => {
+        const inputType = source.split(' ').at(-1)
+        const init = { bubbles: true, inputType, data: inputType === 'insertText' ? '\n' : null }
+        if (el.dispatchEvent(new InputEvent('beforeinput', { ...init, cancelable: !source.includes('不可取消') }))) {
+          if (document.activeElement !== el) throw new Error('beforeinput 提前失焦')
+          el.value += '\n'
+          el.dispatchEvent(new InputEvent('input', init))
+        }
+      }, source)
+      await expectInput(prefix + source + ' 仅发送一次 CR', '\r')
+      has(prefix + source + ' 提交后收起焦点', !await focused() && await realtime.isDisabled())
+    }
+    await focusInput()
+    await paste('\n')
+    await action('粘贴').click()
+    await realtime.evaluate((el) => {
+      el.value += '\n'
+      el.dispatchEvent(new InputEvent('input', { inputType: 'insertFromPaste', bubbles: true, data: '\n' }))
+    })
+    await expectInput(prefix + '原生、一键、insertFromPaste 单换行均按粘贴发送', (mode === 'h' ? bracket('\r') : '\r').repeat(3))
+    has(prefix + '粘贴换行不失焦', await sentinelReady())
+  }
+  await readFrames('\x1b[?2004h')
+  const large = '汉'.repeat(23000)
+  await paste(large)
+  const chunks = await readFrames()
+  has('跨 64 KiB 中文粘贴先拼字节再解码，整段只包裹一次',
+    chunks.length === 2 && chunks[0].length === 65536 && Buffer.concat(chunks).toString('utf8') === bracket(large))
+
+  await commit('a\nb')
+  await expectInput('普通多行输入按粘贴归一和包裹', bracket('a\rb'))
+
+  // 在 WebSocket 发送边界模拟失败，前置尾差失败时不能继续发送粘贴正文。
+  for (const tail of ['', '余']) {
+    const attempts = await realtime.evaluate((el, tail) => {
+      el.value += tail
+      const original = WebSocket.prototype.send
+      let calls = 0
+      WebSocket.prototype.send = () => { calls++; throw new Error('模拟发送失败') }
+      try {
+        const clipboardData = new DataTransfer()
+        clipboardData.setData('text/plain', '不可重放')
+        el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }))
+      } finally {
+        WebSocket.prototype.send = original
+      }
+      return calls
+    }, tail)
+    has((tail ? '前置提交' : '实时粘贴') + '失败提示核对终端且未重试', attempts === 1 &&
+      await active.getByText('发送未完成，请先核对终端').isVisible() && await sentinelReady())
+    await commit('新')
+    await expectInput((tail ? '前置提交' : '实时粘贴') + '失败后只发新字', '新')
+  }
+
+  await createSession('草稿切换')
+  await action('草稿').click()
+  for (const reason of ['失焦', '切会话']) {
+    await draft.fill('草稿')
+    await unfinished(draft, reason)
+    await action('收起草稿').click()
+    await action('全屏编辑').click()
+    await action('粘贴').click()
+    has(reason + '前草稿组词中阻止发送、粘贴和全屏切换', await send.isDisabled() &&
+      await action('全屏编辑').isVisible() && await draft.inputValue() === '草稿' + reason)
+    if (reason === '失焦') await draft.blur()
+    else {
+      for (const label of ['草稿切换', '重连-S9']) {
+        await action('切换会话').click()
+        await page.locator('.terminal-switcher:popover-open button').filter({ hasText: testName(label) }).click()
+        await active.locator('header [data-status="connected"]').waitFor()
+        await action('切换会话').filter({ hasText: testName(label) }).waitFor()
+      }
+    }
+    has(reason + '漏发 compositionend 仍可发送可见草稿', await send.isEnabled() &&
+      await draft.inputValue() === '草稿' + reason)
+    await draft.press('End')
+    await page.keyboard.insertText('续')
+    if (reason === '切会话') await action('全屏编辑').click()
+    const visible = await draft.inputValue()
+    await send.click()
+    await expectInput(reason + '后续写并发送与可见稿一致', bracket(visible) + '\r')
+    await draft.blur()
+    await action('全屏编辑').click()
+    has(reason + '发送后再次失焦和打开全屏不复活旧稿', visible === '草稿' + reason + '续' &&
+      await draft.inputValue() === '' && await send.isDisabled())
+    await action('收起全屏').click()
+  }
+
+  // 注入带固定网格的全宽终端，模拟横屏非对称安全区和 Codex 的物理 Shift+Enter。
+  wide = true
+  await page.setViewportSize({ width: 812, height: 375 })
+  await page.evaluate(() => localStorage.setItem('limpet.full-width', 'true'))
+  await page.route(listURL, async (route) => {
+    const response = await route.fetch()
+    const sessions = await response.json()
+    await route.fulfill({ response, json: sessions.map((row) => row.id === s9
+      ? { ...row, harness: 'codex', statusSeq: 1000 } : row) })
+  })
+  await openInPage('重连-S9')
+  await page.addStyleTag({ content: '.terminal-viewport { padding-inline: 44px 24px }' })
+  await readFrames('\x1b[4;20H')
+  await focusInput()
+  await realtime.evaluate((el) => { el.value += '尾' })
+  await page.keyboard.press('Shift+Enter')
+  await expectInput('Codex 物理 Shift+Enter 同步尾差且只发一次', '尾\x1b[13;2u')
+  has('物理 Shift+Enter 保持焦点', await sentinelReady())
+  await ime('heng')
+  has('横屏安全区内短预编辑对齐光标', await active.evaluate((root) => {
+    const frame = root.querySelector('.terminal-frame').getBoundingClientRect()
+    const cursor = root.querySelector('.xterm-cursor').getBoundingClientRect()
+    const label = root.querySelector('.terminal-preedit').getBoundingClientRect()
+    return frame.left >= 44 && Math.abs(cursor.left - label.left) <= 1 && Math.abs(cursor.top - label.top) <= 1 &&
+      label.left >= frame.left && label.right <= frame.right && label.top >= frame.top && label.bottom <= frame.bottom
+  }))
+  const long = 'womendeshiyan'.repeat(10)
+  await ime(long)
+  has('长预编辑完整保留且浮层钳制在可视帧内',
+    (await realtime.inputValue()).includes(long) && await preview.textContent() === long &&
+    await active.evaluate((root) => {
+      const frame = root.querySelector('.terminal-frame').getBoundingClientRect()
+      const label = root.querySelector('.terminal-preedit').getBoundingClientRect()
+      return label.width > 0 && label.left >= frame.left && label.right <= frame.right &&
+        label.top >= frame.top && label.bottom <= frame.bottom
+    }))
+  await expectInput('长预编辑不发送字节', '')
+  await commit('横屏')
+  await expectInput('长预编辑后只发送确认的候选词', '横屏')
+  await readFrames('\x1b[4;200H')
+  await page.waitForFunction(() => document.querySelector('.terminal-frame').scrollLeft > 0, undefined, { timeout: 3000 })
+  has('全宽自动横移到右侧光标', await frame.evaluate((el) => {
+    const box = el.getBoundingClientRect()
+    const cursor = el.querySelector('.xterm-cursor').getBoundingClientRect()
+    return el.getAttribute('role') === 'region' && el.scrollWidth > el.clientWidth &&
+      cursor.right <= box.right + 1 && cursor.left >= box.left
+  }))
+  await frame.evaluate((el) => { el.scrollLeft = 0 })
+  has('可手动横向滚回左侧', await frame.evaluate((el) => el.scrollLeft === 0))
+  await ime('you')
+  await commit('右')
+  await expectInput('横向滚动后组词正常', '右')
+  has('继续输入恢复横向跟随', await frame.evaluate((el) => el.scrollLeft > 0) && await sentinelReady())
+
+  await readFrames('\x1b[H' + 'HISTORY\r\n'.repeat(60))
+  await unfinished(realtime, '结束前')
+  has('远端结束前实时组词仍处于焦点', await focused() && await preview.isVisible())
+  await tui.close({ code: 1000 })
+  await waitBadge('会话已结束')
+  await frame.tap({ position: { x: 160, y: 80 } })
+  has('远端 ended 清空预编辑、失焦且无法再次聚焦',
+    !await focused() && await realtime.isDisabled() && await realtime.inputValue() === '' && !await preview.isVisible())
+  const scrolled = await frame.evaluate((el) => {
+    const before = el.scrollTop
+    el.scrollTop = 0
+    return before > 0 && el.scrollTop === 0 && !el.closest('[inert]')
+  })
+  has('终态可滚回历史', scrolled)
+  const point = await frame.locator('.xterm-rows > div').first().evaluate((row) => {
+    const rect = row.getBoundingClientRect()
+    return { x: rect.left + 12, y: rect.top + rect.height / 2 }
+  })
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] })
+  await action('复制').waitFor({ timeout: 3000 })
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  await action('复制').click()
+  await active.getByText('已复制', { exact: true }).waitFor({ timeout: 3000 })
+  has('终态长按选择并复制终端历史', await page.evaluate(() => navigator.clipboard.readText()) === 'HISTORY')
+
   // 提前 detach 会让 Chromium 在下次导航时重置触摸模拟。
   await cdp.detach()
   await mctx.close()

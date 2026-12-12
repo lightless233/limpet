@@ -1937,14 +1937,17 @@ function resetRealtimeInput(blur = false) {
 }
 
 function cursorInFrame(terminal: Terminal, screen: HTMLElement, frame: HTMLElement) {
-  const grid = screen.getBoundingClientRect()
   const viewport = frame.getBoundingClientRect()
+  // DOM 渲染时字距取整的偏移会随列数累积。WebGL 没有光标元素，按网格定位。
+  const cursor = screen.querySelector('.xterm-cursor')?.getBoundingClientRect()
+  if (cursor) return { x: cursor.left - viewport.left, y: cursor.top - viewport.top, width: cursor.width }
+  const grid = screen.getBoundingClientRect()
   const buffer = terminal.buffer.active
   const width = grid.width / terminal.cols
   const height = grid.height / terminal.rows
   const x = grid.left - viewport.left + Math.min(buffer.cursorX, terminal.cols - 1) * width
   const y = grid.top - viewport.top + (buffer.baseY + buffer.cursorY - buffer.viewportY) * height
-  return { x, y, width, height }
+  return { x, y, width }
 }
 
 function positionPreedit() {
