@@ -72,6 +72,7 @@ type manager struct {
 	pendingWorkspaces   map[string]string
 	openWorkspaces      map[string]time.Time
 	workersDir          string // socket 与 worker 日志的所在目录（0700）
+	uploadDir           string
 	store               *store
 	registry            map[string]regEntry
 	pendingRegistrySync map[string]struct{}
@@ -94,6 +95,10 @@ func newManager(launch launchMode) (_ *manager, err error) {
 	if err != nil {
 		return nil, err
 	}
+	uploadDir, err := filepath.Abs(filepath.Join(base, "uploads"))
+	if err != nil {
+		return nil, err
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -104,6 +109,7 @@ func newManager(launch launchMode) (_ *manager, err error) {
 		pendingIDs:          map[string]struct{}{},
 		pendingWorkspaces:   map[string]string{},
 		workersDir:          filepath.Join(base, "workers"),
+		uploadDir:           uploadDir,
 		pendingRegistrySync: make(map[string]struct{}),
 		exePath:             exe,
 		launch:              launch,

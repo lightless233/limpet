@@ -114,6 +114,7 @@ func runServer() error {
 	m.reconcileWorkersContext(ctx)
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	defer cancelWatch()
+	go m.cleanUploadsPeriodically(watchCtx)
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
@@ -170,6 +171,7 @@ func (m *manager) handler() http.Handler {
 	mux.HandleFunc("GET /api/order", m.handleGetOrder)
 	mux.HandleFunc("PUT /api/order", m.handlePutOrder)
 	mux.HandleFunc("POST /api/term", m.handleCreate)
+	mux.HandleFunc("POST /api/uploads", m.handleUpload)
 	mux.HandleFunc("GET /api/term", m.handleList)
 	mux.HandleFunc("GET /api/term/{id}/project", m.handleProject)
 	mux.HandleFunc("GET /api/term/{id}/files", m.handleProjectFiles)
