@@ -1904,8 +1904,6 @@ function restoreSentinelCaret() {
 }
 
 function realtimeFocus() {
-  // 实时输入由独立控件接收，xterm 自身的 textarea 此时处于失焦状态。
-  if (term.value) term.value.options.cursorInactiveStyle = 'block'
   writeRealtimeMirror()
   connection?.followOuter?.()
   queueMicrotask(restoreSentinelCaret)
@@ -2037,7 +2035,6 @@ function endComposition(event: CompositionEvent) {
 }
 
 function realtimeBlur() {
-  if (term.value) term.value.options.cursorInactiveStyle = 'outline'
   if (preedit.value) preedit.value.textContent = ''
   committedComposition = undefined
   if (composition?.input !== realtimeInput.value && !synced) writeRealtimeMirror()
