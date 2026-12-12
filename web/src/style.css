@@ -855,11 +855,7 @@ dialog.session-dialog[open]::backdrop {
     -webkit-user-select: none;
     user-select: none;
   }
-  /* xterm 默认把输入区缩到一个字符宽，Chromium 组词后可能把插入点移到开头。 */
-  .terminal-host .xterm-helpers { width: 100%; }
   .terminal-host .xterm-helper-textarea {
-    left: 0 !important;
-    width: 100% !important;
     font-size: 16px;
     caret-color: transparent;
     pointer-events: none;

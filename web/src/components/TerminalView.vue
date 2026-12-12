@@ -1168,6 +1168,7 @@ function syncViewport() {
 }
 
 function deactivate() {
+  composerComposing.value = false
   closeEditor()
   clearProjectOffer()
   invalidateClipboard()
@@ -2519,7 +2520,8 @@ function reloadPage() {
               <AppIcon v-if="composerOpen" name="down" :size="20" />
               <template v-else><AppIcon name="edit" :size="15" /> 草稿</template>
             </button>
-            <textarea v-show="composerOpen" ref="composerInput" v-model="draft" rows="3"
+            <textarea v-show="composerOpen" ref="composerInput" :value="draft" rows="3"
+              @input="draft = ($event.target as HTMLTextAreaElement).value" @blur="composerComposing = false"
               class="terminal-draft" aria-label="终端输入" placeholder="输入草稿" enterkeyhint="enter"
               autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
               @compositionstart="composerComposing = true" @compositionend="composerComposing = false"></textarea>
