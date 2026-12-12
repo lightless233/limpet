@@ -493,7 +493,6 @@ try {
   })
   has('模拟键盘缩高后终端光标仍在可视范围', cursorVisible)
   await page.setViewportSize({ width: 375, height: 812 })
-  await cdp.detach()
   const shortcuts = page.getByRole('group', { name: '终端快捷键' })
   has('默认收起快捷键', await action('快捷键').getAttribute('aria-expanded') === 'false' && !await shortcuts.isVisible())
   await action('快捷键').click()
@@ -588,6 +587,36 @@ try {
       await action('全屏编辑').isVisible() && await draft.inputValue() === '' && await hasFocus())
   }
   await shot(mpage, 'browser-mobile.png')
+
+  // 单独模拟启用 DECSET 1004 的 TUI，避免把焦点序列写入上面的普通 Shell。
+  const reports = []
+  const initialReport = Promise.withResolvers()
+  await page.routeWebSocket('**/api/ws/term/*', (socket) => {
+    socket.onMessage((message) => {
+      if (!Buffer.isBuffer(message)) return
+      reports.push(message.toString())
+      initialReport.resolve()
+    })
+    socket.send(JSON.stringify({ type: 'ready' }))
+    socket.send(Buffer.from('\x1b[?1004h'))
+  })
+  await openInPage('重连-S9')
+  await Promise.race([initialReport.promise, sleep(3000)])
+  has('焦点回归使用触屏输入路径', await page.evaluate(() => matchMedia('(pointer: coarse)').matches && navigator.maxTouchPoints > 0))
+  has('启用焦点上报时终端初始未聚焦', reports.join('') === '\x1b[O')
+  await frame.tap({ position: { x: 150, y: 200 } })
+  has('开启焦点上报后首次轻点即聚焦实时控件', await focused())
+  await frame.tap({ position: { x: 200, y: 280 } })
+  await page.keyboard.type('a')
+  await page.keyboard.press('Backspace')
+  await action('草稿').click()
+  await action('收起草稿').click()
+  const reportDeadline = Date.now() + 3000
+  while (reports.length < 6 && Date.now() < reportDeadline) await sleep(25)
+  has('重复点击不切换焦点，输入退格和草稿切换按顺序上报',
+    await focused() && reports.join('') === '\x1b[O\x1b[Ia\x7f\x1b[O\x1b[I', JSON.stringify(reports))
+  // 提前 detach 会让 Chromium 在下次导航时重置触摸模拟。
+  await cdp.detach()
   await mctx.close()
 
   // ---- S10 ----

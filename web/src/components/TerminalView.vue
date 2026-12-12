@@ -1093,7 +1093,18 @@ function sendUserInput(bytes: Uint8Array): boolean {
   return sent
 }
 
+const FOCUS_IN = '\x1b[I'
+const FOCUS_OUT = '\x1b[O'
+
 function onData(chunk: string) {
+  // DECSET 1004 也会立即请求当前焦点。协议回报不能清掉一次正在处理的点击。
+  if ((chunk === FOCUS_IN || chunk === FOCUS_OUT) && term.value?.modes.sendFocusMode) {
+    if (coarsePointer.matches) {
+      chunk = props.active && document.hasFocus() && document.activeElement === realtimeInput.value ? FOCUS_IN : FOCUS_OUT
+    }
+    sendInput(encoder.encode(chunk))
+    return
+  }
   if (!props.active && (!chunk.startsWith('\x1b') || chunk.startsWith('\x1b[M') || chunk.startsWith('\x1b[<'))) return
   if (!chunk.startsWith('\x1b[M') && !chunk.startsWith('\x1b[<')) clearProjectOffer()
   if (ctrlSticky.value && chunk.length === 1) {
@@ -1402,7 +1413,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   })
   const { signal } = listeners
   const apple = /Mac/.test(navigator.platform)
-  // xterm 在 mousedown 聚焦自己的 textarea，链接在 mouseup 激活。
+  // xterm 的链接在 mouseup 激活。
   // 只让手势层确认过、且未被链接消费的单击接管输入焦点。
   frame.addEventListener('click', (event) => {
     const tap = current.cleanTap
@@ -1515,10 +1526,8 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   const verticalBar = host.querySelector<HTMLElement>('.xterm-scrollable-element > .scrollbar.vertical')!
   function syncTextarea() {
     const coarse = coarsePointer.matches
-    textarea.readOnly = coarse
-    textarea.tabIndex = coarse ? -1 : 0
-    if (coarse) textarea.inputMode = 'none'
-    else textarea.removeAttribute('inputmode')
+    // readOnly 仍能被 xterm 在 mousedown 时聚焦，抢走实时输入控件的焦点。
+    textarea.disabled = coarse
   }
   syncTextarea()
   coarsePointer.addEventListener('change', syncTextarea, { signal })
@@ -1816,6 +1825,7 @@ function toggleComposer() {
   invalidatePaste()
   connection?.canvas?.clear()
   resetRealtimeInput()
+  realtimeInput.value?.blur()
   composerOpen.value = !composerOpen.value
   void nextTick(() => {
     if (!props.active) return
@@ -1904,6 +1914,7 @@ function restoreSentinelCaret() {
 }
 
 function realtimeFocus() {
+  if (coarsePointer.matches && term.value?.modes.sendFocusMode) sendInput(encoder.encode(FOCUS_IN))
   writeRealtimeMirror()
   connection?.followOuter?.()
   queueMicrotask(restoreSentinelCaret)
@@ -2035,6 +2046,7 @@ function endComposition(event: CompositionEvent) {
 }
 
 function realtimeBlur() {
+  if (coarsePointer.matches && term.value?.modes.sendFocusMode) sendInput(encoder.encode(FOCUS_OUT))
   if (preedit.value) preedit.value.textContent = ''
   committedComposition = undefined
   if (composition?.input !== realtimeInput.value && !synced) writeRealtimeMirror()
