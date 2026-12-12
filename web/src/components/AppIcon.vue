@@ -2,7 +2,7 @@
 import {
   ArrowDownToLine, ArrowLeft, Check, ChevronDown, ChevronRight, CircleAlert,
   ClipboardPaste, Copy, CornerDownLeft, Ellipsis, FileText, Folder, FolderOpen, FolderPlus, GitBranch, GripVertical,
-  Info, Keyboard, LoaderCircle, Maximize2, Minus, Moon, MoveHorizontal,
+  Image, Info, Keyboard, LoaderCircle, Maximize2, Minus, Moon, MoveHorizontal,
   PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, SendHorizontal, Sun, Terminal, X,
 } from '@lucide/vue'
 
@@ -11,6 +11,7 @@ const icons = {
   edit: Pencil,
   copy: Copy,
   paste: ClipboardPaste,
+  image: Image,
   info: Info,
   close: X,
   terminal: Terminal,

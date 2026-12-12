@@ -54,6 +54,7 @@ import {
   INPUT_SENTINEL, MAX_FONT_SIZE, MIN_FONT_SIZE, clampFontSize, encodePaste, inputText,
   navigationInput, pinchFontSize, readStoredFontSize, realtimeEdit, stickyControl,
 } from '../mobile-input'
+import { draftFrames, imageSizeError, uploadFeedback } from '../image-upload'
 import { clamp, isTouchContextMenu, type ContextGesture } from '../terminal-selection'
 import { terminalCanvasSelection, type CanvasSelection, type SelectionOverlay } from '../terminal-canvas-selection'
 import { terminalTouchGesture, TOUCH_DEAD_ZONE } from '../terminal-touch-gesture'
@@ -128,7 +129,11 @@ const desktopInput = matchMedia('(min-width: 768px) and (pointer: fine)')
 const desktopInputActive = ref(desktopInput.matches)
 function syncDesktopInput() {
   desktopInputActive.value = desktopInput.matches
-  if (desktopInput.matches) closeEditor()
+  if (desktopInput.matches && composerOpen.value) {
+    closeEditor()
+    invalidatePaste()
+    composerOpen.value = false
+  }
 }
 const terminalPage = useTemplateRef('terminalPage')
 const terminalFrame = useTemplateRef('terminalFrame')
@@ -299,6 +304,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   unmounted = true
   invalidatePaste()
+  clearAttachments()
   window.removeEventListener('online', reconnectNow)
   desktopMedia.removeEventListener('change', closeDesktopQuickSwitch)
   desktopInput.removeEventListener('change', syncDesktopInput)
@@ -1570,7 +1576,13 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   capture('compositionstart', () => { composing = realtimeActive() && document.activeElement === textarea })
   capture('compositionupdate', updateComposition)
   capture('compositionend', endComposition)
-  capture('paste', realtimePaste)
+  host.addEventListener('paste', (event) => {
+    if (pasteImages(event)) return
+    if (coarsePointer.matches && event.target === textarea) {
+      event.stopPropagation()
+      realtimePaste(event)
+    }
+  }, { capture: true, signal })
 
   let gesture: ContextGesture | undefined
   host.addEventListener('pointerdown', (event) => {
@@ -1751,6 +1763,9 @@ const actionEvents = {
 
 const draft = ref('')
 const composerComposing = ref(false)
+const imagePicker = useTemplateRef('imagePicker')
+const uploading = shallowRef<AbortController>()
+const attachments = ref<{ path: string; preview: string }[]>([])
 let pasteSeq = 0
 const activePasteId = ref(0)
 
@@ -1767,11 +1782,98 @@ function canPaste(intoDraft: boolean) {
 function invalidatePaste() {
   pasteSeq++
   activePasteId.value = 0
+  cancelUpload()
 }
 
 watch(status, () => {
   if (pasteTerminalEnded() || (!composerOpen.value && status.value !== 'connected')) invalidatePaste()
 }, { flush: 'sync' })
+
+function cancelUpload() {
+  uploading.value?.abort()
+  uploading.value = undefined
+}
+
+function removeAttachment(index: number) {
+  const [removed] = attachments.value.splice(index, 1)
+  URL.revokeObjectURL(removed.preview)
+}
+
+function clearAttachments() {
+  for (const item of attachments.value) URL.revokeObjectURL(item.preview)
+  attachments.value = []
+}
+
+function selectImages() {
+  if (uploading.value) return cancelUpload()
+  if (composerOpen.value ? composerComposing.value : composing) return
+  imagePicker.value?.click()
+}
+
+function imagesSelected(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  input.value = ''
+  if (files.length) void uploadImages(files)
+}
+
+function pasteImages(event: ClipboardEvent) {
+  const files = Array.from(event.clipboardData?.files ?? []).filter(file => file.type.startsWith('image/'))
+  if (!files.length) return false
+  event.preventDefault()
+  event.stopPropagation()
+  void uploadImages(files)
+  return true
+}
+
+async function uploadImages(files: File[]) {
+  const intoDraft = composerOpen.value
+  if (uploading.value || !canPaste(intoDraft) || (intoDraft && composerComposing.value)) return
+  const controller = new AbortController()
+  const { signal } = controller
+  uploading.value = controller
+  let added = 0
+  const errors: string[] = []
+  try {
+    for (const file of files) {
+      const error = imageSizeError(file.size)
+      if (error) {
+        errors.push(error)
+        continue
+      }
+      const response = await props.projectRequest('/api/uploads', { method: 'POST', body: file, signal })
+      if (!response || signal.aborted) return
+      const result: { path?: string; error?: string } = await response.json()
+      if (signal.aborted || !canPaste(intoDraft)) return
+      if (!response.ok) {
+        errors.push(result.error || '上传图片失败')
+        if (response.status === 400 || response.status === 413 || response.status === 415) continue
+        break
+      }
+      if (typeof result.path !== 'string' || !result.path.startsWith('/')) {
+        errors.push('上传未返回图片路径')
+        break
+      }
+      if (intoDraft) {
+        attachments.value.push({ path: result.path, preview: URL.createObjectURL(file) })
+      } else {
+        const bracketed = term.value?.modes.bracketedPasteMode ?? false
+        const payload = bracketed ? (added ? ' ' : '') + encodePaste(result.path, true) : result.path + ' '
+        if (!sendUserInput(encoder.encode(payload))) {
+          showFeedback('发送未完成，请先核对终端', 4000)
+          return
+        }
+      }
+      added++
+    }
+  } catch {
+    if (signal.aborted) return
+    errors.push('图片上传中断，请检查网络')
+  } finally {
+    if (uploading.value === controller) uploading.value = undefined
+  }
+  if (errors.length) showFeedback(uploadFeedback(added, errors), 4000)
+}
 
 async function pasteClipboard(event: MouseEvent) {
   const intoDraft = composerOpen.value
@@ -1895,23 +1997,28 @@ function setEditorFullscreen(open: boolean) {
 }
 
 const draftReady = computed(() => canPaste(true) && status.value === 'connected' &&
-  !composerComposing.value && !activePasteId.value && draft.value.length > 0)
+  !composerComposing.value && !activePasteId.value && !uploading.value &&
+  (draft.value.length > 0 || attachments.value.length > 0))
 
 function sendDraft() {
   if (!draftReady.value) return
   const bracketed = term.value?.modes.bracketedPasteMode ?? false
-  const body = encodePaste(draft.value, bracketed)
-  if (!body) {
+  const frames = draftFrames(attachments.value.map(item => item.path), draft.value, bracketed)
+  if (!frames.length) {
     showFeedback('没有可发送的内容', 2000)
     return
   }
-  if (!sendUserInput(encoder.encode(bracketed ? body : body + '\r')) ||
-      (bracketed && !sendUserInput(encoder.encode('\r')))) {
+  if (!frames.every(frame => sendUserInput(encoder.encode(frame)))) {
     showFeedback('发送未完成，请先核对终端', 4000)
     return
   }
   draft.value = ''
   closeEditor()
+  if (attachments.value.length) {
+    clearAttachments()
+    toggleComposer()
+    return
+  }
   void nextTick(() => {
     if (props.active) composerInput.value?.focus({ preventScroll: true })
   })
@@ -2522,15 +2629,34 @@ function reloadPage() {
               <AppIcon v-if="composerOpen" name="down" :size="20" />
               <template v-else><AppIcon name="edit" :size="15" /> 草稿</template>
             </button>
-            <textarea v-show="composerOpen" ref="composerInput" :value="draft" rows="3"
-              @input="draft = ($event.target as HTMLTextAreaElement).value" @blur="composerComposing = false"
-              class="terminal-draft" aria-label="终端输入" placeholder="输入草稿" enterkeyhint="enter"
-              autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
-              @compositionstart="composerComposing = true" @compositionend="composerComposing = false"></textarea>
-            <button type="button" class="input-paste" :class="{ 'input-action': !fullscreen }" aria-label="粘贴" title="粘贴"
-              :disabled="!canPaste(composerOpen) || activePasteId !== 0" v-on="actionEvents" @click="pasteClipboard">
-              <AppIcon name="paste" :size="18" /><span v-if="fullscreen">粘贴</span>
-            </button>
+            <div v-show="composerOpen" class="draft-area">
+              <div v-if="attachments.length" class="draft-images" role="group" aria-label="图片附件">
+                <button v-for="(item, index) in attachments" :key="item.preview" type="button"
+                  aria-label="移除图片" @pointerdown="keepInputFocus" @click="removeAttachment(index)">
+                  <img :src="item.preview" alt="" draggable="false">
+                  <AppIcon name="close" :size="16" />
+                </button>
+              </div>
+              <textarea ref="composerInput" :value="draft" rows="3" @paste="pasteImages"
+                @input="draft = ($event.target as HTMLTextAreaElement).value" @blur="composerComposing = false"
+                class="terminal-draft" aria-label="终端输入" placeholder="输入草稿" enterkeyhint="enter"
+                autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+                @compositionstart="composerComposing = true" @compositionend="composerComposing = false"></textarea>
+            </div>
+            <div class="input-tools">
+              <input ref="imagePicker" type="file" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif"
+                @change="imagesSelected">
+              <button type="button" class="input-image" :class="{ 'input-action': !fullscreen }"
+                :aria-label="uploading ? '取消上传' : '上传图片'" :title="uploading ? '取消上传' : '上传图片'"
+                :disabled="!canPaste(composerOpen)" v-on="actionEvents" @click="selectImages">
+                <AppIcon v-if="uploading" name="activity" :size="18" class="motion-safe:animate-spin" />
+                <AppIcon v-else name="image" :size="18" /><span v-if="fullscreen">{{ uploading ? '取消上传' : '图片' }}</span>
+              </button>
+              <button type="button" class="input-paste" :class="{ 'input-action': !fullscreen }" aria-label="粘贴" title="粘贴"
+                :disabled="!canPaste(composerOpen) || activePasteId !== 0" v-on="actionEvents" @click="pasteClipboard">
+                <AppIcon name="paste" :size="18" /><span v-if="fullscreen">粘贴</span>
+              </button>
+            </div>
             <button v-if="!composerOpen" type="button" class="input-action" aria-label="快捷键" title="快捷键"
               :aria-expanded="keysOpen" v-on="actionEvents" @click="keysOpen = !keysOpen">
               <AppIcon name="keyboard" :size="18" />
