@@ -139,6 +139,7 @@ const editorDialog = useTemplateRef('editorDialog')
 const editorId = idPrefix + '-editor'
 const fullscreen = ref(false)
 const realtimeInput = useTemplateRef('realtimeInput')
+const preedit = useTemplateRef('preedit')
 const canvasOverlay = useTemplateRef('canvasOverlay')
 const startHandle = useTemplateRef('startHandle')
 const endHandle = useTemplateRef('endHandle')
@@ -207,7 +208,7 @@ type Connection = {
   mobileFit?: MobileFitBaseline
   screen?: HTMLElement
   hoveredOsc?: { parsed: ProjectOscLink; range: IBufferRange }
-  cleanTap?: { x: number; y: number; time: number }
+  cleanTap?: { x: number; y: number; time: number; path: boolean }
   webgl?: WebglRenderer
   webglRecovery: WebglRecovery
   webglRecoveryTimer?: number
@@ -1395,12 +1396,25 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
       if (selection.active || pinching) return
       const target = hitPath(x, y)
       if (target && !hitHoveredOsc(x, y)) void resolveProjectPath(current, target, true)
-      current.cleanTap = { x, y, time: performance.now() }
+      current.cleanTap = { x, y, time: performance.now(), path: !!target }
     },
     interruptTap: clearProjectOffer,
   })
   const { signal } = listeners
   const apple = /Mac/.test(navigator.platform)
+  // xterm 在 mousedown 聚焦自己的 textarea，链接在 mouseup 激活。
+  // 只让手势层确认过、且未被链接消费的单击接管输入焦点。
+  frame.addEventListener('click', (event) => {
+    const tap = current.cleanTap
+    current.cleanTap = undefined
+    if (!tap || tap.path || !coarsePointer.matches || !realtimeActive() || connection !== current ||
+        event.button !== 0 || event.defaultPrevented || performance.now() - tap.time > OSC_TAP_WINDOW_MS ||
+        Math.hypot(event.clientX - tap.x, event.clientY - tap.y) >= TOUCH_DEAD_ZONE ||
+        selection.active || terminal.hasSelection() || screen.classList.contains('xterm-cursor-pointer') ||
+        document.querySelector(OPEN_OVERLAY)) return
+    realtimeInput.value?.focus({ preventScroll: true })
+  }, { signal })
+
   function hitPath(x: number, y: number) {
     return projectPathAtPoint(terminal.buffer.active, terminal.cols, terminal.rows, screen.getBoundingClientRect(), x, y)
   }
@@ -1441,6 +1455,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     current.hoveredOsc = undefined
     clearProjectOffer()
   }
+  terminal.onRender(positionPreedit)
   terminal.onScroll(clearScrolledLink)
   terminal.onResize(() => {
     touch.cancel()
@@ -1463,6 +1478,18 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     }
     if (!locked && !coarsePointer.matches) return
     const max = frame.scrollHeight - frame.clientHeight
+    const buffer = terminal.buffer.active
+    // 键盘缩小可视区后，锁宽网格底部可能全是空行。输入期间只滚到能看见光标的位置。
+    if (following && coarsePointer.matches && document.activeElement === realtimeInput.value &&
+        buffer.viewportY === buffer.baseY) {
+      const { x, y, width, height } = cursorInFrame(terminal, screen, frame)
+      const dy = y < 0 ? y : Math.max(0, y + height - frame.clientHeight)
+      const dx = x < 0 ? x : Math.max(0, x + width - frame.clientWidth)
+      if (dy) frame.scrollTop += dy
+      if (dx && locked) frame.scrollLeft += dx
+      followedTop = frame.scrollTop
+      return
+    }
     if (max <= 1) {
       following = true
       followedTop = 0
@@ -1470,10 +1497,10 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     }
     if (!following) return
     if (locked) {
+      followedTop = max
       frame.scrollTop = max
       return
     }
-    const buffer = terminal.buffer.active
     if (!force && buffer.viewportY !== buffer.baseY) return
     const cellHeight = screen.getBoundingClientRect().height / terminal.rows
     followedTop = activeContentScrollTop(buffer, terminal.rows, cellHeight, frameContentHeight(frame), max)
@@ -1481,13 +1508,14 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   }
   current.followOuter = followOuter
   current.cancelFollow = cancelFollow
-  const parsed = !locked ? terminal.onWriteParsed(() => {
+  const parsed = terminal.onWriteParsed(() => {
+    if (locked && document.activeElement !== realtimeInput.value) return
     if (!props.active || !coarsePointer.matches || !following || followFrame) return
     followFrame = requestAnimationFrame(() => {
       followFrame = 0
       followOuter()
     })
-  }) : undefined
+  })
 
   const verticalBar = host.querySelector<HTMLElement>('.xterm-scrollable-element > .scrollbar.vertical')!
   function syncTextarea() {
@@ -1552,9 +1580,10 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     clearScrolledLink()
     if (frame.clientHeight === lastHeight) {
       const atBottom = frame.scrollHeight - frame.clientHeight - frame.scrollTop <= 1
-      following = atBottom || (!locked && frame.scrollTop >= followedTop - 1)
+      following = atBottom || (locked ? Math.abs(frame.scrollTop - followedTop) <= 1 : frame.scrollTop >= followedTop - 1)
     }
     selection.refresh()
+    positionPreedit()
   }, { passive: true, signal })
 
   function preventGesture(event: Event) {
@@ -1565,7 +1594,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
 
   current.stopLayout = () => {
     cancelFollow()
-    parsed?.dispose()
+    parsed.dispose()
     touch.dispose()
     selection.dispose()
     observer.disconnect()
@@ -1881,10 +1910,12 @@ function restoreSentinelCaret() {
 
 function realtimeFocus() {
   writeRealtimeMirror()
+  connection?.followOuter?.()
   queueMicrotask(restoreSentinelCaret)
 }
 
 function resetRealtimeInput(keepCompositionTail = false) {
+  if (preedit.value) preedit.value.textContent = ''
   inputGen++
   pendingPaste = undefined
   if (!keepCompositionTail) committedComposition = undefined
@@ -1923,6 +1954,36 @@ function acceptRealtimeMirror(input: HTMLInputElement, text: string) {
   } else {
     sentinel = false
   }
+}
+
+function cursorInFrame(terminal: Terminal, screen: HTMLElement, frame: HTMLElement) {
+  const grid = screen.getBoundingClientRect()
+  const viewport = frame.getBoundingClientRect()
+  const buffer = terminal.buffer.active
+  const width = grid.width / terminal.cols
+  const height = grid.height / terminal.rows
+  const x = grid.left - viewport.left + Math.min(buffer.cursorX, terminal.cols - 1) * width
+  const y = grid.top - viewport.top + (buffer.baseY + buffer.cursorY - buffer.viewportY) * height
+  return { x, y, width, height }
+}
+
+// 只叠加输入法尚未提交的文字。正式内容由 PTY 回显，不能从输入镜像重画。
+function positionPreedit() {
+  const label = preedit.value
+  const terminal = term.value
+  const screen = connection?.screen
+  const frame = terminalFrame.value
+  if (!label?.textContent || !terminal || !screen || !frame) return
+  const { x, y } = cursorInFrame(terminal, screen, frame)
+  label.style.left = clamp(x, 0, frame.clientWidth - label.offsetWidth) + 'px'
+  label.style.top = clamp(y, 0, frame.clientHeight - label.offsetHeight) + 'px'
+}
+
+function updateComposition(event: CompositionEvent) {
+  if (!composition || composition.ended || composition.gen !== inputGen ||
+      composition.input !== event.currentTarget || !realtimeActive() || !preedit.value) return
+  preedit.value.textContent = event.data
+  positionPreedit()
 }
 
 function startComposition(event: CompositionEvent) {
@@ -1965,6 +2026,7 @@ function flushComposition(started: RealtimeComposition, allowSticky = true): boo
 }
 
 function endComposition(event: CompositionEvent) {
+  if (preedit.value) preedit.value.textContent = ''
   const started = composition
   if (!started || started.input !== event.currentTarget) {
     if (event.currentTarget === realtimeInput.value) writeRealtimeMirror()
@@ -1978,6 +2040,7 @@ function endComposition(event: CompositionEvent) {
 }
 
 function realtimeBlur() {
+  if (preedit.value) preedit.value.textContent = ''
   committedComposition = undefined
   if (composition?.input !== realtimeInput.value && !synced) writeRealtimeMirror()
 }
@@ -2577,6 +2640,7 @@ function reloadPage() {
             <button type="button" class="control shrink-0" aria-label="关闭路径提示" @click="clearProjectOffer">×</button>
           </div>
         </div>
+        <span ref="preedit" class="terminal-preedit" :style="{ fontSize: fontSize + 'px' }" aria-hidden="true"></span>
       </div>
 
       <div class="terminal-keys">
@@ -2593,16 +2657,19 @@ function reloadPage() {
               </button>
               <div class="editor-title">编辑指令 <span class="truncate">{{ sessionName }}</span></div>
             </template>
-            <button v-else type="button" class="input-mode" @pointerdown="keepInputFocus" @click="toggleComposer">
-              {{ composerOpen ? '草稿' : '实时' }}
+            <button v-else type="button" class="input-mode" :aria-label="composerOpen ? '收起草稿' : '草稿'"
+              @pointerdown="keepInputFocus" @click="toggleComposer">
+              <AppIcon v-if="composerOpen" name="down" :size="20" />
+              <template v-else><AppIcon name="edit" :size="15" /> 草稿</template>
             </button>
             <form v-if="!composerOpen" class="contents" autocomplete="off" @submit.prevent="submitRealtime">
-              <input ref="realtimeInput" type="search" name="limpet-terminal-input" aria-label="实时输入" placeholder="实时输入"
+              <input ref="realtimeInput" type="search" name="limpet-terminal-input" aria-label="终端实时输入" tabindex="-1"
                 class="terminal-realtime"
                 autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" :disabled="status !== 'connected'"
-                @focus="realtimeFocus" @click="restoreSentinelCaret" @blur="realtimeBlur"
+                @focus="realtimeFocus" @blur="realtimeBlur"
                 @keydown="realtimeKey" @beforeinput="realtimeBeforeInput"
-                @input="realtimeEdit" @compositionstart="startComposition" @compositionend="endComposition" @paste="realtimePaste" />
+                @input="realtimeEdit" @compositionstart="startComposition" @compositionupdate="updateComposition"
+                @compositionend="endComposition" @paste="realtimePaste" />
             </form>
             <textarea v-show="composerOpen" ref="composerInput" v-model="draft" rows="3"
               class="terminal-draft" aria-label="终端输入" placeholder="输入草稿" enterkeyhint="enter"

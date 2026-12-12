@@ -14,7 +14,7 @@
 //   S6 Shell 内 exit → 「会话已结束」，不再重连
 //   S7 列表里关闭会话 → 「会话已结束」
 //   S8 worker 被 kill -9 → 核对后「会话已结束」
-//   S9 移动视口（375）：接入、快捷键、全屏草稿、显式发送和重连保稿
+//   S9 移动视口（375）：接入、终端直接输入、快捷键、全屏草稿、显式发送和重连保稿
 //   S10 列表：表单提示与单会话关闭中状态
 // 设置环境变量 SHOTS=<目录> 时保存截图（接入后的桌面与移动视口各一张）。
 import { execFileSync, spawn } from 'node:child_process'
@@ -445,6 +445,38 @@ try {
   await openInPage('重连-S9')
   has('移动视口下徽标为「已连接」', (await badgeText()) === '已连接', await badgeText())
   const action = (name) => page.getByRole('button', { name, exact: true })
+  const realtime = page.getByRole('searchbox', { name: '终端实时输入' })
+  const frame = page.locator('.terminal-frame')
+  const focused = () => realtime.evaluate((el) => el === document.activeElement)
+  has('连接就绪不主动聚焦实时控件', !await focused())
+  await frame.tap({ position: { x: 150, y: 200 } })
+  has('轻点终端聚焦隐藏控件', await realtime.evaluate((el) =>
+    el === document.activeElement && getComputedStyle(el).opacity === '0' && getComputedStyle(el).pointerEvents === 'none'))
+  await page.setViewportSize({ width: 375, height: 440 })
+  const cdp = await mctx.newCDPSession(page)
+  const preview = page.locator('.terminal-preedit')
+  const beforeInput = inputFrames.length
+  await cdp.send('Input.imeSetComposition', { text: 'zhong', selectionStart: 5, selectionEnd: 5 })
+  has('组词只显示在终端上，不写 PTY',
+    await preview.isVisible() && await preview.textContent() === 'zhong' && inputFrames.length === beforeInput)
+  await cdp.send('Input.insertText', { text: '中' })
+  await page.waitForFunction(() => document.querySelector('.terminal-preedit')?.textContent === '')
+  await page.keyboard.press('End')
+  await page.keyboard.press('Backspace')
+  const deadline = Date.now() + 3000
+  while (inputFrames.length < beforeInput + 3 && Date.now() < deadline) await sleep(25)
+  const typed = inputFrames.slice(beforeInput)
+  has('组词只提交一次，导航清空镜像后退格发送单个 DEL',
+    typed.length === 3 && typed.join('') === '中\x1b[F\x7f' && !await preview.isVisible(), JSON.stringify(typed))
+  // xterm 的辅助 textarea 随真实网格光标定位，独立于我们的预编辑浮层。
+  const cursorVisible = await frame.evaluate((el) => {
+    const box = el.getBoundingClientRect()
+    const cursor = el.querySelector('.xterm-helper-textarea').getBoundingClientRect()
+    return cursor.height > 0 && cursor.top >= box.top - 1 && cursor.bottom <= box.bottom + 1
+  })
+  has('模拟键盘缩高后终端光标仍在可视范围', cursorVisible)
+  await page.setViewportSize({ width: 375, height: 812 })
+  await cdp.detach()
   const shortcuts = page.getByRole('group', { name: '终端快捷键' })
   has('默认收起快捷键', await action('快捷键').getAttribute('aria-expanded') === 'false' && !await shortcuts.isVisible())
   await action('快捷键').click()
@@ -459,7 +491,7 @@ try {
   await typeLine(markLine('MARK-9'))
   has('移动视口下按键到达 Shell', (await markCount('MARK-9', 1)) === 1)
 
-  await action('实时').click()
+  await action('草稿').click()
   const draft = page.getByRole('textbox', { name: '终端输入' })
   const send = action('发送')
   const hasFocus = () => draft.evaluate((el) => document.activeElement === el)
@@ -467,6 +499,10 @@ try {
   has('空草稿禁止发送，并隐藏远端快捷键', await send.isDisabled() && !await shortcuts.isVisible())
   await draft.fill(draftText)
   const beforeIME = inputFrames.length
+  await action('收起草稿').click()
+  has('收起草稿回到实时栏', await action('草稿').isVisible() && await shortcuts.isVisible())
+  await action('草稿').click()
+  has('重新打开保稿且未发送', await draft.inputValue() === draftText && inputFrames.length === beforeIME)
   await draft.dispatchEvent('compositionstart')
   for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
     await draft.dispatchEvent('keydown', { key: 'Enter', ...ime })

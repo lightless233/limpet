@@ -455,11 +455,12 @@ dialog.session-dialog[open]::backdrop {
 }
 
 .terminal-keys {
+  border-top: 1px solid var(--limpet-line);
   display: flex;
   flex-direction: column;
   flex: none;
   gap: 4px;
-  padding: 4px max(8px, var(--terminal-gutter-right)) max(5px, env(safe-area-inset-bottom)) max(8px, var(--terminal-gutter-left));
+  padding: 3px max(8px, var(--terminal-gutter-right)) max(5px, env(safe-area-inset-bottom)) max(8px, var(--terminal-gutter-left));
 }
 
 .terminal-key-row {
@@ -489,12 +490,12 @@ dialog.session-dialog[open]::backdrop {
 .terminal-input {
   display: flex;
   align-items: center;
+}
+.terminal-input.is-draft:focus-within { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--limpet-accent) 50%, transparent); }
+.terminal-input.is-draft {
   border-radius: 12px;
   background: var(--limpet-surface);
   box-shadow: inset 0 0 0 1px var(--limpet-line);
-}
-.terminal-input:focus-within { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--limpet-accent) 50%, transparent); }
-.terminal-input.is-draft {
   display: grid;
   grid-template-columns: auto 1fr 44px 44px 44px;
 }
@@ -512,8 +513,9 @@ dialog.session-dialog[open]::backdrop {
 }
 .terminal-input button:disabled { opacity: 0.5; }
 .terminal-input button:focus-visible { outline: 2px solid var(--limpet-accent); outline-offset: -2px; }
-.input-mode { padding-inline: 10px; color: var(--limpet-working); }
-.is-draft .input-mode, .input-action[aria-expanded="true"] { color: var(--limpet-accent); }
+.input-mode { gap: 6px; padding-inline: 10px; margin-right: auto; }
+.is-draft .input-mode { padding: 0; color: var(--limpet-muted); }
+.input-action[aria-expanded="true"] { color: var(--limpet-accent); }
 .terminal-input:not(.is-draft) .input-action { min-width: 38px; }
 .input-action {
   position: relative;
@@ -548,13 +550,31 @@ dialog.session-dialog[open]::backdrop {
   outline: none;
 }
 .terminal-realtime {
-  flex: 1;
-  height: 44px;
-  padding-inline: 5px;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+  caret-color: transparent;
   -webkit-appearance: none;
   appearance: none;
 }
-.terminal-realtime::-webkit-search-cancel-button { display: none; }
+.terminal-preedit:empty { display: none; }
+.terminal-preedit {
+  position: absolute;
+  z-index: 1;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: pre;
+  pointer-events: none;
+  font-family: var(--limpet-mono);
+  line-height: 1.25;
+  color: var(--limpet-text);
+  background: var(--limpet-surface);
+  border-bottom: 1px solid var(--limpet-accent);
+}
 .terminal-draft {
   grid-area: 1 / 1 / 2 / -1;
   width: 100%;
@@ -580,7 +600,7 @@ dialog.session-dialog[open]::backdrop {
   background: var(--limpet-surface);
   overscroll-behavior: contain;
 }
-.terminal-editor .terminal-input {
+.terminal-editor .terminal-input.is-draft {
   height: 100%;
   grid-template-columns: 64px minmax(0, 1fr) 64px;
   grid-template-rows: 54px minmax(0, 1fr) 50px;
