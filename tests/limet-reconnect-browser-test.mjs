@@ -16,6 +16,7 @@
 //   S8 worker 被 kill -9 → 核对后「会话已结束」
 //   S9 移动视口（375）：接入、终端直接输入、快捷键、全屏草稿、显式发送和重连保稿
 //   S10 列表：表单提示与单会话关闭中状态
+//   S11 屏幕常亮：终端工具切换、刷新持久化、standalone 默认值和不支持时禁用
 // 设置环境变量 SHOTS=<目录> 时保存截图（接入后的桌面与移动视口各一张）。
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs'
@@ -1231,6 +1232,62 @@ try {
   }
   await row.waitFor({ state: 'detached' })
   has('关闭完成后会话从列表移除', true)
+
+  // ---- S11 ----
+  console.log('S11 屏幕常亮')
+  page = await browser.newPage({ viewport: { width: 375, height: 812 }, isMobile: true, hasTouch: true })
+  // 记录应用申请，物理防息屏由真机确认。
+  await page.addInitScript(() => {
+    window.screenRequests = []
+    Object.defineProperty(navigator, 'wakeLock', {
+      value: sessionStorage.unsupported ? undefined : {
+        async request(type) {
+          window.screenRequests.push(type)
+          return Object.assign(new EventTarget(), { release: async () => {} })
+        },
+      },
+    })
+  })
+  const setting = page.locator('.terminal-tools:popover-open').getByRole('group', { name: '屏幕常亮' })
+  const off = setting.getByRole('button', { name: '关闭', exact: true })
+  const on = setting.getByRole('button', { name: '常亮', exact: true })
+  const pressed = async enabled => await off.getAttribute('aria-pressed') === String(!enabled) &&
+    await on.getAttribute('aria-pressed') === String(enabled)
+  async function openTools() {
+    await page.locator(`li[data-session-id="${s9}"] .session-entry`).click()
+    await waitBadge('已连接')
+    await action('终端工具').click()
+    await setting.waitFor()
+  }
+  await page.goto(ORIGIN)
+  await openTools()
+  has('普通标签页默认关闭且不写偏好', await pressed(false) &&
+    await page.evaluate(() => !window.screenRequests.length && localStorage.getItem('limpet.wakeLock') === null))
+  await on.click()
+  has('选择常亮后切换选中态并申请一次屏幕锁', await pressed(true) &&
+    await page.evaluate(() => window.screenRequests.join() === 'screen'))
+  await page.reload()
+  has('刷新后会话列表页已按保存的偏好申请屏幕锁', await page.evaluate(() => window.screenRequests.join() === 'screen'))
+  await openTools()
+  has('重新进入终端仍选中常亮', await pressed(true))
+  await off.click()
+  has('选择关闭后两态同步切换', await pressed(false))
+  await page.addInitScript(() => {
+    const original = window.matchMedia.bind(window)
+    window.matchMedia = query => original(query === '(display-mode: standalone)' ? 'all' : query)
+  })
+  await page.reload()
+  await openTools()
+  has('standalone 优先沿用显式关闭偏好', await pressed(false) && await page.evaluate(() => !window.screenRequests.length))
+  await page.evaluate(() => localStorage.removeItem('limpet.wakeLock'))
+  await page.reload()
+  await openTools()
+  has('standalone 无偏好时默认常亮且不写回', await pressed(true) &&
+    await page.evaluate(() => window.screenRequests.join() === 'screen' && localStorage.getItem('limpet.wakeLock') === null))
+  await page.evaluate(() => { sessionStorage.unsupported = '1' })
+  await page.reload()
+  await openTools()
+  has('不支持屏幕锁时两个按钮都禁用', await off.isDisabled() && await on.isDisabled())
 } catch (e) {
   has(`执行中断：${e instanceof Error ? e.message.split('\n')[0] : e}`, false)
   console.error(e)

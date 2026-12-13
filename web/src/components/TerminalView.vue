@@ -69,6 +69,7 @@ import {
   queueClipboardCandidate, registerClipboardOsc, writeClipboard,
 } from '../osc52'
 import { resolvedTheme, setThemeMode, themeMode, type ResolvedTheme, type ThemeMode } from '../theme'
+import { setWakeLockEnabled, wakeLockEnabled, wakeLockSupported } from '../wake-lock'
 import {
   FULL_WIDTH_KEY, canExpandWidth, legacyWidthIsWidest, reconcileWidth, terminalViewport, widthLaunch,
   type LaunchMode, type WidthPreference,
@@ -2547,6 +2548,15 @@ function reloadPage() {
         <div class="segmented" role="group" aria-label="界面主题">
           <button v-for="m in THEME_MODES" :key="m.id" :aria-pressed="themeMode === m.id"
             @click="setThemeMode(m.id)">{{ m.label }}</button>
+        </div>
+      </div>
+      <div class="terminal-setting mt-2">
+        <span>屏幕常亮</span>
+        <div class="segmented" role="group" aria-label="屏幕常亮">
+          <button :aria-pressed="!wakeLockEnabled" :disabled="!wakeLockSupported"
+            @click="setWakeLockEnabled(false)">关闭</button>
+          <button :aria-pressed="wakeLockEnabled" :disabled="!wakeLockSupported"
+            @click="setWakeLockEnabled(true)">常亮</button>
         </div>
       </div>
       <form class="terminal-scrollback terminal-popover-section grid gap-1" novalidate @submit.prevent="submitScrollback">
