@@ -151,6 +151,18 @@ test('a gesture while hidden consumes the retry without requesting a lock', asyn
   assert.equal(lock.requests.length, 1)
 })
 
+test('reselecting the default on retries a denied request without saving a preference or duplicating locks', async () => {
+  const lock = setup({ standalone: true })
+  await deny(lock.requests[0])
+  lock.setWakeLockEnabled(true)
+  assert.deepEqual(lock.requests.map(r => r.type), ['screen', 'screen'])
+  lock.setWakeLockEnabled(true)
+  await grant(lock.requests[1])
+  lock.setWakeLockEnabled(true)
+  assert.equal(lock.requests.length, 2)
+  assert.deepEqual(lock.writes, [])
+})
+
 test('manual denial and unsupported browsers do not install gesture retries', async () => {
   const tab = setup()
   tab.setWakeLockEnabled(true)

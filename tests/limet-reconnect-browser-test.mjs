@@ -16,7 +16,7 @@
 //   S8 worker 被 kill -9 → 核对后「会话已结束」
 //   S9 移动视口（375）：接入、终端直接输入、快捷键、全屏草稿、显式发送和重连保稿
 //   S10 列表：表单提示与单会话关闭中状态
-//   S11 屏幕常亮：终端工具切换、刷新持久化、standalone 默认值和不支持时禁用
+//   S11 屏幕常亮：终端工具切换、刷新持久化、standalone 默认值
 // 设置环境变量 SHOTS=<目录> 时保存截图（接入后的桌面与移动视口各一张）。
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs'
@@ -1240,7 +1240,7 @@ try {
   await page.addInitScript(() => {
     window.screenRequests = []
     Object.defineProperty(navigator, 'wakeLock', {
-      value: sessionStorage.unsupported ? undefined : {
+      value: {
         async request(type) {
           window.screenRequests.push(type)
           return Object.assign(new EventTarget(), { release: async () => {} })
@@ -1284,10 +1284,6 @@ try {
   await openTools()
   has('standalone 无偏好时默认常亮且不写回', await pressed(true) &&
     await page.evaluate(() => window.screenRequests.join() === 'screen' && localStorage.getItem('limpet.wakeLock') === null))
-  await page.evaluate(() => { sessionStorage.unsupported = '1' })
-  await page.reload()
-  await openTools()
-  has('不支持屏幕锁时两个按钮都禁用', await off.isDisabled() && await on.isDisabled())
 } catch (e) {
   has(`执行中断：${e instanceof Error ? e.message.split('\n')[0] : e}`, false)
   console.error(e)

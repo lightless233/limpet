@@ -69,7 +69,10 @@ export function createWakeLock(env: Pick<Window, 'document' | 'navigator' | 'mat
   }
 
   function setWakeLockEnabled(enabled: boolean) {
-    if (enabled === wakeLockEnabled.value) return
+    if (enabled === wakeLockEnabled.value) {
+      if (enabled) void sync(false)
+      return
+    }
     wakeLockEnabled.value = enabled
     if (!enabled) clearRetry()
     try {
