@@ -413,7 +413,32 @@ dialog.session-dialog[open]::backdrop {
 }
 .terminal-keys [aria-pressed="true"] { color: var(--limpet-accent); }
 .terminal-status[data-status="reconnecting"] { color: var(--limpet-warn); }
+.terminal-status[data-status="ended"] { color: var(--limpet-text-secondary); }
+.terminal-status[data-status="ended"]::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--limpet-subtle);
+  content: "";
+}
 .terminal-status:is([data-status="error"], [data-status="authExpired"]) { color: var(--limpet-danger); }
+.terminal-ended-banner {
+  padding: 6px max(10px, var(--terminal-gutter-right)) 6px max(12px, var(--terminal-gutter-left));
+  background: color-mix(in srgb, var(--limpet-warn) 10%, var(--limpet-surface));
+  -webkit-user-select: none;
+  user-select: none;
+}
+.terminal-ended-banner .control {
+  min-block-size: 26px;
+  padding-inline: 10px;
+  background: var(--limpet-surface);
+  border: 1px solid var(--limpet-line);
+}
+.terminal-ended-banner .control:enabled:hover { background: var(--limpet-hover); }
+.terminal-ended-banner .control:enabled:active { background: var(--limpet-pressed); }
+@media (pointer: coarse) {
+  .terminal-ended-banner .control { min-block-size: 36px; padding-inline: 12px; }
+}
 .terminal-header button[aria-label="项目文件"][aria-pressed="true"] { color: var(--limpet-accent); }
 @media (width < 64rem) {
   .terminal-header { gap: 0.125rem; }

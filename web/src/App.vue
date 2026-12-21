@@ -18,7 +18,11 @@ const ProjectPanel = defineAsyncComponent(() => import('./components/ProjectPane
 
 const activeId = ref<string>()
 const pool = reactive(new TerminalPool())
-const store = useSessions((id) => pool.end(id, activeId.value))
+function onSessionEnded(id: string) {
+  pool.end(id, activeId.value)
+  if (id === activeId.value && projectOpen.value) closeProject()
+}
+const store = useSessions(onSessionEnded)
 const list = useTemplateRef('list')
 let stopAutoRefresh: (() => void) | undefined
 const renderAttention = tabAttention(document)
@@ -461,6 +465,7 @@ onBeforeUnmount(() => {
         :save-scrollback="store.saveScrollback"
         @refresh-sessions="store.refresh"
         @session-auth-expired="store.authExpired.value = true"
+        @session-ended="onSessionEnded(slot.id)"
         @evict="pool.remove(slot.id)"
         @open-session="open"
         @toggle-project="toggleProject"

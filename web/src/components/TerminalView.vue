@@ -96,7 +96,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   back: []; openSession: [id: string, name: string]; evict: []
-  refreshSessions: [options?: { silent: boolean }]; sessionAuthExpired: []
+  refreshSessions: [options?: { silent: boolean }]; sessionAuthExpired: []; sessionEnded: []
   toggleProject: []; openProject: [location: ProjectLocation]
 }>()
 // 快速切换弹窗与侧边栏共用一套分组排序：「临时工作区」有会话时才出现且排最底
@@ -553,7 +553,12 @@ watch([() => props.ended, () => props.authExpired], ([ended, expired]) => {
   status.value = ended ? 'ended' : 'authExpired'
 }, { flush: 'sync' })
 
-watch([() => props.ended, () => props.authExpired, status], ([ended, expired, next]) => {
+watch([() => props.ended, () => props.authExpired, status], ([ended, expired, next], [, , previous]) => {
+  if (next === 'ended' && previous !== 'ended') {
+    clearProjectOffer()
+    term.value?.blur()
+    emit('sessionEnded')
+  }
   const current = connection
   if (!current) return
   if (ended || expired || next === 'ended' || next === 'authExpired' || next === 'error') {
@@ -2473,13 +2478,26 @@ function reloadPage() {
         <AppIcon name="fullWidth" />
       </button>
       <button class="icon-btn" aria-label="项目文件" title="项目文件" :aria-pressed="projectPanelOpen"
-        :disabled="authExpired" @click="emit('toggleProject')">
+        :disabled="authExpired || ended || status === 'ended'" @click="emit('toggleProject')">
         <AppIcon name="folder" />
       </button>
       <button class="icon-btn" aria-label="终端工具" title="终端工具" :popovertarget="toolsId">
         <AppIcon name="more" />
       </button>
     </header>
+
+    <div v-if="status === 'ended'" class="terminal-ended-banner flex shrink-0 items-center justify-between gap-2 border-b border-[var(--limpet-line)]"
+      role="region" aria-label="会话已结束提示">
+      <div class="flex min-w-0 items-center gap-2">
+        <AppIcon name="info" :size="15" class="shrink-0 text-[var(--limpet-warn)]" />
+        <p class="min-w-0 text-[length:var(--limpet-size-ui)] text-[var(--limpet-text-secondary)]">
+          会话已结束，终端内容已保留供查阅复制
+        </p>
+      </div>
+      <button type="button" class="control shrink-0 text-[length:var(--limpet-size-ui)]" @click="emit('back')">
+        关闭
+      </button>
+    </div>
 
     <nav :id="switchId" ref="quickSwitch" class="terminal-popover terminal-switcher" aria-label="快速切换会话" popover
       @toggle="refreshQuickSwitch">

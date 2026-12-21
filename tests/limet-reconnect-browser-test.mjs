@@ -481,16 +481,29 @@ try {
   await typeLine('echo MARK-EXIT && exit')
   await waitBadge('会话已结束')
   has('exit → 「会话已结束」', true)
+  const endedBanner = page.locator('main[data-terminal-active=true] .terminal-ended-banner')
+  has('exit 后展示终态提示条与关闭按钮', await endedBanner.isVisible() &&
+    await endedBanner.getByRole('button', { name: '关闭', exact: true }).isVisible())
   await sleep(6000)
   has('6 秒后仍是「会话已结束」（不再重连）', (await badgeText()) === '会话已结束', await badgeText())
   has('列表里已无该会话', !(await listHas(s1)))
+  await endedBanner.getByRole('button', { name: '关闭', exact: true }).click()
+  await page.getByText('选择一个会话开始').waitFor({ timeout: 3000 })
+  has('桌面点终态关闭按钮后卸载死会话并回到空态',
+    await page.locator(`main[data-session-id="${s1}"]`).count() === 0 &&
+    await page.getByText('选择一个会话开始').isVisible())
   // ---- S7 ----
   console.log('S7 列表里关闭会话')
   const s7 = await createSession('重连-S7')
   await openInPage('重连-S7')
+  await page.getByRole('button', { name: '项目文件', exact: true }).click()
+  await page.getByRole('complementary', { name: '项目文件' }).waitFor({ timeout: 4000 })
   await fetch(`${BASE}/api/term/${s7}/close`, { method: 'POST' })
   await waitBadge('会话已结束')
-  has('会话被关闭 → 页面「会话已结束」', true)
+  await page.getByRole('complementary', { name: '项目文件' }).waitFor({ state: 'detached', timeout: 4000 })
+  has('会话被关闭 → 页面「会话已结束」、自动收起项目面板并禁用入口',
+    await page.locator('main[data-terminal-active=true] .terminal-ended-banner').isVisible() &&
+    await page.getByRole('button', { name: '项目文件', exact: true }).isDisabled())
 
   // ---- S8 ----
   console.log('S8 非 keep 终态与 keep 自动恢复')
@@ -1381,6 +1394,12 @@ try {
   await action('复制').click()
   await active.getByText('已复制', { exact: true }).waitFor({ timeout: 3000 })
   has('终态长按选择并复制终端历史', await page.evaluate(() => navigator.clipboard.readText()) === 'HISTORY')
+  const mobileEndedBanner = active.locator('.terminal-ended-banner')
+  has('375px 终态提示条可见且无横向溢出', await mobileEndedBanner.isVisible() &&
+    await mobileEndedBanner.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= document.documentElement.clientWidth))
+  await mobileEndedBanner.getByRole('button', { name: '关闭', exact: true }).click()
+  await page.getByRole('complementary', { name: '会话列表' }).waitFor({ state: 'visible', timeout: 3000 })
+  has('375px 点击终态关闭返回会话列表', await page.getByRole('complementary', { name: '会话列表' }).isVisible())
 
   // 提前 detach 会让 Chromium 在下次导航时重置触摸模拟。
   await cdp.detach()
