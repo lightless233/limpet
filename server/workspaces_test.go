@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -229,5 +230,78 @@ func TestListObservationOrder(t *testing.T) {
 			default:
 			}
 		})
+	}
+}
+
+func TestCreateSpaceSelection(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, dir := range []string{"repo/.git", "repo/sub"} {
+		if err := os.MkdirAll(filepath.Join(home, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	candidate := func(id, parent string, created, active int) params {
+		item := terminal(id, home+"/repo")
+		item["parent"], item["created_ms"], item["status_ms"] = parent, created, active
+		item["status"] = params{"state": "working"}
+		item["labels"] = params{"herdr.space": "space-" + id, "herdr.tab": "old"}
+		return item
+	}
+	child := candidate("t1", "t9", 90, 100)
+	root := candidate("t5", "", 20, 30)
+	recent := candidate("t4", "", 10, 40)
+	newer := candidate("t3", "", 15, 40)
+	tie := candidate("t2", "", 15, 40)
+	other := candidate("t9", "", 100, 100)
+	other["cwd"] = home
+	for _, tc := range []struct {
+		name, want string
+		terms      []params
+	}{
+		{"child", "t1", []params{child}},
+		{"root", "t5", []params{child, root}},
+		{"activity", "t4", []params{root, recent}},
+		{"created", "t3", []params{recent, newer}},
+		{"id", "t2", []params{newer, tie}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _, c := startMock(t, append(tc.terms, other)...)
+			respond(t, c, func(req mockRequest) any {
+				if req.Method != "terminal.run" || len(req.Params.Labels) != 1 || req.Params.Labels["herdr.space"] != "space-"+tc.want {
+					t.Errorf("unexpected run %+v", req)
+				}
+				return terminal("t6", home+"/repo/sub")
+			})
+			requireHTTP(t, request(m, "POST", "term", `{"cwd":"~/repo/sub","preset":"shell"}`), 200)
+		})
+	}
+}
+
+func TestCreateFreshSpace(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	m, _, c := startMock(t)
+	valid := regexp.MustCompile(`^sp[0-9a-f]{32}$`)
+	var previous string
+	for i, body := range []string{`{}`, `{"preset":"shell"}`, `{"preset":"agy"}`, `{"preset":"codex"}`} {
+		result := make(chan *httptest.ResponseRecorder, 1)
+		go func() { result <- request(m, "POST", "term", body) }()
+		run := mockRPC(t, c, "terminal.run")
+		labels := run.Params.Labels
+		space := labels["herdr.space"]
+		if len(labels) != 1 || !valid.MatchString(space) || space == previous {
+			t.Errorf("invalid labels %v, previous %q", labels, previous)
+		}
+		previous = space
+		live := terminal([]string{"t1", "t2", "t3", "t4"}[i], home)
+		if i == 0 {
+			live["state"] = "finished"
+		}
+		if i == 1 {
+			live["labels"] = params{"herdr.space": "  "}
+		}
+		answer(t, c, run, live)
+		requireHTTP(t, <-result, 200)
 	}
 }

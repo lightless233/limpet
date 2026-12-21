@@ -1,6 +1,8 @@
 package main
 
 import (
+	"cmp"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -291,6 +293,33 @@ func (m *manager) handleList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, items)
 }
 
+func (m *manager) herdrSpaceLocked(key string) string {
+	var best *liveSession
+	for _, s := range m.sessions {
+		if s.view.Workspace != key || strings.TrimSpace(s.term.Labels["herdr.space"]) == "" {
+			continue
+		}
+		switch {
+		case best == nil:
+			best = s
+		case s.term.Parent == "" && best.term.Parent != "":
+			best = s
+		case s.term.Parent != "" && best.term.Parent == "":
+			continue
+		case cmp.Or(
+			s.view.LastActive.Compare(best.view.LastActive),
+			cmp.Compare(s.term.CreatedMS, best.term.CreatedMS),
+			strings.Compare(best.view.ID, s.view.ID),
+		) > 0:
+			best = s
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return best.term.Labels["herdr.space"]
+}
+
 func (m *manager) handleCreate(w http.ResponseWriter, r *http.Request) {
 	c := m.backend()
 	if c == nil {
@@ -372,6 +401,7 @@ func (m *manager) handleCreate(w http.ResponseWriter, r *http.Request) {
 		m.pendingNames[name] = true
 	}
 	m.pendingWorkspaces[key]++
+	space := m.herdrSpaceLocked(key)
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
@@ -382,6 +412,13 @@ func (m *manager) handleCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		m.mu.Unlock()
 	}()
+	if space == "" {
+		var id [16]byte
+		rand.Read(id[:])
+		space = fmt.Sprintf("sp%x", id)
+	}
+	// 只指定 Space，让 Herdr 为新终端创建独立 Tab。
+	p["labels"] = map[string]string{"herdr.space": space}
 	var t coreTerminal
 	if err = c.call(r.Context(), "terminal.run", p, &t); err != nil {
 		apiError(w, err)

@@ -205,7 +205,10 @@ func TestHarnessProcessEvidence(t *testing.T) {
 }
 
 func TestCommandsAndNameReservation(t *testing.T) {
-	live := terminal("t1", "/tmp")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	live := terminal("t1", home)
+	live["labels"] = params{"herdr.space": "home", "herdr.tab": "old"}
 	m, _, c := startMock(t, live)
 	posted := make(chan *httptest.ResponseRecorder, 1)
 	go func() { posted <- request(m, "POST", "term", `{"preset":"codex","name":"reserved"}`) }()
@@ -224,6 +227,9 @@ func TestCommandsAndNameReservation(t *testing.T) {
 		case "templates.list":
 			return params{"templates": []params{{"name": "codex", "description": "test"}}}
 		case "terminal.run":
+			if len(req.Params.Labels) != 1 || req.Params.Labels["herdr.space"] != "home" {
+				t.Errorf("template labels %v", req.Params.Labels)
+			}
 			if !slices.Equal(req.Params.Argv, []string{"codex", "task"}) {
 				t.Errorf("argv %v", req)
 			}
