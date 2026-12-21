@@ -66,3 +66,33 @@ type VisibleStatus = typeof statusPriority[number]
 export function aggregateSidebarStatus(statuses: (VisibleStatus | undefined)[]) {
   return statusPriority.find((status) => statuses.includes(status))
 }
+
+export function harnessIcon(command?: string) {
+  switch (command?.toLowerCase()) {
+    case 'agy': case 'antigravity': return 'agy'
+    case 'codex': return 'codex'
+    case 'claude': case 'claude-code': return 'claude'
+    case 'pi': case 'omp': return 'pi'
+    case 'zsh': case 'bash': case 'sh': case 'fish': case 'dash': case 'ash': return 'shell'
+    default: return 'term'
+  }
+}
+
+const swatches = ['#0d9488', '#2563eb', '#8b5bb5', '#b77931', '#507b56', '#bc5979']
+
+export function workspaceColor(key: string) {
+  if (key === '/tmp') return '#dc2626'
+  let hash = 0
+  for (const char of key) hash = (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0
+  return swatches[hash % swatches.length]!
+}
+
+export function toggleWorkspaces(keys: string[], collapsed: ReadonlySet<string>) {
+  const collapse = keys.some(key => !collapsed.has(key))
+  const next = new Set(collapsed)
+  for (const key of keys) {
+    if (collapse) next.add(key)
+    else next.delete(key)
+  }
+  return { collapse, next }
+}

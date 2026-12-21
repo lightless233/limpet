@@ -3,7 +3,7 @@ import { setImmediate, setTimeout } from 'node:timers/promises'
 import { test } from 'node:test'
 import { tabAttention } from '../src/attention.ts'
 import { terminalIme } from '../src/terminal-ime.ts'
-import { formatRelativeTime, groupSessions, workspaceSessionIds, undeliveredTask, parseValidTime, useSessions } from '../src/sessions.ts'
+import { formatCompactTime, treeBranches, formatRelativeTime, groupSessions, workspaceSessionIds, undeliveredTask, parseValidTime, useSessions } from '../src/sessions.ts'
 
 const status = (id, statusSeq, state, attentionSeq = 0) => ({
   id, statusSeq, attentionSeq,
@@ -662,4 +662,37 @@ test('unsent first message retains the original task and reason', () => {
   assert.deepEqual(undeliveredTask({ firstMessage: { sent: false, reason: 'busy' } }, task), { reason: 'busy', task })
   assert.equal(undeliveredTask({ firstMessage: { sent: true } }, task), undefined)
   assert.equal(undeliveredTask({}, ''), undefined)
+})
+
+test('compact activity times retain calendar boundaries', () => {
+  const date = new Date(2026, 5, 20)
+  for (const [seconds, label] of [[59, '刚刚'], [60, '1m'], [3599, '59m'], [3600, '1h'],
+    [86399, '23h'], [86400, '1d'], [604799, '6d'], [604800, '6/20']]) {
+    assert.equal(formatCompactTime(date.toISOString(), +date + seconds * 1000), label)
+  }
+  assert.equal(formatCompactTime(date.toISOString(), +new Date(2027, 0, 1)), '2026/6/20')
+  assert.equal(formatCompactTime('bad date', +date), '')
+})
+
+test('drag freezes roots while new descendants stay with their current parent', () => {
+  const roots = [row('a'), row('b', { lastActive: '2026-12-01T00:00:00Z' })]
+  const opts = { frozen: { workspaces: [''], sessions: { '': ['a', 'b'] } } }
+  assert.equal(groupSessions(roots)[0].items[0].id, 'b')
+  const frozen = list => groupSessions(list, undefined, opts)[0].items
+  assert.deepEqual(frozen(roots).map(item => item.id), ['a', 'b'])
+  const list = [...roots, row('c', { parent: 'a' }), row('d', { parent: 'c' }), row('e', { parent: 'a' })]
+  assert.deepEqual(frozen(list).map(({ id, depth, branches }) => [id, depth, branches]), [
+    ['a', 0, ['tee']], ['c', 1, ['pipe', 'tee']], ['d', 2, ['pipe', 'pipe', 'elbow']],
+    ['e', 1, ['pipe', 'elbow']], ['b', 0, ['elbow']],
+  ])
+})
+
+test('visual depth caps without losing ancestry or continuing past the last sibling', () => {
+  const list = [row('0')]
+  for (let i = 1; i <= 5; i++) list.push(row(String(i), { parent: String(i - 1) }))
+  const items = groupSessions(list)[0].items
+  assert.equal(items.at(-1).depth, 5)
+  assert.deepEqual(treeBranches(items).slice(-3), [
+    ['blank', 'blank', 'blank', 'tee'], ['blank', 'blank', 'blank', 'tee'], ['blank', 'blank', 'blank', 'elbow'],
+  ])
 })

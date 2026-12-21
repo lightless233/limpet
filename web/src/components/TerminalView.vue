@@ -75,6 +75,8 @@ import {
   type LaunchMode, type WidthPreference,
 } from '../full-width'
 import AppIcon from './AppIcon.vue'
+import { workspaceColor } from '../sidebar-layout'
+import HarnessIcon from './HarnessIcon.vue'
 import SessionStatus from './SessionStatus.vue'
 
 const props = defineProps<{
@@ -2490,18 +2492,20 @@ function reloadPage() {
         </p>
         <p v-else-if="sessionsLoading && !sessions.length" class="text-sm text-[var(--limpet-muted)]">加载中…</p>
         <section v-for="group in workspaces" :key="group.key" class="mb-2 min-w-0">
-          <h2 class="terminal-setting-hint truncate px-2 py-1 text-[var(--limpet-muted)]">{{ group.title }}</h2>
-          <ul class="grid gap-1">
-            <li v-for="session in group.items" :key="session.id" class="min-w-0">
-              <button class="terminal-menu-row terminal-switch-item w-full min-w-0" :aria-current="session.id === sessionId ? 'true' : undefined"
-                :data-session-status="switchStatus(session)" :data-child="session.child" :data-session-id="session.id"
+          <h2 class="switch-heading">
+            <span class="ws-swatch" :style="{ background: workspaceColor(group.key) }"></span>
+            <bdi class="truncate">{{ group.title }}</bdi>
+          </h2>
+          <ul>
+            <li v-for="(session, index) in group.items" :key="session.id" class="min-w-0">
+              <button class="terminal-menu-row terminal-switch-item tree-entry w-full min-w-0" :aria-current="session.id === sessionId ? 'true' : undefined"
+                :data-session-status="switchStatus(session)" :data-child="session.child" :data-session-id="session.id" :data-depth="session.depth"
                 :disabled="session.id === sessionId" @click="emit('openSession', session.id, session.name)">
-                <span v-if="session.child" class="child-marker" aria-hidden="true">↳</span>
-                <span class="size-1.5 shrink-0 rounded-full" aria-hidden="true"
-                  :class="unread.has(session.id) ? 'bg-[var(--limpet-danger)]' : switchStatus(session) ? 'bg-[var(--limpet-status-color)]' :
-                    session.attached ? 'bg-[var(--limpet-accent)]' : 'bg-[var(--limpet-muted)]'"></span>
-                <span class="session-name min-w-0 flex-1 truncate">{{ session.name }}</span>
-                <SessionStatus v-if="session.status && switchStatus(session)" :status="session.status" compact />
+                <span v-for="(branch, level) in session.branches" :key="level" class="tree-line" :data-branch="branch"
+                  :class="{ 'tree-start': !index || level > group.items[index - 1]!.depth }" aria-hidden="true"></span>
+                <HarnessIcon :command="session.harness || session.cmd" />
+                <span :title="session.name" class="session-name">{{ session.name }}</span>
+                <SessionStatus ring :status="session.status" :attached="session.attached" :unread="unread.has(session.id)" />
               </button>
             </li>
           </ul>

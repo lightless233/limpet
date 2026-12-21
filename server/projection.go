@@ -131,7 +131,8 @@ func seenSeq(t coreTerminal) uint64 {
 
 func projectTerminal(t coreTerminal, custom string) sessionView {
 	home, _ := os.UserHomeDir()
-	v := sessionView{ID: t.Address, Cwd: displayCwd(t.cwd(), home), Template: t.Template, Created: time.UnixMilli(t.CreatedMS).UTC(), LastActive: time.UnixMilli(max(t.CreatedMS, t.StatusMS)).UTC()}
+	v := sessionView{ID: t.Address, Cwd: displayCwd(t.cwd(), home), Template: t.Template, Created: time.UnixMilli(t.CreatedMS).UTC()}
+	v.LastActive = v.Created
 	v.Parent = t.Parent
 	v.SeenSeq = seenSeq(t)
 	v.Harness = foregroundHarness(t.Foreground.PID)
@@ -164,6 +165,9 @@ func projectTerminal(t coreTerminal, custom string) sessionView {
 		switch s.State {
 		case "done", "blocked", "error":
 			v.AttentionSeq = t.Turn
+			fallthrough
+		case "working":
+			v.LastActive = time.UnixMilli(max(t.CreatedMS, t.StatusMS)).UTC()
 		}
 	} else if v.Harness != "" {
 		v.Status = &harnessStatus{State: "idle", UpdatedAt: t.CreatedMS}
@@ -179,15 +183,31 @@ func projectTerminal(t coreTerminal, custom string) sessionView {
 func (m *manager) updateLocked(t coreTerminal, broadcast bool) *liveSession {
 	id := t.Address
 	s := m.sessions[id]
-	if s == nil {
+	first := s == nil
+	if first {
 		s = &liveSession{}
 		m.sessions[id] = s
 	}
 	v := projectTerminal(t, m.names[id])
 	v.StatusSeq = s.view.StatusSeq
 	v.Attached = s.view.Attached
-	if s.view.LastActive.After(v.LastActive) {
+	if !first {
 		v.LastActive = s.view.LastActive
+		if t.Status != nil && v.LastActive.Before(time.UnixMilli(t.StatusMS)) {
+			previous := s.term
+			entered := previous.Status == nil || previous.Status.State != t.Status.State
+			newTurn := t.Turn > previous.Turn
+			switch t.Status.State {
+			case "working":
+				if entered || newTurn {
+					v.LastActive = time.UnixMilli(t.StatusMS).UTC()
+				}
+			case "done", "blocked", "error":
+				if entered || newTurn || t.StatusMS > previous.StatusMS {
+					v.LastActive = time.UnixMilli(t.StatusMS).UTC()
+				}
+			}
+		}
 	}
 	titleChanged := s.term.Title != t.Title
 	s.term = t

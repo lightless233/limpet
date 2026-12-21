@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {
-  ArrowDownToLine, ArrowLeft, Check, ChevronDown, ChevronRight, CircleAlert,
+  ArrowDownToLine, ArrowLeft, Check, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert,
   ClipboardPaste, Copy, CornerDownLeft, Ellipsis, FileText, Folder, FolderOpen, FolderPlus, GitBranch, GripVertical,
   Image, Info, Keyboard, LoaderCircle, Maximize2, Minus, Moon, MoveHorizontal,
   PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, SendHorizontal, Sun, Terminal, X,
@@ -8,6 +8,8 @@ import {
 
 const icons = {
   add: Plus,
+  collapseAll: ChevronsDownUp,
+  expandAll: ChevronsUpDown,
   edit: Pencil,
   copy: Copy,
   paste: ClipboardPaste,

@@ -427,3 +427,43 @@ func TestFinishedRunLeavesNoName(t *testing.T) {
 		t.Fatalf("saved %v / %v: %v", names, m.names, err)
 	}
 }
+
+func TestProjectedActivity(t *testing.T) {
+	m := testManager(t)
+	update := func(id, state string, ms int64, turn uint64, want int64) {
+		t.Helper()
+		term := coreTerminal{Address: id, CreatedMS: 100, StatusMS: ms, Turn: turn, Labels: map[string]string{"herdr.seen": "1"}}
+		if state != "" {
+			if err := json.Unmarshal([]byte(`{"progress":50,"msg":"progress","title":"agent"}`), &term.Status); err != nil {
+				t.Fatal(err)
+			}
+			term.Status.State = state
+		}
+		if got := m.updateLocked(term, false).view.LastActive.UnixMilli(); got != want {
+			t.Fatalf("%s state=%q ms=%d turn=%d got %d want %d", id, state, ms, turn, got, want)
+		}
+	}
+	update("t1", "", 200, 0, 100)
+	update("t2", "idle", 200, 0, 100)
+	update("t3", "working", 50, 0, 100)
+	update("t1", "working", 210, 0, 210)
+	update("t1", "working", 220, 0, 210)
+	update("t1", "working", 230, 1, 230)
+	update("t1", "idle", 240, 1, 230)
+	update("t1", "", 250, 1, 230)
+	for _, state := range []string{"working", "done", "blocked", "error"} {
+		update(state, state, 300, 1, 300)
+		if state == "working" {
+			continue
+		}
+		update(state, "working", 310, 1, 310)
+		update(state, state, 320, 2, 320)
+		update(state, state, 330, 2, 330)
+		update(state, state, 310, 3, 330)
+		term := m.sessions[state].term
+		term.Labels = map[string]string{"herdr.seen": "3"}
+		if got := m.updateLocked(term, false).view.LastActive.UnixMilli(); got != 330 {
+			t.Fatalf("seen changed activity to %d", got)
+		}
+	}
+}

@@ -74,6 +74,47 @@ func requireClosed(t *testing.T, ws *websocket.Conn, want websocket.StatusCode) 
 	}
 }
 
+func checkBridgeActivity(t *testing.T, m *manager, ws *websocket.Conn, c *coreConn, reportKind byte) {
+	t.Helper()
+	active := func() time.Time {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.sessions["t1"].view.LastActive
+	}
+	before := active()
+	input := func(msg string, kind byte) {
+		t.Helper()
+		sendWS(t, ws, websocket.MessageBinary, msg)
+		if got := mockFrame(t, c, 9, kind); string(got) != msg {
+			t.Fatalf("input %q, want %q", got, msg)
+		}
+	}
+	// CREDIT is sent after the relay has processed both the input and live output.
+	output := func() {
+		t.Helper()
+		if err := c.send(9, coreData, []byte("log")); err != nil {
+			t.Fatal(err)
+		}
+		wsRead(t, ws, 2, "log")
+		mockFrame(t, c, 9, coreCredit)
+	}
+	input("\x1b[?5u", reportKind)
+	output()
+	if !active().Equal(before) {
+		t.Fatal("report or live output counted as activity")
+	}
+	input("abc", coreData)
+	input("\x1b[?5u", reportKind)
+	after := active()
+	if !after.After(before) {
+		t.Fatal("user input did not advance activity")
+	}
+	output()
+	if !active().Equal(after) {
+		t.Fatal("live output changed user activity")
+	}
+}
+
 func TestAttachFramesAndWidth(t *testing.T) {
 	m, l, events, srv := testBridge(t)
 	ws, c := attachMock(t, srv, l, true, true)
@@ -89,12 +130,7 @@ func TestAttachFramesAndWidth(t *testing.T) {
 		}
 	}
 	wsRead(t, ws, 1, `"type":"live"`)
-	for kind, msg := range map[byte]string{6: "\x1b[?5u", 0: "abc"} {
-		sendWS(t, ws, 2, msg)
-		if b := mockFrame(t, c, 9, kind); string(b) != msg {
-			t.Fatal(b)
-		}
-	}
+	checkBridgeActivity(t, m, ws, c, coreAutomatic)
 	if err := events.send(7, 0, []byte(`{"method":"event","params":{"type":"size","terminal":"t1","seq":1,"data":{"cols":80,"rows":24}}}
 `)); err != nil {
 		t.Fatal(err)
@@ -127,10 +163,13 @@ func TestAttachFramesAndWidth(t *testing.T) {
 func TestAttachRetryAndFallback(t *testing.T) {
 	m, l, _, srv := testBridge(t)
 	ws, c := attachMock(t, srv, l, false, false)
-	sendWS(t, ws, websocket.MessageBinary, "\x1b[?5u")
-	if got := mockFrame(t, c, 9, coreData); string(got) != "\x1b[?5u" {
-		t.Fatalf("automatic input fallback %q", got)
+	if err := c.send(9, coreData, []byte("paint")); err != nil {
+		t.Fatal(err)
 	}
+	wsRead(t, ws, 2, "paint")
+	mockFrame(t, c, 9, coreCredit)
+	wsRead(t, ws, 1, `"type":"live"`)
+	checkBridgeActivity(t, m, ws, c, coreData)
 	m.change(coreEvent{Type: "size", Terminal: "t1", Data: []byte(`{"cols":95,"rows":40}`)})
 	if got := mockFrame(t, c, 9, 3); !bytes.Equal(got, []byte{95, 0, 40, 0}) {
 		t.Fatal(got)

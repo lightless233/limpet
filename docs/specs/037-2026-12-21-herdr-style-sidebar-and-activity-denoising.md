@@ -1,7 +1,7 @@
 # Spec 037 Herdr 风格单行树状侧边栏与活动时间去噪
 
 - 日期：2026-12-21
-- 状态：已批准（复审 0 阻断，实施中）
+- 状态：已实现（已验收提交，未执行生产上线）
 - 视觉定稿参考：`.runtime/mockups/sidebar-herdr-final-mockup.png`（已由用户验收确认）
 - 关联文档：延续 [Spec 015](015-2026-12-01-resizable-sidebar-and-icon-rail.md)（可调宽侧边栏与 Icon Rail）、[Spec 022](022-2026-12-02-session-last-active-and-relative-time.md)（活动时间与相对时间）、[Spec 034](034-2026-12-21-herdr-core-backend-migration.md)（`herdr-core` 父子终端视图与跨端已读）；不抢占 [Spec 035](035-2026-12-21-chat-mode-and-agy-adapter.md) / [Spec 036](036-2026-12-21-codex-chat-adapter.md) 的 Chat 模式编号。
 

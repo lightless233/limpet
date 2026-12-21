@@ -25,10 +25,13 @@ export interface SessionOrder {
   sessions: Record<string, string[]>
 }
 
+type Branch = 'pipe' | 'blank' | 'tee' | 'elbow'
+type TreeItem = SessionItem & { depth: number; child?: boolean; branches: Branch[] }
+
 export interface WorkspaceGroup {
   key: string
   title: string
-  items: (SessionItem & { child?: boolean })[]
+  items: TreeItem[]
   latest: number
   parts: string[]
 }
@@ -41,6 +44,7 @@ export interface OpenWorkspace {
 const EMPTY_ORDER: SessionOrder = { workspaces: [], sessions: {} }
 
 export interface GroupOptions {
+  frozen?: SessionOrder
   includeEmptyTemp?: boolean
   includeEmptyWorkspaces?: boolean
   openWorkspaces?: OpenWorkspace[]
@@ -53,13 +57,21 @@ export function parseValidTime(iso?: string): number | undefined {
 }
 
 export function formatRelativeTime(iso: string, nowMs: number): string {
+  return relativeTime(iso, nowMs, false)
+}
+
+export function formatCompactTime(iso: string, nowMs: number): string {
+  return relativeTime(iso, nowMs, true)
+}
+
+function relativeTime(iso: string, nowMs: number, compact: boolean) {
   const timestamp = parseValidTime(iso)
   if (timestamp === undefined) return ''
   const seconds = Math.floor((nowMs - timestamp) / 1000)
   if (seconds < 60) return '刚刚'
-  if (seconds < 3600) return Math.floor(seconds / 60) + ' 分钟前'
-  if (seconds < 86400) return Math.floor(seconds / 3600) + ' 小时前'
-  if (seconds < 604800) return Math.floor(seconds / 86400) + ' 天前'
+  if (seconds < 3600) return Math.floor(seconds / 60) + (compact ? 'm' : ' 分钟前')
+  if (seconds < 86400) return Math.floor(seconds / 3600) + (compact ? 'h' : ' 小时前')
+  if (seconds < 604800) return Math.floor(seconds / 86400) + (compact ? 'd' : ' 天前')
   const date = new Date(timestamp)
   const monthDay = (date.getMonth() + 1) + '/' + date.getDate()
   return date.getFullYear() === new Date(nowMs).getFullYear() ? monthDay : date.getFullYear() + '/' + monthDay
@@ -82,7 +94,7 @@ function byLatestDesc(a: WorkspaceGroup, b: WorkspaceGroup): number {
 
 // sortGroupItems 组内排序：有手动列表时，列表外的新会话按时间倒序置顶、列表内的按手动顺序
 // 排在下面；没有手动列表时整体按活动时间倒序。
-function sortGroupItems(items: SessionItem[], manual?: string[]) {
+function sortGroupItems(items: TreeItem[], manual?: string[]) {
   if (manual?.length) {
     const rank = new Map(manual.map((id, i) => [id, i]))
     const head = items.filter((item) => !rank.has(item.id)).sort(byActivityDesc)
@@ -130,6 +142,27 @@ export function undeliveredTask(created: CreatedSession, task: string) {
   }
 }
 
+// 从后往前记录下一个同级项；越过父项后，下一棵子树的记录不再适用。
+export function treeBranches(items: { depth: number }[]): Branch[][] {
+  const seen: boolean[] = []
+  const branches: Branch[][] = []
+  for (let i = items.length - 1; i >= 0; i--) {
+    const depth = Math.min(items[i]!.depth, 3)
+    seen.length = depth + 1
+    const slots: Branch[] = []
+    for (let level = 0; level < depth; level++) slots.push(seen[level] ? 'pipe' : 'blank')
+    slots.push(seen[depth] ? 'tee' : 'elbow')
+    branches[i] = slots
+    seen[depth] = true
+  }
+  return branches
+}
+
+function freezeOrder<T>(items: T[], keys: string[], keyFor: (item: T) => string) {
+  const rank = new Map(keys.map((key, index) => [key, index]))
+  items.sort((a, b) => (rank.get(keyFor(a)) ?? keys.length) - (rank.get(keyFor(b)) ?? keys.length))
+}
+
 export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMPTY_ORDER, opts: GroupOptions = {}) {
   const groups = new Map<string, WorkspaceGroup>()
   const byLeaf = new Map<string, string[][]>()
@@ -158,23 +191,24 @@ export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMP
     children.set(session.parent, siblings)
   }
   const visited = new Set<string>()
-  const subtrees = new Map<string, SessionItem[]>()
+  const subtrees = new Map<string, TreeItem[]>()
   function addTree(root: SessionItem) {
     if (visited.has(root.id)) return
     const key = workspaceKey(root.cwd)
     const group = groups.get(key) ?? addGroup(key, 0)
-    group.items.push(root)
-    const subtree: SessionItem[] = []
+    const subtree: TreeItem[] = []
     subtrees.set(root.id, subtree)
-    const stack = [root]
+    const stack = [{ item: root, depth: 0 }]
     while (stack.length) {
-      const item = stack.pop()!
+      const { item, depth } = stack.pop()!
       if (visited.has(item.id)) continue
       visited.add(item.id)
       group.latest = Math.max(group.latest, sessionActivityTime(item))
-      if (item !== root) subtree.push(item)
+      const row: TreeItem = { ...item, depth, child: depth > 0 || undefined, branches: [] }
+      if (depth) subtree.push(row)
+      else group.items.push(row)
       const nested = children.get(item.id)
-      if (nested) stack.push(...nested.sort(byActivityDesc).reverse())
+      if (nested) stack.push(...nested.sort(byActivityDesc).reverse().map(item => ({ item, depth: depth + 1 })))
     }
   }
   roots.forEach(addTree)
@@ -203,14 +237,20 @@ export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMP
   const list = [...groups.values()]
   for (const group of list) {
     sortGroupItems(group.items, order.sessions?.[group.key])
-    group.items = group.items.flatMap((root) => [
-      root, ...subtrees.get(root.id)!.map((item) => ({ ...item, child: true })),
-    ])
+    if (opts.frozen) freezeOrder(group.items, opts.frozen.sessions[group.key] ?? [], item => item.id)
+    group.items = group.items.flatMap(root => [root, ...subtrees.get(root.id)!])
+    const branches = treeBranches(group.items)
+    group.items.forEach((item, index) => { item.branches = branches[index]! })
   }
   if (opts.includeEmptyTemp && !groups.has(TEMP_WORKSPACE_KEY)) {
     list.push({ key: TEMP_WORKSPACE_KEY, title: TEMP_WORKSPACE_TITLE, items: [], latest: 0, parts: ['tmp'] })
   }
   sortGroups(list, order.workspaces)
+  if (opts.frozen) {
+    const temp = list.at(-1)?.key === TEMP_WORKSPACE_KEY ? list.pop() : undefined
+    freezeOrder(list, opts.frozen.workspaces, group => group.key)
+    if (temp) list.push(temp)
+  }
   return list
 }
 

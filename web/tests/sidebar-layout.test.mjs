@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { visibleStatus } from '../src/attention.ts'
 import {
-  aggregateSidebarStatus, clampSidebarWidth, commitSidebarDrag, parseSidebarLayout,
+  harnessIcon, workspaceColor, toggleWorkspaces, aggregateSidebarStatus, clampSidebarWidth, commitSidebarDrag, parseSidebarLayout,
   previewSidebarDrag, serializeSidebarLayout, sessionMonogram,
 } from '../src/sidebar-layout.ts'
 
@@ -60,4 +60,29 @@ test('workspace attention uses visible row states and ignores read completions',
   assert.equal(aggregateSidebarStatus([done, rowStatus('working')]), 'working')
   assert.equal(aggregateSidebarStatus([rowStatus('working'), rowStatus('blocked'), done]), 'blocked')
   assert.equal(aggregateSidebarStatus([rowStatus('blocked'), rowStatus('error'), done]), 'error')
+})
+
+test('harness aliases and shell commands map to the intended icons', () => {
+  for (const [icon, commands] of Object.entries({
+    agy: ['Agy', 'Antigravity'], codex: ['CODEX'], claude: ['Claude', 'claude-code'],
+    pi: ['pi', 'OMP'], shell: ['zsh', 'bash', 'sh', 'fish', 'dash', 'ash'], term: [undefined, 'something'],
+  })) for (const cmd of commands) assert.equal(harnessIcon(cmd), icon)
+})
+
+test('workspace colors use stable keys and reserve red for temporary sessions', () => {
+  assert.equal(workspaceColor('/tmp'), '#dc2626')
+  const colors = ['/a', '/b', '/c'].map(workspaceColor)
+  assert.deepEqual(['/c', '/b', '/a'].map(workspaceColor).reverse(), colors)
+  assert.ok(new Set(colors).size > 1 && !colors.includes('#dc2626'))
+})
+
+test('bulk collapse toggles only visible workspaces, including the home key', () => {
+  const keys = ['', '/tmp', '/project']
+  const mixed = new Set(['', '/unloaded'])
+  const closed = toggleWorkspaces(keys, mixed)
+  assert.equal(closed.collapse, true)
+  assert.deepEqual(closed.next, new Set([...keys, '/unloaded']))
+  const open = toggleWorkspaces(keys, closed.next)
+  assert.equal(open.collapse, false)
+  assert.deepEqual(open.next, new Set(['/unloaded']))
 })

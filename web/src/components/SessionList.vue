@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, toRaw, useId, useTemplateRef, watch } from 'vue'
-import { formatRelativeTime, groupSessions, parseValidTime, workspaceSessionIds, undeliveredTask, type CreatedSession, TEMP_WORKSPACE_KEY, workspaceKey, type SessionItem, type SessionOrder, type WorkspaceGroup, type useSessions } from '../sessions'
+import { formatCompactTime, formatRelativeTime, groupSessions, parseValidTime, workspaceSessionIds, undeliveredTask, type CreatedSession, TEMP_WORKSPACE_KEY, workspaceKey, type SessionItem, type SessionOrder, type WorkspaceGroup, type useSessions } from '../sessions'
 import { visibleStatus } from '../attention'
-import { aggregateSidebarStatus, sessionMonogram } from '../sidebar-layout'
+import { aggregateSidebarStatus, toggleWorkspaces, workspaceColor } from '../sidebar-layout'
 import { resolvedTheme, toggleTheme } from '../theme'
+import HarnessIcon from './HarnessIcon.vue'
 import AppIcon from './AppIcon.vue'
 import SessionStatus, { statusLabel } from './SessionStatus.vue'
 
@@ -20,22 +21,11 @@ const closingWorkspaces = ref(new Set<string>())
 const closeError = ref('')
 const createError = ref('')
 const creating = ref(new Set<string>())
-const sortedWorkspaces = computed(() => groupSessions(sessions.value, order.value, {
-  includeEmptyTemp: true, includeEmptyWorkspaces: true, openWorkspaces: openWorkspaces.value,
+const dragOrder = shallowRef<SessionOrder>()
+const workspaces = computed(() => groupSessions(sessions.value, order.value, {
+  includeEmptyTemp: true, includeEmptyWorkspaces: true, openWorkspaces: openWorkspaces.value, frozen: dragOrder.value,
 }))
 const railWorkspaces = computed(() => groupSessions(sessions.value, order.value, { openWorkspaces: openWorkspaces.value }))
-const dragOrder = shallowRef<SessionOrder>()
-const workspaces = computed(() => {
-  const groups = sortedWorkspaces.value
-  const frozen = dragOrder.value
-  if (!frozen) return groups
-  const ordinary = keepDragOrder(groups.filter((group) => group.key !== TEMP_WORKSPACE_KEY), frozen.workspaces, (group) => group.key)
-  const temp = groups.find((group) => group.key === TEMP_WORKSPACE_KEY)
-  if (temp) ordinary.push(temp)
-  return ordinary.map((group) => ({
-    ...group, items: keepDragOrder(group.items, frozen.sessions[group.key] ?? [], (item) => item.id),
-  }))
-})
 const sidebar = useTemplateRef<HTMLElement>('sidebar')
 const createButton = useTemplateRef<HTMLButtonElement>('createButton')
 const expandSidebar = useTemplateRef<HTMLButtonElement>('expandSidebar')
@@ -71,7 +61,7 @@ async function toggleSidebar() {
 
 function railSessionStatus(session: SessionItem) {
   if (session.status && rowStatus(session)) return statusLabel(session.status)
-  return session.attached ? '使用中' : '空闲'
+  return !session.status && session.attached ? '使用中' : '空闲'
 }
 
 function openRailSession(session: SessionItem) {
@@ -115,19 +105,6 @@ let dragCleanup: (() => void) | null = null
 let dragClickPointer: number | undefined
 const fineHoverPointer = window.matchMedia('(hover: hover) and (pointer: fine)')
 const coarsePointer = matchMedia('(pointer: coarse)')
-
-function keepDragOrder<T>(items: T[], keys: string[], keyFor: (item: T) => string): T[] {
-  const remaining = new Map(items.map((item) => [keyFor(item), item]))
-  const sorted: T[] = []
-  for (const key of keys) {
-    const item = remaining.get(key)
-    if (item !== undefined) {
-      sorted.push(item)
-      remaining.delete(key)
-    }
-  }
-  return sorted.concat([...remaining.values()])
-}
 
 function clearDragClick(e: PointerEvent) {
   if (e.isTrusted) dragClickPointer = undefined
@@ -175,10 +152,10 @@ function startDrag(e: PointerEvent, target: { kind: 'session'; groupKey: string;
     if (!visual.active) {
       if (Math.abs(ev.clientY - e.clientY) < 6) return
       visual.active = true
-      const groups = sortedWorkspaces.value
+      const groups = workspaces.value
       dragOrder.value = {
         workspaces: groups.map((group) => group.key),
-        sessions: Object.fromEntries(groups.map((group) => [group.key, group.items.map((item) => item.id)])),
+        sessions: Object.fromEntries(groups.map((group) => [group.key, group.items.filter(item => !item.child).map(item => item.id)])),
       }
       dragClickPointer = e.pointerId
       row.setPointerCapture(e.pointerId)
@@ -332,12 +309,17 @@ watch(collapsed, () => {
   } catch { /* The current page still keeps its collapse state. */ }
 }, { deep: true })
 
-watch(openWorkspaces, () => {
-  const keys = new Set(workspaces.value.map((group) => group.key))
-  for (const key of collapsed.value) {
-    if (!keys.has(key)) setCollapsed(key, false)
-  }
-})
+const bulk = computed(() => toggleWorkspaces(workspaces.value.map(group => group.key), collapsed.value))
+const bulkLabel = computed(() => bulk.value.collapse ? '收起全部工作区' : '展开全部工作区')
+
+function toggleAll() {
+  if (bulk.value.collapse) closeActionMenu()
+  collapsed.value = bulk.value.next
+}
+
+function groupStatus(group: WorkspaceGroup) {
+  return aggregateSidebarStatus(group.items.map(item => visibleStatus(item.status, unread.value.has(item.id))))
+}
 
 const activeWorkspace = computed(() => workspaces.value.find((group) => group.items.some((item) => item.id === props.activeId)))
 watch([() => props.activeId, () => activeWorkspace.value?.key], ([id, key]) => {
@@ -1110,30 +1092,28 @@ function fmtTime(iso: string) {
             <button v-if="collapsed.has(group.key)" type="button" class="rail-folder"
               :aria-label="`${group.title}，${group.items.length} 个会话`"
               :aria-describedby="tip?.kind === 'workspace' && tip.group.key === group.key ? railTipId : undefined"
-              :data-session-status="aggregateSidebarStatus(group.items.map(rowStatus))"
+              :data-session-status="groupStatus(group)"
               @pointerenter="showTip($event, { kind: 'workspace', group })" @pointerleave="scheduleHideTip"
               @focus="showTip($event, { kind: 'workspace', group })" @blur="scheduleHideTip"
               @click="openRailWorkspace($event, group)">
-              <AppIcon name="folder" :size="18" />
+              <span class="ws-swatch" :style="{ background: workspaceColor(group.key) }"></span>
               <span class="rail-count" aria-hidden="true">{{ group.items.length }}</span>
               <span class="rail-indicator rail-group-status" aria-hidden="true"></span>
             </button>
             <template v-else>
-              <button v-for="s in group.items" :key="s.id" type="button" class="rail-session command-badge"
+              <button v-for="s in group.items" :key="s.id" type="button" class="rail-session"
                 :aria-label="`${s.name}，${railSessionStatus(s)}`"
                 :aria-describedby="tip?.kind === 'session' && tip.session.id === s.id ? railTipId : undefined"
                 :aria-current="activeId === s.id ? 'true' : undefined" :disabled="sessionClosing(s.id, group.key)"
-                :data-session-id="s.id" :data-child="s.child" :data-unread="unread.has(s.id) || undefined" :data-command="s.harness || s.cmd" :data-session-status="rowStatus(s)"
+                :data-session-id="s.id" :data-child="s.child" :data-unread="unread.has(s.id) || undefined" :data-session-status="rowStatus(s)"
                 @pointerenter="showTip($event, { kind: 'session', group, session: s })" @pointerleave="scheduleHideTip"
                 @focus="showTip($event, { kind: 'session', group, session: s })" @blur="scheduleHideTip"
                 @click="openRailSession(s)">
-                <span v-if="completions.has(s.id)" :key="completions.get(s.id)" class="row-effect completion-sweep" aria-hidden="true"></span>
-                <span v-else-if="s.status?.state === 'working' || s.status?.state === 'blocked'" class="row-effect" aria-hidden="true"></span>
-                <span v-if="s.child" aria-hidden="true" class="rail-child">↳</span>
-                <span class="rail-monogram" aria-hidden="true">{{ sessionMonogram(s.name) }}</span>
-                <SessionStatus v-if="s.status && rowStatus(s)" class="rail-indicator" :status="s.status"
+                <span v-if="s.child" aria-hidden="true" class="rail-child"></span>
+                <HarnessIcon :command="s.harness || s.cmd" />
+                <SessionStatus v-if="rowStatus(s) || (!s.status && s.attached)" class="rail-indicator" ring
+                  :status="s.status" :attached="s.attached" :unread="unread.has(s.id)"
                   :new-completion="completions.get(s.id)" aria-hidden="true" />
-                <span v-else-if="s.attached" class="rail-indicator rail-attached" aria-hidden="true"></span>
               </button>
             </template>
           </section>
@@ -1149,28 +1129,31 @@ function fmtTime(iso: string) {
       </footer>
     </template>
 
-    <header v-else class="flex min-h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--limpet-line)] px-3 py-0.5">
-      <h1 class="flex shrink-0 items-center gap-1.5 text-[length:var(--limpet-size-title)] font-semibold tracking-tight">
-        <AppIcon name="terminal" :size="18" class="text-[var(--limpet-accent)]" /> Limpet
-      </h1>
-      <button ref="collapseSidebar" type="button" class="icon-btn sidebar-collapse hidden motion-safe:transition-opacity lg:inline-flex"
-        aria-label="收起侧边栏" title="收起侧边栏" @click="toggleSidebar">
-        <AppIcon name="panelClose" />
-      </button>
+    <header v-else class="sidebar-header">
+      <h1>Limpet</h1>
+      <span class="session-count">· {{ sessions.length }}</span>
+      <div class="header-actions">
+        <button v-if="!authExpired && workspaces.length" type="button" class="icon-btn"
+          :aria-label="bulkLabel" :title="bulkLabel" @click="toggleAll">
+          <AppIcon :name="bulk.collapse ? 'collapseAll' : 'expandAll'" :size="14" />
+        </button>
+        <button v-if="!authExpired" ref="createButton" type="button" aria-label="新建会话"
+          class="sidebar-create" @click="openCreate()">
+          <AppIcon name="add" :size="12" /> 新建
+        </button>
+        <button ref="collapseSidebar" type="button" class="icon-btn hidden lg:inline-flex"
+          aria-label="收起侧边栏" title="收起侧边栏" @click="toggleSidebar">
+          <AppIcon name="panelClose" :size="14" />
+        </button>
+      </div>
     </header>
-
-    <button v-if="!isRail && !authExpired" ref="createButton" type="button"
-      class="sidebar-create btn-surface mx-3 mt-2.5 mb-1 flex shrink-0 whitespace-nowrap"
-      @click="openCreate()">
-      <AppIcon name="add" /> 新建会话
-    </button>
 
     <div v-if="!isRail && authExpired" class="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3">
       <p role="alert" class="text-sm text-[var(--limpet-danger)]">登录已失效</p>
       <button class="control text-sm" @click="reloadPage">刷新页面</button>
     </div>
 
-    <div v-else-if="!isRail" class="session-groups min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-3 py-2" @scroll.passive="closeActionMenu()">
+    <div v-else-if="!isRail" class="session-groups min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-2" @scroll.passive="closeActionMenu()">
       <p v-if="createError" role="alert" class="wrap-anywhere p-2 text-sm text-[var(--limpet-danger)]">{{ createError }}</p>
       <p v-if="closeError" role="alert" class="wrap-anywhere p-2 text-sm text-[var(--limpet-danger)]">{{ closeError }}</p>
       <p v-if="loadError" role="alert" class="p-2 text-sm text-[var(--limpet-danger)]">
@@ -1199,20 +1182,19 @@ function fmtTime(iso: string) {
         }">
         <div class="workspace-heading relative flex min-w-0 items-center"
           @pointerdown="group.key !== TEMP_WORKSPACE_KEY && startDrag($event, { kind: 'workspace', key: group.key })">
-          <span v-if="group.key !== TEMP_WORKSPACE_KEY" class="drag-handle" aria-hidden="true">
-            <AppIcon name="grip" :size="14" />
-          </span>
           <h2 class="min-w-0 flex-1">
-            <button type="button" class="workspace-toggle flex w-full min-w-0 items-center gap-1.5 text-left font-medium"
+            <button type="button" class="workspace-toggle flex w-full min-w-0 items-center text-left"
               :aria-expanded="!collapsed.has(group.key)" :aria-controls="workspaceListId + '-' + index"
               @click="setCollapsed(group.key, !collapsed.has(group.key))">
-              <AppIcon :name="collapsed.has(group.key) ? 'folder' : 'folderOpen'" :size="14" class="workspace-folder shrink-0 text-[var(--limpet-subtle)]" />
+              <AppIcon :name="collapsed.has(group.key) ? 'right' : 'down'" :size="12" class="shrink-0 text-[var(--limpet-subtle)]" />
+              <span class="ws-swatch" :style="{ background: workspaceColor(group.key) }"></span>
               <bdi class="min-w-0 flex-1 truncate" dir="ltr" :title="group.key || '~'">{{ group.title }}</bdi>
-              <span v-if="collapsed.has(group.key)" class="workspace-count shrink-0 tabular-nums text-[var(--limpet-subtle)]"
+              <span v-if="collapsed.has(group.key)" class="workspace-dot" :data-session-status="groupStatus(group)" aria-hidden="true"></span>
+              <span class="workspace-count shrink-0 tabular-nums text-[var(--limpet-subtle)]"
                 aria-hidden="true">{{ group.items.length }}</span>
             </button>
           </h2>
-          <div class="workspace-actions flex shrink-0 items-center">
+          <div class="workspace-actions flex shrink-0 items-center self-stretch">
             <button type="button" class="icon-btn-inline row-action-trigger workspace-menu-trigger"
               :aria-label="`在此工作区新建：${group.title}`" :popovertarget="actionMenuId"
               :aria-expanded="menuTarget?.groupKey === group.key && menuTarget.kind === 'workspace-create'"
@@ -1221,6 +1203,9 @@ function fmtTime(iso: string) {
               <AppIcon v-if="creating.has(group.key)" name="activity" :size="14" class="motion-safe:animate-spin" />
               <AppIcon v-else name="add" :size="14" />
             </button>
+            <span v-if="group.key !== TEMP_WORKSPACE_KEY" class="drag-handle" aria-hidden="true">
+              <AppIcon name="grip" :size="14" />
+            </span>
             <button v-if="group.key !== TEMP_WORKSPACE_KEY || hasTempSessions" type="button"
               class="icon-btn-inline row-action-trigger workspace-actions-trigger"
               :aria-label="`工作区操作：${group.title}`" :popovertarget="actionMenuId"
@@ -1231,9 +1216,9 @@ function fmtTime(iso: string) {
             </button>
           </div>
         </div>
-        <ul v-show="!collapsed.has(group.key)" :id="workspaceListId + '-' + index" class="workspace-items grid min-w-0 gap-0.5 pl-2">
+        <ul v-show="!collapsed.has(group.key)" :id="workspaceListId + '-' + index" class="workspace-items min-w-0">
           <li v-for="(s, si) in group.items" :key="s.id" :data-session-id="s.id" :data-child="s.child" :data-unread="unread.has(s.id) || undefined"
-            class="session-row flex min-w-0 items-start rounded-md"
+            class="session-row flex min-w-0" :data-depth="s.depth"
             :data-session-status="rowStatus(s)"
             @pointerdown="!s.child && startDrag($event, { kind: 'session', groupKey: group.key, id: s.id })"
             @contextmenu="openSessionContextMenu($event, group.key, s.id)"
@@ -1243,36 +1228,26 @@ function fmtTime(iso: string) {
               'drag-target-before': sessionBefore(group.key, si),
               'drag-target-after': sessionAfter(group.key, group.items.length, si),
             }">
-            <span v-if="completions.has(s.id)" :key="completions.get(s.id)"
-              class="row-effect completion-sweep" aria-hidden="true"></span>
-            <span v-else-if="s.status?.state === 'working' || s.status?.state === 'blocked'"
-              class="row-effect" aria-hidden="true"></span>
-            <span v-if="!s.child" class="drag-handle" :data-disabled="sessionClosing(s.id, group.key) || undefined" aria-hidden="true">
-              <AppIcon name="grip" :size="14" />
-            </span>
             <!-- Keep right-clicks inside the native light-dismiss boundary while using the same menu. -->
             <button
-              class="session-entry grid min-w-0 flex-1 gap-0.5 rounded-md px-1.5 py-1 text-left disabled:opacity-50"
+              class="session-entry tree-entry min-w-0 flex-1 text-left disabled:opacity-50"
               :aria-current="activeId === s.id ? 'true' : undefined"
               :disabled="sessionClosing(s.id, group.key)"
               :popovertarget="menuTarget ? actionMenuId : undefined"
               @click.prevent="closeActionMenu(false); emit('open', s.id, s.name)"
             >
-              <span class="session-summary flex min-w-0 items-center gap-2">
-                <span v-if="s.child" aria-hidden="true" class="child-marker">↳</span>
-                <span class="session-connection size-1.5 shrink-0 rounded-full"
-                  :data-attached="s.attached || undefined"
-                  :title="rowStatus(s) ? undefined : s.attached ? '使用中' : '空闲'"></span>
-                <span :title="s.name" class="session-name min-w-0 flex-1 truncate font-medium">{{ s.name }}</span>
-                <SessionStatus v-if="s.status && rowStatus(s)" :status="s.status" :new-completion="completions.get(s.id)" />
-              </span>
-              <span class="session-meta flex min-w-0 items-center gap-1.5 pl-3.5">
-                <span v-if="s.harness || s.cmd" :data-command="s.harness || s.cmd" class="command-badge min-w-0 max-w-[6rem] truncate font-medium [font-family:var(--limpet-mono)]">{{ s.harness || s.cmd }}</span>
-                <time v-if="parseValidTime(s.lastActive) !== undefined" :datetime="s.lastActive" class="session-activity shrink-0"
-                  :title="`最近活动：${new Date(s.lastActive!).toLocaleString()}`">{{ formatRelativeTime(s.lastActive!, nowMs) }}</time>
-                <time v-else :datetime="s.created" class="shrink-0">{{ fmtTime(s.created) }}</time>
-              </span>
+              <span v-for="(branch, level) in s.branches" :key="level" class="tree-line" :data-branch="branch"
+                :class="{ 'tree-start': !si || level > group.items[si - 1]!.depth }" aria-hidden="true"></span>
+              <HarnessIcon :command="s.harness || s.cmd" />
+              <span :title="s.name" class="session-name">{{ s.name }}</span>
+              <time v-if="!s.child || rowStatus(s) || (!s.status && s.attached)" :datetime="s.lastActive || s.created"
+                :title="`最近活动：${new Date(s.lastActive || s.created).toLocaleString()}`">{{ formatCompactTime(s.lastActive || s.created, nowMs) }}</time>
+              <SessionStatus ring :status="s.status" :attached="s.attached" :unread="unread.has(s.id)" :new-completion="completions.get(s.id)" />
             </button>
+            <span v-if="!s.child" class="drag-handle" :data-disabled="sessionClosing(s.id, group.key) || undefined" aria-hidden="true">
+              <AppIcon name="grip" :size="14" />
+            </span>
+            <span v-else class="drag-placeholder" aria-hidden="true"></span>
             <button type="button" class="icon-btn-inline row-action-trigger session-menu-trigger"
               :aria-label="`会话操作：${s.name}`" :aria-expanded="menuTarget?.kind === 'session' && menuTarget.sessionId === s.id"
               :popovertarget="actionMenuId" :disabled="sessionClosing(s.id, group.key)" @click="toggleSessionMenu($event, group.key, s.id)">
@@ -1561,8 +1536,8 @@ function fmtTime(iso: string) {
           <SessionStatus v-if="liveTipSession.status && rowStatus(liveTipSession)" :status="liveTipSession.status" :compact="true" />
           <span v-else>{{ railSessionStatus(liveTipSession) }}</span>
           <bdi>{{ tip.group.title }}</bdi>
-          <span v-if="liveTipSession.harness || liveTipSession.cmd" :data-command="liveTipSession.harness || liveTipSession.cmd"
-            class="command-badge [font-family:var(--limpet-mono)]">{{ liveTipSession.harness || liveTipSession.cmd }}</span>
+          <span v-if="liveTipSession.harness || liveTipSession.cmd"
+            class="[font-family:var(--limpet-mono)]">{{ liveTipSession.harness || liveTipSession.cmd }}</span>
           <time v-if="parseValidTime(liveTipSession.lastActive) !== undefined" :datetime="liveTipSession.lastActive"
             :title="`最近活动：${new Date(liveTipSession.lastActive!).toLocaleString()}`">{{ formatRelativeTime(liveTipSession.lastActive!, nowMs) }}</time>
           <time v-else :datetime="liveTipSession.created">{{ fmtTime(liveTipSession.created) }}</time>
@@ -1594,11 +1569,32 @@ function fmtTime(iso: string) {
 
 .session-list[data-sidebar-mode="rail"] { padding-inline: var(--limpet-safe-left) 0; }
 
-@media (hover: hover) and (pointer: fine) {
-  .sidebar-collapse { opacity: 0; }
-  .session-list:hover .sidebar-collapse,
-  .sidebar-collapse:is(:focus, :focus-visible) { opacity: 1; }
+.sidebar-header {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  padding: 9px 10px 8px 12px;
+  border-bottom: 1px solid var(--limpet-line);
 }
+.sidebar-header h1 { font-size: 14px; font-weight: 600; }
+.session-count { font-size: 11.5px; color: var(--limpet-muted); white-space: nowrap; }
+.header-actions { display: flex; gap: 4px; align-items: center; margin-left: auto; }
+.header-actions .icon-btn { min-inline-size: 24px; min-block-size: 24px; padding: 0; }
+.sidebar-create {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--tree-selection);
+  white-space: nowrap;
+}
+.sidebar-create:hover { background: var(--limpet-pressed); }
+
 .rail-tools {
   display: grid;
   flex-shrink: 0;
@@ -1627,40 +1623,32 @@ function fmtTime(iso: string) {
 
 .rail-folder { background: var(--limpet-control); }
 .rail-folder:hover { background: var(--limpet-pressed); }
-.rail-session { isolation: isolate; }
-.rail-child { position: absolute; inset: 1px auto auto 2px; font-size: 10px; }
-.rail-session[data-child] .rail-monogram { margin-inline-start: 4px; }
-.rail-session[data-unread]::after {
+.rail-session { background: var(--limpet-elevated); }
+.rail-session .harness-icon { width: 18px; height: 18px; }
+.rail-child {
   position: absolute;
-  inset: auto 3px 3px auto;
-  content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--limpet-danger);
+  inset: 0 auto auto -3px;
+  width: 8px;
+  height: 50%;
+  border: solid var(--limpet-tree);
+  border-width: 0 0 1.5px 1.5px;
+  border-bottom-left-radius: 6px;
 }
-.session-row[data-child] .session-entry { padding-inline-start: 12px; }
-.session-row[data-child] .session-summary { gap: 4px; }
-.session-row[data-unread] .session-connection { background: var(--limpet-danger); }
-@media (pointer: coarse) {
-  .session-row[data-child] .session-entry { padding-inline-start: 48px; }
-}
+.rail-session[data-child] { width: 34px; height: 34px; margin-right: 7px; }
 .rail-session:disabled { opacity: 0.5; }
-
-.rail-monogram {
-  font: 600 0.8125rem/1 var(--limpet-mono);
-}
 .rail-indicator, .rail-count { position: absolute; }
-.rail-indicator { inset: 3px 3px auto auto; }
-.rail-indicator :deep(.session-status-text) { display: none; }
-.rail-indicator :deep(svg) { width: 10px; height: 10px; }
-.rail-attached, .rail-group-status {
+.rail-indicator { inset: 1px 1px auto auto; transform: scale(.75); transform-origin: top right; }
+.rail-group-status, .workspace-dot {
+  flex: none;
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--limpet-status-color, var(--limpet-accent));
+  background: var(--limpet-warn);
 }
-.rail-folder:not([data-session-status]) .rail-group-status { display: none; }
+.rail-group-status { inset: 4px 4px auto auto; transform: none; }
+.rail-folder:not([data-session-status]) .rail-group-status, .workspace-dot:not([data-session-status]) { display: none; }
+.rail-folder[data-session-status="error"] .rail-group-status, .workspace-dot[data-session-status="error"] { background: var(--limpet-danger); }
+.rail-folder[data-session-status="done"] .rail-group-status, .workspace-dot[data-session-status="done"] { background: var(--limpet-accent); }
 .rail-count {
   inset: auto 2px 2px auto;
   min-width: 12px;
@@ -1675,178 +1663,65 @@ function fmtTime(iso: string) {
   font-variant-numeric: tabular-nums;
 }
 
-.session-row {
-  position: relative;
-  isolation: isolate;
-  --row-tint: transparent;
-  background: var(--row-tint);
-}
-
-.session-row[data-session-status]:not([data-session-status="done"]) {
-  --row-tint: color-mix(in srgb, var(--limpet-status-color) 6.5%, transparent);
-}
-
-.session-row.session-row-active { background: var(--limpet-control); }
-.session-row:not(.session-row-active):is(:hover, :has(.session-menu-trigger[aria-expanded="true"])) {
-  background-image: linear-gradient(var(--limpet-hover-soft), var(--limpet-hover-soft));
-}
-
-.session-row:is(.session-row-active, [data-session-status]:not([data-session-status="done"]))::before {
-  position: absolute;
-  inset: 0 auto 0 0;
-  z-index: 1;
-  width: 2.5px;
-  border-radius: 6px 0 0 6px;
-  background-color: var(--limpet-status-color, var(--limpet-accent));
+.session-row { position: relative; isolation: isolate; height: 30px; align-items: center; }
+.session-row[data-child] { height: 28px; }
+.session-row::before {
   content: "";
-  pointer-events: none;
-}
-
-.session-row.session-row-active::before {
-  inset-block: 6px;
-  width: 3px;
-  border-radius: 999px;
-}
-
-.session-summary { min-height: 22px; }
-.session-name { font-size: var(--limpet-size-content); color: var(--limpet-text-secondary); }
-.session-row:hover .session-name, .session-row-active .session-name { color: var(--limpet-text); }
-.session-row-active .session-name { font-weight: 600; }
-.session-connection { background: var(--limpet-muted); }
-.session-connection[data-attached] { background: color-mix(in srgb, var(--limpet-accent) 65%, var(--limpet-muted)); }
-.session-meta { font-size: var(--limpet-size-meta); color: var(--limpet-subtle); }
-.session-meta time { font-variant-numeric: tabular-nums; }
-.session-row-active .session-meta { color: var(--limpet-muted); }
-.session-menu-trigger { margin: 4px 6px 0 0; }
-
-.row-effect {
   position: absolute;
-  inset: 0 0 0 3px;
+  inset: 1px 0;
   z-index: -1;
-  overflow: hidden;
-  border-radius: inherit;
-  pointer-events: none;
+  border-radius: 7px;
 }
-@media (prefers-reduced-motion: no-preference) {
-  .row-effect::before {
-    position: absolute;
-    inset: 0;
-    content: '';
-    opacity: 0;
-  }
-  :is([data-session-status="working"] .row-effect, .completion-sweep)::before {
-    background: linear-gradient(105deg, transparent 20%,
-      color-mix(in srgb, var(--limpet-status-color) 35%, transparent) 50%, transparent 80%);
-  }
-  [data-session-status="working"] .row-effect::before { animation: row-sweep 2.8s ease-out infinite; }
-  .completion-sweep::before { animation: row-sweep 1.2s ease-out both; }
-  [data-session-status="blocked"] .row-effect::before {
-    background: color-mix(in srgb, var(--limpet-status-color) 16%, transparent);
-    animation: row-breathe 2.4s ease-in-out infinite;
-  }
-}
-@keyframes row-sweep {
-  0% { opacity: 0; translate: -90% 0; }
-  18% { opacity: 1; }
-  85% { opacity: 0.8; }
-  100% { opacity: 0; translate: 90% 0; }
-}
-@keyframes row-breathe { 50% { opacity: 1; } }
-.workspace-heading {
-  min-height: 28px;
-  margin-bottom: 2px;
-  padding-inline: 6px;
-  border-radius: 6px;
-  transition: background-color 120ms ease;
-}
-
-.workspace-heading:is(:hover, :has(.workspace-actions > button[aria-expanded="true"])) {
-  background: var(--limpet-hover-soft);
-}
-
-.workspace-heading:has(.workspace-toggle:active) { background: var(--limpet-hover); }
-.workspace-group + .workspace-group { margin-top: 14px; }
-
-.workspace-group + .workspace-group-temporary {
-  padding-top: 8px;
-  border-top: 1px solid var(--limpet-divider);
-}
-
-.workspace-toggle {
-  min-height: 28px;
-  border-radius: 6px;
-  color: var(--limpet-muted);
-  font-size: var(--limpet-size-ui);
-}
-
-.workspace-heading:hover .workspace-toggle { color: var(--limpet-text-secondary); }
-.workspace-heading:hover .workspace-folder { color: var(--limpet-muted); }
-.workspace-count { font-size: var(--limpet-size-meta); }
-.drag-handle { display: none; touch-action: none; color: var(--limpet-muted); }
+.session-row:is(:hover, :has(.session-menu-trigger[aria-expanded="true"]))::before { background: var(--limpet-hover); }
+.session-row.session-row-active::before { background: var(--tree-selection); }
+.session-entry { height: 100%; padding-inline: calc(28px - var(--indent) / 2) 6px; }
+.session-entry time { font-size: 11px; color: var(--limpet-subtle); font-variant-numeric: tabular-nums; }
+.workspace-heading { padding-inline: 6px; border-radius: 7px; }
+.workspace-heading:is(:hover, :has(.workspace-actions > button[aria-expanded="true"])) { background: var(--limpet-hover); }
+.workspace-group + .workspace-group { margin-top: 10px; }
+.workspace-toggle { min-height: 28px; gap: 5px; font-size: 13px; font-weight: 600; }
+.workspace-count { font-size: 11px; font-weight: 400; padding-right: 2px; }
+.drag-handle, .drag-placeholder { display: none; }
+.drag-handle { touch-action: none; color: var(--limpet-muted); }
 .drag-handle[data-disabled] { opacity: 0.5; }
 
-@media (width >= 64rem) {
-  @container sidebar (width <= 244px) {
-    .session-meta time {
-      min-inline-size: 0;
-      flex-shrink: 1;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .session-meta .session-activity {
-      max-inline-size: 100%;
-      flex-shrink: 0;
-    }
-  }
+@container sidebar (width <= 236px) {
+  .sidebar-header { padding-inline: 10px 8px; }
+  .session-count, .session-row[data-child] time { display: none; }
+  .workspace-heading { padding-inline: 4px; }
+  .session-entry { --indent: 16px; --tree-gap: 5px; padding-inline: 18px 5px; }
 }
 
 @media (pointer: coarse) {
-  .workspace-heading, .workspace-toggle { min-height: 38px; }
-
-  .drag-handle {
+  .header-actions .icon-btn { min-inline-size: 32px; min-block-size: 32px; }
+  .sidebar-create { height: 28px; padding-inline: 10px; }
+  .workspace-toggle { min-height: 38px; }
+  .workspace-count { display: none; }
+  .session-row { height: 40px; }
+  .session-row[data-child] { height: 38px; }
+  .drag-handle, .drag-placeholder {
     display: grid;
-    flex: 0 0 36px;
+    min-inline-size: 32px;
     align-self: stretch;
     place-items: center;
   }
-
-  .session-summary { min-height: 36px; }
-
-  @media (width >= 64rem) {
-    @container sidebar (width <= 244px) {
-      .workspace-heading > .drag-handle { flex-basis: 28px; }
-      .workspace-actions > .icon-btn-inline { min-inline-size: 32px; min-block-size: 32px; }
-
-      .session-summary :deep(.session-status-label) {
-        position: absolute;
-        width: 1px;
-        height: 1px;
-        overflow: hidden;
-        clip-path: inset(50%);
-      }
-
-      .session-connection { background: var(--limpet-status-color, var(--limpet-muted)); }
-      .session-connection[data-attached] { background: var(--limpet-status-color, var(--limpet-accent)); }
-    }
-  }
+  .session-entry { padding-right: 0; }
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .workspace-actions { position: absolute; inset-inline-end: 6px; gap: 2px; opacity: 0; pointer-events: none; }
-  .session-menu-trigger { position: absolute; inset: 4px 6px auto auto; margin: 0; opacity: 0; pointer-events: none; }
-
+@media (pointer: fine) {
+  .workspace-actions, .session-menu-trigger { position: absolute; right: 3px; opacity: 0; pointer-events: none; }
   .workspace-heading:is(:hover, :has(:focus-visible), :has(.workspace-actions > button:is([aria-expanded="true"], [aria-busy="true"]))) {
-    & > h2 { padding-inline-end: 26px; }
-    &:has(.workspace-actions-trigger) > h2 { padding-inline-end: 50px; }
+    & > h2 { padding-inline-end: 22px; }
+    &:has(.workspace-actions-trigger) > h2 { padding-inline-end: 44px; }
     & .workspace-count { display: none; }
     & .workspace-actions { opacity: 1; pointer-events: auto; }
   }
-
   .session-row:is(:hover, :has(:focus-visible), :has(.session-menu-trigger[aria-expanded="true"])) {
-    & .session-menu-trigger { opacity: 1; pointer-events: auto; }
-    & :deep(.session-status-label) { opacity: 0; pointer-events: none; }
-    & .session-summary:not(:has(.session-status-label)) { padding-inline-end: 28px; }
+    & .session-menu-trigger { opacity: 1; pointer-events: auto; background: var(--tree-selection); }
+    & .status-ring { opacity: 0; pointer-events: none; }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .session-menu-trigger, .status-ring { transition: opacity 120ms ease; }
   }
 }
 
@@ -1864,53 +1739,12 @@ function fmtTime(iso: string) {
 .order-restore {
   background: var(--limpet-hover-soft);
 }
-.command-badge {
-  --badge-color: #94a3b8;
-  --badge-tint: 10%;
-  border: none;
-  border-radius: 4px;
-  padding: 1px 5px;
-  background-color: color-mix(in srgb, var(--badge-color) var(--badge-tint), transparent);
-  color: #cbd5e1;
-}
-
-.command-badge:is([data-command="zsh"], [data-command="bash"], [data-command="sh"], [data-command="fish"]) {
-  --badge-color: #38bdf8;
-  color: #7dd3fc;
-}
-
-.command-badge[data-command="codex"] { --badge-color: #a78bfa; color: #c4b5fd; }
-.command-badge[data-command="agy"] { --badge-color: #fbbf24; color: #fcd34d; }
-
-:where(:root[data-theme="light"]) .command-badge {
-  --badge-color: #64748b;
-  --badge-tint: 9%;
-  color: #475569;
-}
-
-:where(:root[data-theme="light"]) .command-badge:is([data-command="zsh"], [data-command="bash"], [data-command="sh"], [data-command="fish"]) {
-  --badge-color: #0284c7;
-  color: #075985;
-}
-
-:where(:root[data-theme="light"]) .command-badge[data-command="codex"] { --badge-color: #7c3aed; color: #5b21b6; }
-:where(:root[data-theme="light"]) .command-badge[data-command="agy"] { --badge-color: #b45309; color: #78350f; }
-.session-row:is(:hover, .session-row-active) .command-badge { --badge-tint: 15%; }
-
 .rail-session[aria-current="true"] {
   background-color: var(--limpet-control);
   outline: 2px solid var(--limpet-accent);
   outline-offset: 1px;
 }
-.rail-session[data-session-status] {
-  --rail-status-tint: color-mix(in srgb, var(--limpet-status-color) 14%, transparent);
-  background-image: linear-gradient(var(--rail-status-tint), var(--rail-status-tint));
-  box-shadow: inset 3px 0 var(--limpet-status-color);
-}
-.rail-session:not(:disabled):is(:hover, :active) {
-  background-image: linear-gradient(var(--limpet-hover), var(--limpet-hover)),
-    linear-gradient(var(--rail-status-tint, transparent), var(--rail-status-tint, transparent));
-}
+.rail-session:not(:disabled):is(:hover, :active) { background: var(--limpet-hover); }
 .action-popover {
   position: fixed;
   inset: auto;

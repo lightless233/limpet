@@ -238,14 +238,15 @@ func (m *manager) relay(parent context.Context, ws *websocket.Conn, c *coreConn,
 				}
 				continue
 			}
+			isReport := isTerminalReportOnly(in.data)
 			kind := coreData
-			if a.AutomaticInput && isTerminalReportOnly(in.data) {
+			if a.AutomaticInput && isReport {
 				kind = coreAutomatic
 			}
 			if !send(kind, in.data) {
 				return
 			}
-			if kind == coreData {
+			if len(in.data) > 0 && !isReport {
 				m.activity(v.id)
 			}
 		case f, ok := <-frames:
@@ -275,9 +276,6 @@ func (m *manager) relay(parent context.Context, ws *websocket.Conn, c *coreConn,
 			case coreData:
 				if !write(websocket.MessageBinary, f.data) {
 					return
-				}
-				if live {
-					m.activity(v.id)
 				}
 				if err := c.credit(f); err != nil {
 					finish(false)

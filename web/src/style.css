@@ -857,13 +857,72 @@ dialog.session-dialog[open]::backdrop {
 
 .terminal-menu-row:enabled:hover { background: var(--limpet-hover); color: var(--limpet-text); }
 .terminal-menu-row:enabled:active { background: var(--limpet-pressed); }
-.child-marker { flex: none; color: var(--limpet-muted); line-height: 1; }
-.terminal-switch-item[data-child] { padding-inline-start: 16px; }
-.terminal-switch-item { font-size: 12.5px; }
-.terminal-switch-item[aria-current="true"] { background: var(--limpet-hover); color: var(--limpet-text); }
+.session-list, .terminal-switcher {
+  --indent: 18px;
+  --tree-gap: 6px;
+  --limpet-tree: light-dark(rgb(0 0 0 / 14%), rgb(255 255 255 / 15%));
+  --limpet-ring-track: light-dark(rgb(0 0 0 / 13%), rgb(255 255 255 / 16%));
+  --limpet-ring-idle: light-dark(rgb(0 0 0 / 32%), rgb(255 255 255 / 32%));
+  --tree-selection: light-dark(#dcd9d0, var(--limpet-control));
+  --limpet-warn: light-dark(#b45309, #f59e0b);
+}
+.ws-swatch { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+.tree-entry { display: flex; align-items: center; gap: 0; }
+.tree-line { position: relative; flex: 0 0 var(--indent); align-self: stretch; }
+.tree-line:not([data-branch="blank"])::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 calc(50% - .75px);
+  width: 1.5px;
+  background: var(--limpet-tree);
+}
+.tree-line[data-branch="tee"]::after {
+  content: "";
+  position: absolute;
+  left: calc(50% + .75px);
+  top: calc(50% - .75px);
+  width: calc(50% - 2px);
+  height: 1.5px;
+  background: var(--limpet-tree);
+}
+.tree-entry .tree-line[data-branch="elbow"]::before {
+  bottom: calc(50% - .75px);
+  width: calc(50% - .5px);
+  background: none;
+  border-left: 1.5px solid var(--limpet-tree);
+  border-bottom: 1.5px solid var(--limpet-tree);
+  border-bottom-left-radius: 6px;
+}
+.tree-entry .tree-start::before { top: 2px; }
+.tree-entry .harness-icon { width: 15px; height: 15px; margin-left: calc((var(--indent) - 15px) / 2); }
+[data-child] .tree-entry .harness-icon, .tree-entry[data-child] .harness-icon {
+  width: 14px; height: 14px; margin-left: calc((var(--indent) - 14px) / 2);
+}
+.tree-entry .session-name {
+  margin-inline: var(--tree-gap);
+  min-width: 0;
+  flex: 1;
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--limpet-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.25;
+}
+[data-child] .tree-entry .session-name, .tree-entry[data-child] .session-name { font-size: 12.5px; color: var(--limpet-muted); }
+.tree-entry .status-ring { margin-left: var(--tree-gap); }
+.tree-entry:is([aria-current], :hover) .session-name,
+[data-session-status="done"] .tree-entry .session-name,
+.tree-entry[data-session-status="done"] .session-name { color: var(--limpet-text); font-weight: 500; }
+.switch-heading { display: flex; align-items: center; gap: 6px; padding: 4px 6px; font-size: 13px; font-weight: 600; }
+.terminal-switch-item { padding-left: 2px; min-block-size: 35px; }
+.terminal-switch-item[aria-current="true"] { background: var(--tree-selection); color: var(--limpet-text); }
 
 @media (pointer: coarse) {
   .terminal-menu-row { min-block-size: 40px; }
+  .tree-entry .session-name { font-size: 13.5px; }
+  [data-child] .tree-entry .session-name, .tree-entry[data-child] .session-name { font-size: 13px; }
   .terminal-scrollback input, .terminal-scroll-apply { height: 36px; }
 }
 

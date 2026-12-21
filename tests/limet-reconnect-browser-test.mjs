@@ -19,7 +19,7 @@
 //   S11 屏幕常亮：终端工具切换、刷新持久化、standalone 默认值
 // 设置环境变量 SHOTS=<目录> 时保存截图（接入后的桌面与移动视口各一张）。
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync, rmSync, mkdirSync, mkdtempSync, writeFileSync, lstatSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, rmSync, mkdirSync, mkdtempSync, writeFileSync, symlinkSync, lstatSync } from 'node:fs'
 import { createServer, connect } from 'node:net'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -105,10 +105,10 @@ function startCore() {
   const session = 'lt' + process.pid
   const socket = join(root, 'herdr-core', session + '.sock')
   assert.ok(Buffer.byteLength(socket) <= 107 && socket !== '/run/user/' + process.getuid() + '/herdr-core/default.sock')
-  env = { ...process.env, HC_SESSION: session, XDG_RUNTIME_DIR: root, XDG_CONFIG_HOME: join(root, 'config'),
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('HC_')))
+  env = { ...cleanEnv, XDG_CACHE_HOME: join(root, 'cache'), HC_SESSION: session, XDG_RUNTIME_DIR: root, XDG_CONFIG_HOME: join(root, 'config'),
     XDG_DATA_HOME: join(root, 'data'), XDG_STATE_HOME: join(root, 'state'), ZDOTDIR: root,
     LIMPET_HERDR_SOCKET: socket, LIMPET_HOME }
-  for (const key of ['HC_TERMINAL_SOCKET', 'HC_TERMINAL_ID', 'HC_SCOPE', 'HC_SOCKET']) delete env[key]
   mkdirSync(dirname(LIMPET_HOME), { recursive: true })
   mkdirSync(LIMPET_HOME, { mode: 0o700 })
   homeCreated = true
@@ -354,6 +354,7 @@ try {
   } catch {
     browser = await chromium.launch({ env, headless: true, args: ['--no-sandbox'] })
   }
+  await sidebarScenarios(browser)
   const desktop = await (await browser.newContext({ viewport: { width: 1100, height: 700 } })).newPage()
   page = desktop
 
@@ -1562,10 +1563,14 @@ async function coreScenarios(browser) {
       const previous = row.previousElementSibling
       const parent = previous?.matches('[data-session-id]') ? previous : previous?.querySelector('[data-session-id]')
       const name = el.querySelector('.session-name')
-      const marker = el.querySelector('.child-marker')
+      const lines = [...el.querySelectorAll('.tree-line')]
       const rect = name.getBoundingClientRect()
       return {
-        parent: parent?.dataset.sessionId, child: el.dataset.child, marker: marker?.textContent,
+        parent: parent?.dataset.sessionId, child: el.dataset.child, depth: el.dataset.depth,
+        lines: lines.map(line => line.dataset.branch),
+        aligned: Math.abs(lines.at(-1).getBoundingClientRect().left + lines.at(-1).clientWidth / 2 -
+          (parent.querySelector('.harness-icon').getBoundingClientRect().left + parent.querySelector('.harness-icon').getBoundingClientRect().width / 2)) < 1,
+        clear: rect.right <= el.querySelector('.status-ring').getBoundingClientRect().left,
         indent: rect.left - parent?.querySelector('.session-name').getBoundingClientRect().left,
         text: name.textContent, width: rect.width,
         fits: [el, row, name, row.parentElement, document.documentElement].every(node => node.scrollWidth <= node.clientWidth),
@@ -1573,7 +1578,8 @@ async function coreScenarios(browser) {
       }
     })
     has(label + ' 子终端紧随父级、缩进且文字无截断或横溢',
-      metrics.parent === parent && metrics.child === 'true' && metrics.marker === '↳' &&
+      metrics.parent === parent && metrics.child === 'true' && metrics.depth === '1' && metrics.lines.length === 2 &&
+      metrics.lines[1] === 'elbow' && metrics.aligned && metrics.clear &&
       metrics.indent > 0 && metrics.text === 'child' && metrics.width > 30 && metrics.fits && metrics.nowrap,
       JSON.stringify(metrics))
   }
@@ -1586,6 +1592,15 @@ async function coreScenarios(browser) {
     await aside.getByRole('button', { name: '新建会话', exact: true }).isVisible() &&
     await aside.evaluate(el => el.clientWidth <= 220 && el.clientWidth >= 218))
   await checkTree(aside, '桌面')
+  const childRow = aside.locator(childSelector)
+  const title = childRow.locator('.session-name')
+  const before = await title.boundingBox()
+  await childRow.hover()
+  const more = await childRow.locator('.session-menu-trigger').boundingBox()
+  const after = await title.boundingBox()
+  has('220px 悬停操作按钮不遮挡标题且无位移', before.x === after.x && before.width === after.width &&
+    after.x + after.width <= more.x && await childRow.locator('.session-menu-trigger').evaluate(el =>
+      document.elementFromPoint(el.getBoundingClientRect().left + 5, el.getBoundingClientRect().top + 5)?.closest('button') === el))
   await aside.locator(childSelector + ' .session-entry').click()
   await waitBadge('已连接')
   await typeLine('cd ' + shq(LIMPET_HOME) + ' && ' + markLine('CHILD-DESKTOP'))
@@ -1605,6 +1620,9 @@ async function coreScenarios(browser) {
   page = await browser.newPage({ viewport: { width: 375, height: 812 }, isMobile: true, hasTouch: true })
   await page.goto(ORIGIN)
   await checkTree(page.locator('aside'), '375px 列表')
+  await page.setViewportSize({ width: 360, height: 800 })
+  await checkTree(page.locator('aside'), '360px 列表')
+  await page.setViewportSize({ width: 375, height: 812 })
   await page.locator('li[data-session-id="' + parent + '"] .session-entry').click()
   await waitBadge('已连接')
   await page.getByRole('button', { name: '切换会话' }).click()
@@ -1636,37 +1654,44 @@ async function coreScenarios(browser) {
     localStorage.setItem('limpet.sidebar-layout', JSON.stringify({ width: 220, collapsed: false }))
     window.sweeps = 0
     document.addEventListener('animationstart', e => {
-      if (e.target.matches('.completion-sweep, .new-check')) window.sweeps++
+      if (e.target.matches('.status-ring .new-check')) window.sweeps++
     }, true)
   })
   await page.goto(ORIGIN)
   const unreadRow = id => page.locator('li[data-session-id="' + id + '"][data-unread=true]')
   for (const id of [opened, remote]) await unreadRow(id).waitFor({ timeout: 4000 })
-  has('首屏两个历史未读显示红点、无完成动画',
-    await page.locator('.completion-sweep, .new-check').count() === 0 && await page.evaluate(() => !window.sweeps) &&
-    await unreadRow(opened).locator('.session-connection').evaluate(el => {
+  has('首屏两个历史未读显示绿点、无完成动画',
+    await page.locator('.status-ring .new-check').count() === 0 && await page.evaluate(() => !window.sweeps) &&
+    (await Promise.all([opened, remote].map(id => unreadRow(id).locator('.dot-unread').evaluate(el => {
       const sample = document.createElement('span')
-      sample.style.background = 'var(--limpet-danger)'
-      document.body.appendChild(sample)
-      const red = getComputedStyle(el).backgroundColor === getComputedStyle(sample).backgroundColor
+      sample.style.background = 'var(--limpet-accent)'
+      el.after(sample)
+      const green = getComputedStyle(el).backgroundColor === getComputedStyle(sample).backgroundColor
       sample.remove()
-      return red
-    }))
-  has('220px 子终端名称和已完成徽标同排且可读', await unreadRow(opened).evaluate(el => {
+      return green && el.clientWidth > 0
+    })))).every(Boolean))
+  has('220px 子终端名称和完成绿点同排且可读', await unreadRow(opened).evaluate(el => {
     const name = el.querySelector('.session-name')
-    const badge = el.querySelector('.session-status-label')
-    return el.dataset.child === 'true' && badge?.textContent.trim() === '已完成' &&
+    const badge = el.querySelector('.status-ring')
+    const text = name.getBoundingClientRect()
+    const ring = badge.getBoundingClientRect()
+    return el.dataset.child === 'true' && badge.getAttribute('aria-label') === '已完成' &&
       [el, name, badge].every(node => node.scrollWidth <= node.clientWidth && node.clientWidth > 0) &&
-      name.getBoundingClientRect().right <= badge.getBoundingClientRect().left &&
-      Math.abs(name.getBoundingClientRect().top - badge.getBoundingClientRect().top) < 6
+      text.right <= ring.left && Math.abs(text.y + text.height / 2 - ring.y - ring.height / 2) < 1
   }))
+  const idleRing = id => page.locator('li[data-session-id="' + id + '"] .ring-idle')
   hc('label', remote, 'herdr.seen=' + remoteTurn)
   await unreadRow(remote).waitFor({ state: 'detached', timeout: 3000 })
-  has('桌面已读推送后仅对应红点消退', await page.locator('li[data-session-id="' + remote + '"]').isVisible() && await unreadRow(opened).isVisible())
+  has('桌面已读推送后仅对应绿点恢复为空心环', await idleRing(remote).isVisible() && await unreadRow(opened).isVisible())
   await unreadRow(opened).locator('.session-entry').click()
   await waitBadge('已连接')
   await until(() => hc('get', opened).labels['herdr.seen'] === String(openedTurn), '网页未回写实际 turn')
-  has('网页查看后 hc get 确认已读轮次', await unreadRow(opened).count() === 0)
+  await page.mouse.move(500, 300)
+  const refreshed = page.waitForResponse(ORIGIN + '/api/term')
+  await page.getByRole('button', { name: '刷新列表' }).click()
+  const rows = await (await refreshed).json()
+  has('网页查看后 hc get 确认已读轮次且已附着仍为空心环', rows.some(row => row.id === opened && row.attached) &&
+    await unreadRow(opened).count() === 0 && await idleRing(opened).isVisible())
   await page.close()
 
   console.log('HC 模板')
@@ -1712,4 +1737,197 @@ async function coreScenarios(browser) {
     await notice.getByRole('alert').textContent() === 'busy' &&
     await notice.getByRole('textbox').inputValue() === task && await notice.getByRole('button', { name: '复制' }).isVisible())
   await page.close()
+}
+
+async function sidebarScenarios(browser) {
+  console.log('侧栏树、活动时间、折叠持久化与触控排序')
+  const project = join(LIMPET_HOME, 'sidebar')
+  const tools = join(LIMPET_HOME, 'tools')
+  mkdirSync(project)
+  mkdirSync(tools)
+  // 只运行隔离 shell，用带命令名的链接提供图标样本，不启动实际 Agent。
+  for (const command of ['agy', 'codex', 'claude', 'omp']) symlinkSync('/bin/sh', join(root, command))
+  const osc = state => String.raw`printf '\033]7501;state=${state}\033\\'`
+  const agent = (cwd, name, command, state, parent) => runTerminal('--cwd', cwd, '--name', name,
+    ...(parent ? ['--parent', parent, '--no-notify'] : []), join(root, command), '-c',
+    `${osc('working')}; sleep .15; ${osc(state)}; read line; ${osc('working')}; read line; ${osc('done')}; read line`)
+  const log = runTerminal('--cwd', project, '--name', 'service-log', '/bin/sh', '-c',
+    'while :; do echo log-output; sleep .15; done')
+  const desktop = () => browser.newPage({ viewport: { width: 1100, height: 670 }, deviceScaleFactor: 2 })
+  page = await desktop()
+  const row = id => page.locator(`li[data-session-id="${id}"]`)
+  const button = name => page.getByRole('button', { name, exact: true })
+  const terms = async () => (await fetch(BASE + '/api/term')).json()
+  let live = false
+  let frames = 0
+  page.on('websocket', socket => {
+    if (!socket.url().endsWith('/api/ws/term/' + log)) return
+    socket.on('framereceived', ({ payload }) => {
+      if (typeof payload === 'string' && JSON.parse(payload).type === 'live') live = true
+      if (live && Buffer.isBuffer(payload) && payload.includes('log-output')) frames++
+    })
+  })
+  await page.goto(ORIGIN)
+  await row(log).locator('.session-entry').click()
+  await waitBadge('已连接')
+  await until(() => frames > 0, '旧会话未进入 live 输出')
+  const baseline = (await terms()).find(item => item.id === log)
+  const newer = runTerminal('--cwd', project, '--name', 'review-api', '/bin/sh', '-i')
+  const start = frames
+  await until(() => frames >= start + 3, '新会话创建后未收到连续日志')
+  const list = await terms()
+  const old = list.find(item => item.id === log)
+  await button('刷新列表').click()
+  await row(newer).waitFor()
+  has('持续下行不更新活动时间，默认排序保持新会话在前', old.attached && old.lastActive === baseline.lastActive &&
+    Date.parse(old.lastActive) < Date.parse(list.find(item => item.id === newer).lastActive) &&
+    await row(newer).evaluate((el, log) => el.nextElementSibling?.dataset.sessionId === log, log))
+  await page.close()
+
+  const blocked = agent(tools, 'approval', 'omp', 'blocked')
+  agent(root, 'failed-check', 'claude', 'error')
+  const parent = agent(project, 'check-current-service-status', 'agy', 'working')
+  const done = agent(project, 'review-route2', 'codex', 'done', parent)
+  const child = runTerminal('--cwd', project, '--name', 'demo-child', '--parent', parent, '--no-notify', '/bin/sh', '-i')
+  await until(() => hc('get', done).turn && hc('get', blocked).status?.state === 'blocked', '未收到完成或阻塞状态')
+  const aside = () => page.getByRole('complementary', { name: '会话列表' })
+  const group = id => row(id).locator('xpath=ancestor::section[1]')
+  const capture = async (name, target = aside()) => {
+    if (!SHOTS) return
+    await page.evaluate(() => document.fonts.ready)
+    await target.screenshot({ path: join(SHOTS, 'actual-' + name + '.png'), animations: 'disabled' })
+  }
+  page = await desktop()
+  await page.addInitScript(() => localStorage.setItem('limpet.sidebar-layout', JSON.stringify({ width: 260, collapsed: false })))
+  await page.goto(ORIGIN)
+  await row(done).locator('.dot-unread').waitFor({ timeout: 6000 })
+  await row(parent).locator('.session-entry').click()
+  await waitBadge('已连接')
+  await page.mouse.move(600, 400)
+  await capture('desktop-dark-260')
+  await button('切换浅色模式').click()
+  await capture('desktop-light-260')
+  await button('切换深色模式').click()
+  await aside().locator('section[data-workspace-key="/tmp"] .workspace-toggle').click()
+  await button('收起侧边栏').click()
+  has('Rail 保留折叠组色块、子项折线和未读角标', await aside().locator('.rail-folder .ws-swatch').isVisible() &&
+    await aside().locator(`[data-session-id="${done}"] .rail-child`).isVisible() &&
+    await aside().locator(`[data-session-id="${done}"] .dot-unread`).isVisible())
+  await page.mouse.move(600, 400)
+  await capture('rail-56')
+  await page.close()
+
+  page = await desktop()
+  await page.addInitScript(() => localStorage.setItem('limpet.sidebar-layout', JSON.stringify({ width: 220, collapsed: false })))
+  await page.goto(ORIGIN)
+  await row(parent).locator('.session-entry').click()
+  await waitBadge('已连接')
+  await page.mouse.move(600, 400)
+  await capture('desktop-narrow-220')
+  const key = await group(parent).getAttribute('data-workspace-key')
+  const opened = await (await fetch(BASE + '/api/workspaces/open')).json()
+  assert.ok(key && key !== '/tmp' && !opened.some(item => item.key === key))
+  await button('收起全部工作区').click()
+  await page.mouse.move(600, 400)
+  const allClosed = async () => await button('展开全部工作区').isVisible() &&
+    await aside().locator('.workspace-toggle[aria-expanded=true]').count() === 0 &&
+    await aside().locator('.session-row:visible').count() === 0
+  has('收起全部不反弹，工作区按优先级显示提醒', await allClosed() &&
+    await group(parent).locator('.workspace-dot[data-session-status=working]').isVisible() &&
+    await group(blocked).locator('.workspace-dot[data-session-status=blocked]').isVisible())
+  await capture('desktop-narrow-220-collapsed')
+  const release = Promise.withResolvers()
+  const openResponse = page.waitForResponse(ORIGIN + '/api/workspaces/open')
+  await page.route(ORIGIN + '/api/term', async route => {
+    await release.promise
+    await route.continue()
+  })
+  try {
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await (await openResponse).finished()
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+  } finally {
+    release.resolve()
+  }
+  await row(parent).waitFor({ state: 'attached' })
+  await page.unroute(ORIGIN + '/api/term')
+  has('open 先到时未登记目录仍保持折叠', await allClosed() &&
+    await page.evaluate(key => JSON.parse(localStorage.getItem('limpet.collapsed-workspaces')).includes(key), key))
+  await button('展开全部工作区').click()
+  has('展开全部恢复会话', await button('收起全部工作区').isVisible() && await row(parent).isVisible() &&
+    await aside().locator('.workspace-toggle[aria-expanded=false]').count() === 0)
+  await row(parent).locator('.session-entry').click()
+  await waitBadge('已连接')
+  await button('收起全部工作区').click()
+  await page.setViewportSize({ width: 375, height: 812 })
+  await button('切换会话').click()
+  await page.locator(`.terminal-switcher:popover-open [data-session-id="${blocked}"]`).click()
+  await waitBadge('已连接')
+  await page.setViewportSize({ width: 1100, height: 670 })
+  has('切换会话只自动展开目标工作区', await row(blocked).isVisible() && !await row(parent).isVisible())
+  await group(blocked).locator('.workspace-toggle').click()
+  await page.locator('main[data-terminal-active=true] .xterm-helper-textarea').focus()
+  const previousTurn = hc('get', blocked).turn
+  await typeLine('resume')
+  await until(() => hc('get', blocked).status?.state === 'working', '未进入新一轮工作')
+  await typeLine('finish')
+  await row(blocked).locator('.new-check').waitFor({ state: 'attached', timeout: 4000 })
+  has('当前会话完成高亮期间折叠组不误报未读', hc('get', blocked).turn > previousTurn &&
+    !await group(blocked).locator('.workspace-dot').isVisible() &&
+    await row(blocked).getAttribute('data-unread') === null)
+  await page.close()
+
+  const mobile = () => browser.newPage({ viewport: { width: 375, height: 812 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 })
+  page = await mobile()
+  await page.goto(ORIGIN)
+  await row(child).waitFor()
+  await capture('mobile-375')
+  const handle = row(parent).locator('.drag-handle')
+  const grip = await handle.boundingBox()
+  const menu = row(parent).locator('.session-menu-trigger')
+  const wsGrip = await group(parent).locator('.workspace-heading .drag-handle').boundingBox()
+  const ringX = async id => (await row(id).locator('.status-ring').boundingBox()).x
+  has('375px 手柄热区和顺序正确，子项状态对齐，临时工作区不可拖', grip.width >= 32 && grip.height >= 40 &&
+    wsGrip.width >= 32 && wsGrip.height >= 38 && grip.x + grip.width <= (await menu.boundingBox()).x &&
+    await ringX(parent) === await ringX(child) && !await row(child).locator('.drag-handle').count() &&
+    !await page.locator('section[data-workspace-key="/tmp"] .workspace-heading .drag-handle').count())
+  await menu.tap()
+  has('触屏菜单不打开会话', await aside().locator('.action-popover:popover-open').isVisible() && await row(child).isVisible())
+  await page.keyboard.press('Escape')
+  await row(parent).locator('.session-entry').tap()
+  await waitBadge('已连接')
+  await button('切换会话').tap()
+  const switcher = page.locator('.terminal-switcher:popover-open')
+  await switcher.waitFor()
+  await capture('mobile-375-quick-switch', page)
+  await switcher.getByRole('button', { name: '返回会话列表' }).tap()
+  await handle.waitFor()
+  const cdp = await page.context().newCDPSession(page)
+  const from = await handle.boundingBox()
+  const to = await row(log).boundingBox()
+  const orderSaved = () => page.waitForResponse(response => response.url() === ORIGIN + '/api/order' &&
+    response.request().method() === 'PUT', { timeout: 5000 })
+  const saved = orderSaved()
+  verifyCore()
+  const x = from.x + from.width / 2
+  for (const [type, y] of [['touchStart', from.y + 15], ['touchMove', from.y + 30], ['touchMove', to.y + to.height - 2], ['touchEnd']]) {
+    await cdp.send('Input.dispatchTouchEvent', { type, touchPoints: y ? [{ x, y }] : [] })
+  }
+  const order = await (await saved).json()
+  has('手柄拖父带子，不打开会话和菜单，持久化仅包含根', order.sessions[key].at(-1) === parent &&
+    !order.sessions[key].includes(child) && await row(parent).isVisible() &&
+    await row(parent).evaluate(el => el.nextElementSibling?.dataset.child === 'true') &&
+    !await aside().locator('.action-popover:popover-open').count())
+  await page.close()
+  // 独立触屏上下文验证服务端持久化，避免沿用旧页面的乐观排序。
+  page = await mobile()
+  await page.goto(ORIGIN)
+  await button('恢复按时间排序').waitFor()
+  has('新页面手动根排序与子树仍保留', await row(parent).evaluate((el, log) =>
+    el.previousElementSibling?.dataset.sessionId === log && el.nextElementSibling?.dataset.child === 'true', log))
+  const restored = orderSaved()
+  await button('恢复按时间排序').tap()
+  assert.ok((await restored).ok())
+  await page.close()
+  for (const id of [...ids].reverse()) if (hc('get', id).state === 'live') hc('kill', id)
 }
