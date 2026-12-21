@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, toRaw, useId, useTemplateRef, watch } from 'vue'
-import { formatRelativeTime, groupSessions, parseValidTime, TEMP_WORKSPACE_KEY, workspaceKey, type SessionItem, type SessionOrder, type WorkspaceGroup, type useSessions } from '../sessions'
+import { formatRelativeTime, groupSessions, parseValidTime, workspaceSessionIds, undeliveredTask, type CreatedSession, TEMP_WORKSPACE_KEY, workspaceKey, type SessionItem, type SessionOrder, type WorkspaceGroup, type useSessions } from '../sessions'
 import { visibleStatus } from '../attention'
 import { aggregateSidebarStatus, sessionMonogram } from '../sidebar-layout'
 import { resolvedTheme, toggleTheme } from '../theme'
@@ -150,7 +150,7 @@ function dragSourceValid(source: DragVisual) {
     return !closingWorkspaces.value.has(source.id) && workspaces.value.some((group) => group.key === source.id)
   }
   return !sessionClosing(source.id, source.groupKey) && !collapsed.value.has(source.groupKey) &&
-    workspaces.value.some((group) => group.key === source.groupKey && group.items.some((item) => item.id === source.id))
+    workspaces.value.some((group) => group.key === source.groupKey && group.items.some((item) => !item.child && item.id === source.id))
 }
 
 function startDrag(e: PointerEvent, target: { kind: 'session'; groupKey: string; id: string } | { kind: 'workspace'; key: string }) {
@@ -236,7 +236,7 @@ function computeInsertIndex(listEl: HTMLElement | null, y: number, kind: 'sessio
   let index = rows.length
   for (let i = 0; i < rows.length; i++) {
     const rect = rows[i].getBoundingClientRect()
-    if (rect.height <= 0) continue
+    if (rect.height <= 0 || rows[i].hasAttribute('data-child')) continue
     if (y < rect.top + rect.height / 2) {
       index = i
       break
@@ -258,7 +258,8 @@ function commitDrag(visual: DragVisual, index: number) {
   if (visual.kind === 'session') {
     const group = workspaces.value.find((g) => g.key === visual.groupKey)
     if (!group) return
-    const ids = group.items.map((item) => item.id)
+    const ids = group.items.filter((item) => !item.child).map((item) => item.id)
+    index = group.items.slice(0, index).filter((item) => !item.child).length
     const from = ids.indexOf(visual.id)
     if (from < 0) return
     let to = index <= from ? index : index - 1
@@ -338,18 +339,31 @@ watch(openWorkspaces, () => {
   }
 })
 
-const activeWorkspace = computed(() => sessions.value.find((item) => item.id === props.activeId))
-watch([() => props.activeId, () => activeWorkspace.value && workspaceKey(activeWorkspace.value.cwd)], ([id, key]) => {
+const activeWorkspace = computed(() => workspaces.value.find((group) => group.items.some((item) => item.id === props.activeId)))
+watch([() => props.activeId, () => activeWorkspace.value?.key], ([id, key]) => {
   if (id && key !== undefined) setCollapsed(key, false)
 })
 
 const presets = [
   { id: 'shell', label: 'Shell', flag: '' },
-  { id: 'codex', label: 'Codex', flag: '--yolo' },
+  { id: 'codex', label: 'Codex', flag: '--no-daemon --yolo' },
   { id: 'agy', label: 'Agy', flag: '--dangerously-skip-permissions' },
 ] as const
 type Preset = typeof presets[number]['id']
-type CreatedSession = { id: string; name: string; cwd: string; cmd: string }
+const templates = ref<{ name: string; description: string }[]>([])
+const delivery = ref<ReturnType<typeof undeliveredTask>>()
+const deliveryDialog = useTemplateRef<HTMLDialogElement>('deliveryDialog')
+const copyTaskButton = useTemplateRef<HTMLButtonElement>('copyTaskButton')
+
+async function loadTemplates() {
+  templates.value = []
+  try {
+    const response = await request('/api/templates', { signal: AbortSignal.timeout(3000) })
+    templates.value = response?.ok ? await response.json() : []
+  } catch {
+    templates.value = []
+  }
+}
 const workspaceHistory = ref<string[]>([])
 const workspaceListId = useId()
 const actionMenuId = useId()
@@ -419,6 +433,11 @@ async function toggleActionMenu(event: MouseEvent, target: MenuTarget, point?: {
   await nextTick()
   if (menuTarget.value !== target) return
   if (!el.matches(':popover-open')) el.showPopover({ source: trigger })
+  positionActionMenu(el, trigger, point)
+  if (focusItem) el.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true })
+}
+
+function positionActionMenu(el: HTMLElement, trigger: HTMLElement, point?: { x: number; y: number }) {
   const anchor = trigger.getBoundingClientRect()
   const width = el.offsetWidth
   const height = el.offsetHeight
@@ -435,10 +454,17 @@ async function toggleActionMenu(event: MouseEvent, target: MenuTarget, point?: {
   const left = right <= maxLeft ? right : (point?.x ?? anchor.right) - width
   el.style.top = `${Math.max(margin, Math.min(top, maxTop))}px`
   el.style.left = `${Math.max(margin, Math.min(left, maxLeft))}px`
-  if (focusItem) el.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true })
 }
 
 function toggleWorkspaceMenu(event: MouseEvent, groupKey: string, kind: 'workspace-create' | 'workspace-actions') {
+  if (kind === 'workspace-create') {
+    void loadTemplates().then(async () => {
+      await nextTick()
+      const menu = actionMenu.value
+      const target = menuTarget.value
+      if (menu?.matches(':popover-open') && target?.kind === 'workspace-create') positionActionMenu(menu, target.trigger)
+    })
+  }
   return toggleActionMenu(event, { kind, groupKey, trigger: event.currentTarget as HTMLButtonElement })
 }
 
@@ -455,7 +481,7 @@ watch(() => {
     return !menuSession.value || closing.value.has(target.sessionId) || collapsed.value.has(target.groupKey)
   }
   return target.kind === 'workspace-create' ? creating.value.has(target.groupKey)
-    : target.groupKey === TEMP_WORKSPACE_KEY && !group.items.length
+    : target.groupKey === TEMP_WORKSPACE_KEY && !hasTempSessions.value
 }, (invalid) => { if (invalid) closeActionMenu() })
 
 let sidebarObserver: ResizeObserver
@@ -484,11 +510,11 @@ onBeforeUnmount(() => {
   window.removeEventListener('click', suppressDragClick, true)
 })
 
-async function requestCreate(name: string, cwd: string, preset: Preset): Promise<CreatedSession | undefined> {
+async function requestCreate(name: string, cwd: string, preset: Preset, template = '', task = ''): Promise<CreatedSession | undefined> {
   const res = await request('/api/term', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: name.trim(), cwd, preset }),
+    body: JSON.stringify({ name: name.trim(), cwd, ...(template ? { template, task } : { preset }) }),
   })
   if (!res) return
   if (!res.ok) {
@@ -498,9 +524,11 @@ async function requestCreate(name: string, cwd: string, preset: Preset): Promise
   return res.json()
 }
 
-function openCreated(created: CreatedSession) {
+function openCreated(created: CreatedSession, task = '') {
   setCollapsed(workspaceKey(created.cwd), false)
   emit('open', created.id, created.name)
+  delivery.value = undeliveredTask(created, task)
+  if (delivery.value) void nextTick(() => deliveryDialog.value?.showModal())
   void refresh({ silent: true })
 }
 
@@ -608,7 +636,7 @@ onBeforeUnmount(() => {
   hideTip()
 })
 
-type Action = { mode: 'create'; name: string; cwd: string; preset: Preset } |
+type Action = { mode: 'create'; name: string; cwd: string; preset: Preset; template: string; task: string } |
   { mode: 'rename' | 'close'; id: string; name: string } |
   { mode: 'close-workspace'; key: string; title: string } |
   { mode: 'details'; id: string; snapshot: SessionItem }
@@ -626,6 +654,7 @@ const actionTitle = computed(() => {
     default: return ''
   }
 })
+const hasTempSessions = computed(() => workspaceSessionIds(sessions.value, TEMP_WORKSPACE_KEY).length > 0)
 const workspaceToClose = computed(() => {
   const current = action.value
   if (current?.mode === 'close-workspace') return workspaces.value.find((group) => group.key === current.key)
@@ -636,7 +665,7 @@ const workspaceCloseMessage = computed(() => {
   const current = action.value
   if (current?.mode !== 'close-workspace') return ''
   const group = workspaceToClose.value
-  const count = group?.items.length ?? 0
+  const count = workspaceSessionIds(sessions.value, current.key).length
   if (current.key === TEMP_WORKSPACE_KEY) {
     return count ? `关闭临时工作区中的全部 ${count} 个会话会终止其进程，临时工作区本身仍会保留。`
       : '临时工作区当前没有会话，临时工作区本身仍会保留。'
@@ -909,15 +938,16 @@ async function openAction(next: Action, trigger?: HTMLButtonElement) {
   if (toRaw(action.value) === next && !dialog.value?.open) dialog.value?.showModal()
 }
 
-function openWorkspaceCreate() {
+function openWorkspaceCreate(template = '') {
   const target = menuTarget.value
   if (target?.kind !== 'workspace-create' || closingWorkspaces.value.has(target.groupKey)) return
   closeActionMenu()
-  void openCreate('shell', target.groupKey, target.trigger)
+  void openCreate('shell', target.groupKey, target.trigger, template)
 }
 
-async function openCreate(preset: Preset = 'shell', cwd = '', trigger?: HTMLButtonElement) {
-  const next: Action = { mode: 'create', name: '', cwd, preset }
+async function openCreate(preset: Preset = 'shell', cwd = '', trigger?: HTMLButtonElement, template = '') {
+  const next: Action = { mode: 'create', name: '', cwd, preset, template, task: '' }
+  if (!template) void loadTemplates()
   workspaceHistory.value = []
   await openAction(next, trigger)
   if (toRaw(action.value) !== next) return
@@ -972,7 +1002,7 @@ async function submitAction() {
   if (current.mode === 'close-workspace') {
     const { key } = current
     if (closingWorkspaces.value.has(key)) return
-    const expectedIds = workspaceToClose.value?.items.map((session) => session.id) ?? []
+    const expectedIds = workspaceSessionIds(sessions.value, key)
     closingWorkspaces.value.add(key)
     actionError.value = ''
     closeError.value = ''
@@ -995,10 +1025,11 @@ async function submitAction() {
   actionError.value = ''
   try {
     if (current.mode === 'create') {
-      const created = await requestCreate(current.name, current.cwd, current.preset)
+      const { name, cwd, preset, template, task } = current
+      const created = await requestCreate(name, cwd, preset, template, task)
       if (created) {
         if (action.value === current) dialog.value?.close()
-        openCreated(created)
+        openCreated(created, task)
       }
       return
     }
@@ -1092,12 +1123,13 @@ function fmtTime(iso: string) {
                 :aria-label="`${s.name}，${railSessionStatus(s)}`"
                 :aria-describedby="tip?.kind === 'session' && tip.session.id === s.id ? railTipId : undefined"
                 :aria-current="activeId === s.id ? 'true' : undefined" :disabled="sessionClosing(s.id, group.key)"
-                :data-session-id="s.id" :data-command="s.harness || s.cmd" :data-session-status="rowStatus(s)"
+                :data-session-id="s.id" :data-child="s.child" :data-unread="unread.has(s.id) || undefined" :data-command="s.harness || s.cmd" :data-session-status="rowStatus(s)"
                 @pointerenter="showTip($event, { kind: 'session', group, session: s })" @pointerleave="scheduleHideTip"
                 @focus="showTip($event, { kind: 'session', group, session: s })" @blur="scheduleHideTip"
                 @click="openRailSession(s)">
                 <span v-if="completions.has(s.id)" :key="completions.get(s.id)" class="row-effect completion-sweep" aria-hidden="true"></span>
                 <span v-else-if="s.status?.state === 'working' || s.status?.state === 'blocked'" class="row-effect" aria-hidden="true"></span>
+                <span v-if="s.child" aria-hidden="true" class="rail-child">↳</span>
                 <span class="rail-monogram" aria-hidden="true">{{ sessionMonogram(s.name) }}</span>
                 <SessionStatus v-if="s.status && rowStatus(s)" class="rail-indicator" :status="s.status"
                   :new-completion="completions.get(s.id)" aria-hidden="true" />
@@ -1189,7 +1221,7 @@ function fmtTime(iso: string) {
               <AppIcon v-if="creating.has(group.key)" name="activity" :size="14" class="motion-safe:animate-spin" />
               <AppIcon v-else name="add" :size="14" />
             </button>
-            <button v-if="group.key !== TEMP_WORKSPACE_KEY || group.items.length" type="button"
+            <button v-if="group.key !== TEMP_WORKSPACE_KEY || hasTempSessions" type="button"
               class="icon-btn-inline row-action-trigger workspace-actions-trigger"
               :aria-label="`工作区操作：${group.title}`" :popovertarget="actionMenuId"
               :aria-expanded="menuTarget?.groupKey === group.key && menuTarget.kind === 'workspace-actions'"
@@ -1200,10 +1232,10 @@ function fmtTime(iso: string) {
           </div>
         </div>
         <ul v-show="!collapsed.has(group.key)" :id="workspaceListId + '-' + index" class="workspace-items grid min-w-0 gap-0.5 pl-2">
-          <li v-for="(s, si) in group.items" :key="s.id" :data-session-id="s.id"
+          <li v-for="(s, si) in group.items" :key="s.id" :data-session-id="s.id" :data-child="s.child" :data-unread="unread.has(s.id) || undefined"
             class="session-row flex min-w-0 items-start rounded-md"
             :data-session-status="rowStatus(s)"
-            @pointerdown="startDrag($event, { kind: 'session', groupKey: group.key, id: s.id })"
+            @pointerdown="!s.child && startDrag($event, { kind: 'session', groupKey: group.key, id: s.id })"
             @contextmenu="openSessionContextMenu($event, group.key, s.id)"
             :class="{
               'session-row-active': activeId === s.id,
@@ -1215,7 +1247,7 @@ function fmtTime(iso: string) {
               class="row-effect completion-sweep" aria-hidden="true"></span>
             <span v-else-if="s.status?.state === 'working' || s.status?.state === 'blocked'"
               class="row-effect" aria-hidden="true"></span>
-            <span class="drag-handle" :data-disabled="sessionClosing(s.id, group.key) || undefined" aria-hidden="true">
+            <span v-if="!s.child" class="drag-handle" :data-disabled="sessionClosing(s.id, group.key) || undefined" aria-hidden="true">
               <AppIcon name="grip" :size="14" />
             </span>
             <!-- Keep right-clicks inside the native light-dismiss boundary while using the same menu. -->
@@ -1227,10 +1259,11 @@ function fmtTime(iso: string) {
               @click.prevent="closeActionMenu(false); emit('open', s.id, s.name)"
             >
               <span class="session-summary flex min-w-0 items-center gap-2">
+                <span v-if="s.child" aria-hidden="true" class="child-marker">↳</span>
                 <span class="session-connection size-1.5 shrink-0 rounded-full"
                   :data-attached="s.attached || undefined"
                   :title="rowStatus(s) ? undefined : s.attached ? '使用中' : '空闲'"></span>
-                <span class="session-name min-w-0 flex-1 truncate font-medium">{{ s.name }}</span>
+                <span :title="s.name" class="session-name min-w-0 flex-1 truncate font-medium">{{ s.name }}</span>
                 <SessionStatus v-if="s.status && rowStatus(s)" :status="s.status" :new-completion="completions.get(s.id)" />
               </span>
               <span class="session-meta flex min-w-0 items-center gap-1.5 pl-3.5">
@@ -1279,8 +1312,16 @@ function fmtTime(iso: string) {
           <span class="shrink-0">{{ preset.label }}</span>
           <span v-if="preset.flag" class="min-w-0 wrap-anywhere text-[length:var(--limpet-size-meta)] text-[var(--limpet-subtle)] [font-family:var(--limpet-mono)]">{{ preset.flag }}</span>
         </button>
+        <template v-if="templates.length">
+          <hr class="action-divider" />
+          <span class="px-2 py-1 text-xs text-[var(--limpet-muted)]">hc 模板</span>
+          <button v-for="entry in templates" :key="entry.name" type="button" class="action-item min-w-0"
+            @click="openWorkspaceCreate(entry.name)">
+            <span class="truncate">{{ entry.name }}</span>
+          </button>
+        </template>
         <hr class="action-divider" />
-        <button type="button" class="action-item" @click="openWorkspaceCreate">
+        <button type="button" class="action-item" @click="openWorkspaceCreate()">
           <AppIcon name="add" :size="14" /> 自定义新建…
         </button>
       </div>
@@ -1454,12 +1495,21 @@ function fmtTime(iso: string) {
           <fieldset class="m-0 min-w-0 border-0 p-0">
             <legend class="sr-only">启动预设</legend>
             <div class="segmented grid w-full grid-cols-3">
-              <label v-for="preset in presets" :key="preset.id" class="min-h-7">
-                <input v-model="action.preset" type="radio" name="preset" :value="preset.id" class="sr-only" />
+              <label v-for="preset in presets" :key="preset.id" class="min-h-7" :title="preset.flag">
+                <input :checked="!action.template && action.preset === preset.id" @change="action.preset = preset.id; action.template = ''" type="radio" name="preset" :value="preset.id" class="sr-only" />
                 {{ preset.label }}
               </label>
             </div>
           </fieldset>
+          <label v-if="templates.length" class="flex min-w-0 items-center gap-2">
+            <span class="shrink-0 text-[var(--limpet-muted)]">hc 模板</span>
+            <select v-model="action.template" class="min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] p-2">
+              <option value="">使用预设</option>
+              <option v-for="entry in templates" :key="entry.name" :value="entry.name">{{ entry.name }}{{ entry.description ? ' · ' + entry.description : '' }}</option>
+            </select>
+          </label>
+          <textarea v-if="action.template" v-model="action.task" aria-label="初始任务" placeholder="初始任务（可选）"
+            class="min-w-0 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-3 py-2" />
           <div class="flex min-w-0 gap-1.5">
             <input v-model="action.cwd" autocomplete="off" spellcheck="false" aria-label="工作目录" placeholder="~"
               class="min-w-0 flex-1 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-3 py-2 focus-visible:outline-[var(--limpet-accent)]"
@@ -1490,6 +1540,19 @@ function fmtTime(iso: string) {
       </form>
     </dialog>
 
+    <Teleport to="body">
+      <dialog ref="deliveryDialog" class="session-dialog" aria-label="初始任务未送达" @close="delivery = undefined">
+        <div v-if="delivery" class="grid min-w-0 gap-3">
+          <h2>初始任务未送达</h2>
+          <p role="alert" class="wrap-anywhere text-[var(--limpet-danger)]">{{ delivery.reason }}</p>
+          <textarea v-if="delivery.task" readonly aria-label="未送达的任务" :value="delivery.task" class="min-w-0 rounded-md bg-[var(--limpet-canvas)] p-2" />
+          <div class="flex justify-end gap-2">
+            <button v-if="delivery.task" ref="copyTaskButton" class="control" @click="copyText($event, delivery.task)">{{ copyLabel(copyTaskButton) }}</button>
+            <button class="control control-primary" @click="deliveryDialog?.close()">关闭</button>
+          </div>
+        </div>
+      </dialog>
+    </Teleport>
     <div :id="railTipId" ref="railTip" popover="hint" role="tooltip" class="rail-tooltip"
       @pointerenter="cancelHideTip" @pointerleave="scheduleHideTip" @toggle="onTipToggle">
       <template v-if="tip?.kind === 'session' && liveTipSession">
@@ -1565,6 +1628,23 @@ function fmtTime(iso: string) {
 .rail-folder { background: var(--limpet-control); }
 .rail-folder:hover { background: var(--limpet-pressed); }
 .rail-session { isolation: isolate; }
+.rail-child { position: absolute; inset: 1px auto auto 2px; font-size: 10px; }
+.rail-session[data-child] .rail-monogram { margin-inline-start: 4px; }
+.rail-session[data-unread]::after {
+  position: absolute;
+  inset: auto 3px 3px auto;
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--limpet-danger);
+}
+.session-row[data-child] .session-entry { padding-inline-start: 12px; }
+.session-row[data-child] .session-summary { gap: 4px; }
+.session-row[data-unread] .session-connection { background: var(--limpet-danger); }
+@media (pointer: coarse) {
+  .session-row[data-child] .session-entry { padding-inline-start: 48px; }
+}
 .rail-session:disabled { opacity: 0.5; }
 
 .rail-monogram {

@@ -9,6 +9,9 @@ export interface HarnessStatus {
 }
 
 export interface SessionStatus {
+  parent?: string
+  template?: string
+  seenSeq?: number
   harness?: 'agy' | 'codex' | ''
   status?: HarnessStatus | null
   statusSeq?: number
@@ -29,18 +32,18 @@ function isAttention(status?: HarnessStatus | null) {
   return status?.state === 'done' || status?.state === 'blocked' || status?.state === 'error'
 }
 
-export function useAttention(statuses: ReadonlyMap<string, SessionStatus>) {
+export function useAttention(statuses: Map<string, SessionStatus>, syncSeen: (id: string, turn: number) => Promise<number>) {
   const seen = shallowReactive(new Map<string, number>())
-  const initialized = ref(false)
+  let initialized = false
+  const pending = new Set<string>()
   const focusedId = ref<string>()
   const completions = shallowReactive(new Map<string, number>())
   const completionTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const highestAlert = new Map<string, number>()
 
   try {
-    const saved: { initialized?: boolean; seen?: Record<string, number> } | null =
+    const saved: { seen?: Record<string, number> } | null =
       JSON.parse(sessionStorage.getItem(SEEN_KEY) ?? 'null')
-    initialized.value = saved?.initialized === true
     for (const [id, seq] of Object.entries(saved?.seen ?? {})) {
       if (Number.isSafeInteger(seq) && seq > 0) seen.set(id, seq)
     }
@@ -48,15 +51,31 @@ export function useAttention(statuses: ReadonlyMap<string, SessionStatus>) {
 
   function persist() {
     try {
-      sessionStorage.setItem(SEEN_KEY, JSON.stringify({ initialized: initialized.value, seen: Object.fromEntries(seen) }))
+      sessionStorage.setItem(SEEN_KEY, JSON.stringify({ seen: Object.fromEntries(seen) }))
     } catch { /* Keep the in-memory seen sequence for this document. */ }
   }
 
+  function effectiveSeen(id: string) {
+    return Math.max(seen.get(id) ?? 0, statuses.get(id)?.seenSeq ?? 0)
+  }
+
   function markSeen(id: string) {
-    const seq = statuses.get(id)?.attentionSeq ?? 0
-    if (seq <= (seen.get(id) ?? 0)) return
-    seen.set(id, seq)
-    persist()
+    const status = statuses.get(id)
+    const turn = status?.attentionSeq ?? 0
+    if (!turn || !isAttention(status?.status)) return
+    if (turn > (seen.get(id) ?? 0)) {
+      seen.set(id, turn)
+      persist()
+    }
+    const key = id + ':' + turn
+    if (turn <= (status?.seenSeq ?? 0) || pending.has(key)) return
+    pending.add(key)
+    void syncSeen(id, turn).then((seenSeq) => {
+      const current = statuses.get(id)
+      if (current && seenSeq > (current.seenSeq ?? 0)) statuses.set(id, { ...current, seenSeq })
+    }).catch(() => {
+      // 本标签已读仍有效，下次聚焦或打开时再同步。
+    }).finally(() => pending.delete(key))
   }
 
   function setFocused(id?: string) {
@@ -64,15 +83,8 @@ export function useAttention(statuses: ReadonlyMap<string, SessionStatus>) {
     if (id) markSeen(id)
   }
 
-  function baseline(items: StatusItem[]) {
-    if (initialized.value) return
-    for (const item of items) {
-      if (isAttention(item.status) && item.attentionSeq) {
-        seen.set(item.id, Math.max(seen.get(item.id) ?? 0, item.attentionSeq))
-      }
-    }
-    initialized.value = true
-    persist()
+  function baseline() {
+    initialized = true
   }
 
   function clearCompletion(id: string) {
@@ -86,7 +98,7 @@ export function useAttention(statuses: ReadonlyMap<string, SessionStatus>) {
     const previous = highestAlert.get(id) ?? 0
     if (seq > previous) highestAlert.set(id, seq)
     if (status.status?.state !== 'done' || completions.get(id) !== seq) clearCompletion(id)
-    if (initialized.value && status.status?.state === 'done' && seq > Math.max(previous, seen.get(id) ?? 0)) {
+    if (initialized && status.status?.state === 'done' && seq > Math.max(previous, effectiveSeen(id))) {
       completions.set(id, seq)
       completionTimers.set(id, setTimeout(() => clearCompletion(id), DONE_HIGHLIGHT_MS))
     }
@@ -112,11 +124,9 @@ export function useAttention(statuses: ReadonlyMap<string, SessionStatus>) {
 
   const unread = computed(() => {
     const ids = new Set<string>()
-    if (initialized.value) {
-      for (const [id, state] of statuses) {
-        if (id !== focusedId.value && isAttention(state.status) && (state.attentionSeq ?? 0) > (seen.get(id) ?? 0)) {
-          ids.add(id)
-        }
+    for (const [id, state] of statuses) {
+      if (id !== focusedId.value && isAttention(state.status) && (state.attentionSeq ?? 0) > effectiveSeen(id)) {
+        ids.add(id)
       }
     }
     return ids

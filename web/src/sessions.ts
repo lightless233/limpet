@@ -28,7 +28,7 @@ export interface SessionOrder {
 export interface WorkspaceGroup {
   key: string
   title: string
-  items: SessionItem[]
+  items: (SessionItem & { child?: boolean })[]
   latest: number
   parts: string[]
 }
@@ -112,6 +112,24 @@ function sortGroups(groups: WorkspaceGroup[], manual?: string[]) {
   if (temp) groups.push(temp)
 }
 
+export function workspaceSessionIds(sessions: SessionItem[], key: string) {
+  return sessions.filter((s) => workspaceKey(s.cwd) === key).map((s) => s.id)
+}
+
+export interface CreatedSession {
+  id: string
+  name: string
+  cwd: string
+  cmd: string
+  firstMessage?: { sent: boolean; reason?: string }
+}
+
+export function undeliveredTask(created: CreatedSession, task: string) {
+  if (created.firstMessage?.sent === false) {
+    return { task, reason: created.firstMessage.reason || '未提供原因' }
+  }
+}
+
 export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMPTY_ORDER, opts: GroupOptions = {}) {
   const groups = new Map<string, WorkspaceGroup>()
   const byLeaf = new Map<string, string[][]>()
@@ -127,13 +145,41 @@ export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMP
     }
     return group
   }
+  const live = new Set(sessions.map((session) => session.id))
+  const children = new Map<string, SessionItem[]>()
+  const roots: SessionItem[] = []
   for (const session of sessions) {
-    const key = workspaceKey(session.cwd)
-    const activity = sessionActivityTime(session)
-    const group = groups.get(key) ?? addGroup(key, activity)
-    group.items.push(session)
-    group.latest = Math.max(group.latest, activity)
+    if (!session.parent || !live.has(session.parent)) {
+      roots.push(session)
+      continue
+    }
+    const siblings = children.get(session.parent) ?? []
+    siblings.push(session)
+    children.set(session.parent, siblings)
   }
+  const visited = new Set<string>()
+  const subtrees = new Map<string, SessionItem[]>()
+  function addTree(root: SessionItem) {
+    if (visited.has(root.id)) return
+    const key = workspaceKey(root.cwd)
+    const group = groups.get(key) ?? addGroup(key, 0)
+    group.items.push(root)
+    const subtree: SessionItem[] = []
+    subtrees.set(root.id, subtree)
+    const stack = [root]
+    while (stack.length) {
+      const item = stack.pop()!
+      if (visited.has(item.id)) continue
+      visited.add(item.id)
+      group.latest = Math.max(group.latest, sessionActivityTime(item))
+      if (item !== root) subtree.push(item)
+      const nested = children.get(item.id)
+      if (nested) stack.push(...nested.sort(byActivityDesc).reverse())
+    }
+  }
+  roots.forEach(addTree)
+  // 缺少根的循环引用同样只展示每个终端一次。
+  for (const session of sessions) if (!visited.has(session.id)) addTree(session)
   for (const workspace of opts.openWorkspaces ?? []) {
     if (workspace.key === TEMP_WORKSPACE_KEY) continue
     const updated = parseValidTime(workspace.updatedAt) ?? 0
@@ -155,7 +201,12 @@ export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMP
     }
   }
   const list = [...groups.values()]
-  for (const group of list) sortGroupItems(group.items, order.sessions?.[group.key])
+  for (const group of list) {
+    sortGroupItems(group.items, order.sessions?.[group.key])
+    group.items = group.items.flatMap((root) => [
+      root, ...subtrees.get(root.id)!.map((item) => ({ ...item, child: true })),
+    ])
+  }
   if (opts.includeEmptyTemp && !groups.has(TEMP_WORKSPACE_KEY)) {
     list.push({ key: TEMP_WORKSPACE_KEY, title: TEMP_WORKSPACE_TITLE, items: [], latest: 0, parts: ['tmp'] })
   }
@@ -179,7 +230,15 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
   const rows = ref<SessionItem[]>([])
   const statuses = shallowReactive(new Map<string, SessionStatus>())
   const sessions = computed(() => rows.value.map((row) => ({ ...row, ...statuses.get(row.id) })))
-  const attention = useAttention(statuses)
+  const attention = useAttention(statuses, async (id, turn) => {
+    const res = await request('/api/term/' + encodeURIComponent(id) + '/seen', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ turn }), signal: AbortSignal.timeout(5000),
+    })
+    if (!res?.ok) throw new Error('已读同步失败')
+    const data: { seenSeq: number } = await res.json()
+    return data.seenSeq
+  })
   const loading = ref(true)
   const refreshing = ref(false)
   const loadError = ref('')
@@ -191,6 +250,7 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
   let settingsVersion = 0
   let appliedSettingsVersion = 0
   let refreshVersion = 0
+  let offlineThrough = 0
   let manualVersion = 0
   const inFlight = new Set<number>()
   const endedVersion = new Map<string, number>()
@@ -374,10 +434,11 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
     await saveOrder({ workspaces: [], sessions: {} })
   }
 
-  function applyStatus(item: StatusItem) {
-    if ((item.statusSeq ?? 0) < (statuses.get(item.id)?.statusSeq ?? 0)) return
+  function applyStatus(item: StatusItem, reset = false) {
+    if (!reset && (item.statusSeq ?? 0) < (statuses.get(item.id)?.statusSeq ?? 0)) return
     const status: SessionStatus = {
-      harness: item.harness, status: item.status,
+      harness: item.harness, status: item.status, parent: item.parent,
+      seenSeq: Math.max(statuses.get(item.id)?.seenSeq ?? 0, item.seenSeq ?? 0),
       statusSeq: item.statusSeq, attentionSeq: item.attentionSeq,
     }
     statuses.set(item.id, status)
@@ -415,10 +476,10 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
     attention.setFocused(document.visibilityState === 'visible' && document.hasFocus() ? id : undefined)
   }
 
-  async function refresh(opts?: { silent?: boolean }) {
+  async function refresh(opts?: { silent?: boolean; replace?: boolean }) {
     if (authExpired.value) return
     const silent = opts?.silent === true
-    if (silent && inFlight.has(refreshVersion)) return
+    if (silent && !opts?.replace && inFlight.has(refreshVersion)) return
     const version = ++refreshVersion
     pendingRefetch = false
     inFlight.add(version)
@@ -432,9 +493,14 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
     try {
       const res = await request('/api/term')
       if (!res) return
+      if (res.status === 503) {
+        const data = await res.json().catch(() => ({}))
+        if (version === refreshVersion && version > offlineThrough) loadError.value = data.error || 'herdr-core 不可用'
+        return
+      }
       if (!res.ok) throw new Error('HTTP ' + res.status)
       const list: SessionItem[] = await res.json()
-      if (version === refreshVersion && !authExpired.value) {
+      if (version === refreshVersion && version > offlineThrough && !authExpired.value) {
         const next = list.filter((row) => version > (endedVersion.get(row.id) ?? -1))
         const nextIds = new Set(next.map((row) => row.id))
         for (const row of rows.value) {
@@ -445,7 +511,7 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
         loadError.value = ''
       }
     } catch (e) {
-      if (version === refreshVersion && (!silent || !rows.value.length)) {
+      if (version === refreshVersion && version > offlineThrough && (!silent || !rows.value.length)) {
         loadError.value = e instanceof Error ? e.message : String(e)
       }
     } finally {
@@ -517,6 +583,8 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
     function connect() {
       clearRetry()
       if (stopped || authExpired.value || socket) return
+      let firstSnapshot = true
+      let available = true
       const knownAtConnect = new Set([...rows.value.map((row) => row.id), ...statuses.keys()])
       const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
       const current = socket = new WebSocket(`${protocol}//${location.host}/api/ws/events`)
@@ -526,11 +594,19 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
         if (socket !== current || typeof message.data !== 'string') return
         lastMsgAt = Date.now()
         let event: { type: 'ping' } | { type: 'session_ended'; id: string } |
+          { type: 'backend'; available: boolean; error?: string } |
           { type: 'snapshot'; items: StatusItem[] } | ({ type: 'status' } & StatusItem)
         try { event = JSON.parse(message.data) } catch { return }
         switch (event?.type) {
           case 'ping':
             if (current.readyState === WebSocket.OPEN) current.send('{"type":"pong"}')
+            break
+          case 'backend':
+            available = event.available
+            if (!available) {
+              offlineThrough = refreshVersion
+              loadError.value = event.error || 'herdr-core 不可用'
+            }
             break
           case 'session_ended':
             endSession(event.id)
@@ -541,19 +617,23 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
             if (!rows.value.some((row) => row.id === event.id)) refetchMissingMetadata()
             break
           case 'snapshot': {
+            if (!available) return
+            loadError.value = ''
             retryDelay = 1000
             cancelAuthProbe()
             const present = new Set(event.items.map((item) => item.id))
-            for (const id of knownAtConnect) {
+            for (const id of firstSnapshot ? knownAtConnect : [...statuses.keys()]) {
               if (!present.has(id)) endSession(id)
             }
-            attention.baseline(event.items)
             for (const item of event.items) {
-              if (!endedVersion.has(item.id)) applyStatus(item)
+              if (!endedVersion.has(item.id)) applyStatus(item, firstSnapshot)
             }
+            attention.baseline()
             const metadata = new Set(rows.value.map((row) => row.id))
             attention.pruneSeen(new Set([...metadata, ...statuses.keys()]))
-            if (event.items.some((item) => !metadata.has(item.id))) refetchMissingMetadata()
+            if (firstSnapshot && inFlight.has(refreshVersion)) void refresh({ silent: true, replace: true })
+            else if (event.items.some((item) => !metadata.has(item.id))) refetchMissingMetadata()
+            firstSnapshot = false
             break
           }
         }

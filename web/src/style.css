@@ -857,6 +857,8 @@ dialog.session-dialog[open]::backdrop {
 
 .terminal-menu-row:enabled:hover { background: var(--limpet-hover); color: var(--limpet-text); }
 .terminal-menu-row:enabled:active { background: var(--limpet-pressed); }
+.child-marker { flex: none; color: var(--limpet-muted); line-height: 1; }
+.terminal-switch-item[data-child] { padding-inline-start: 16px; }
 .terminal-switch-item { font-size: 12.5px; }
 .terminal-switch-item[aria-current="true"] { background: var(--limpet-hover); color: var(--limpet-text); }
 

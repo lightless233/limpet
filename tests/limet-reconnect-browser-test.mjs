@@ -13,17 +13,17 @@
 //   S5 无声失联：server → 浏览器方向停滞（没有任何帧到达）→ 60 秒内自行判定并接回
 //   S6 Shell 内 exit → 「会话已结束」，不再重连
 //   S7 列表里关闭会话 → 「会话已结束」
-//   S8 worker 被 kill -9 → 核对后「会话已结束」
+//   S8 非 keep 终态和 keep 信号恢复
 //   S9 移动视口（375）：接入、终端直接输入、快捷键、全屏草稿、显式发送和重连保稿
 //   S10 列表：表单提示与单会话关闭中状态
 //   S11 屏幕常亮：终端工具切换、刷新持久化、standalone 默认值
 // 设置环境变量 SHOTS=<目录> 时保存截图（接入后的桌面与移动视口各一张）。
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, rmSync, mkdirSync, mkdtempSync, writeFileSync, lstatSync } from 'node:fs'
 import { createServer, connect } from 'node:net'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { gunzipSync } from 'node:zlib'
+import assert from 'node:assert/strict'
 
 const PORT = Number(process.env.PORT || 4040)
 const BASE = `http://127.0.0.1:${PORT}`
@@ -33,15 +33,16 @@ if (!SERVER_BIN) throw new Error('请用 SERVER_BIN 指定本轮构建的测试�
 const runToken = `${Date.now().toString(36)}-${process.pid}`
 const testName = (label) => `${label}-${runToken}`
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const { LIMPET_HOME } = await import('./env.mjs') // 数据目录，随环境传给脚本起的 server
 const { homedir } = await import('node:os')
 const SHOTS = process.env.SHOTS // 截图目录（可选）
 const shot = (pg, name) => (SHOTS ? pg.screenshot({ path: join(SHOTS, name) }) : Promise.resolve())
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-let pass = true
+let total = 0
+let failed = 0
 const has = (n, ok, d) => {
   console.log(`  [${ok ? '通过' : '失败'}] ${n}${ok ? '' : ' —— ' + (d ?? '')}`)
-  if (!ok) pass = false
+  total++
+  if (!ok) failed++
 }
 
 async function loadPlaywright() {
@@ -66,7 +67,76 @@ async function loadPlaywright() {
   throw new Error('找不到可用的 Playwright（需要与已缓存 Chromium 匹配的版本）')
 }
 
-// ---- server 生命周期（只用普通信号——worker 自成会话，不受影响）----
+const LIMPET_HOME = join(homedir(), '.limpet-dev', 'e2e-' + runToken)
+const ids = []
+let control, root, coreId, env
+let homeCreated = false
+
+function invoke(...args) {
+  return JSON.parse(execFileSync('hc', ['--json', ...args], {
+    env, encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'inherit'],
+  }))
+}
+
+function verifyCore() {
+  const socket = env.LIMPET_HERDR_SOCKET
+  assert.ok(coreId && socket.startsWith(root + '/') && lstatSync(socket).isSocket())
+  assert.equal(invoke('server', 'status').core.id, coreId, '隔离实例身份变化')
+}
+
+function hc(...args) {
+  verifyCore()
+  return invoke(...args)
+}
+
+function remember(id) {
+  assert.match(id, /^t[0-9a-z]+$/)
+  assert.notEqual(id, control)
+  ids.push(id)
+  return id
+}
+
+function runTerminal(...args) {
+  return remember(hc('run', '--bg', ...args).address)
+}
+
+function startCore() {
+  root = mkdtempSync('/tmp/lt-')
+  const session = 'lt' + process.pid
+  const socket = join(root, 'herdr-core', session + '.sock')
+  assert.ok(Buffer.byteLength(socket) <= 107 && socket !== '/run/user/' + process.getuid() + '/herdr-core/default.sock')
+  env = { ...process.env, HC_SESSION: session, XDG_RUNTIME_DIR: root, XDG_CONFIG_HOME: join(root, 'config'),
+    XDG_DATA_HOME: join(root, 'data'), XDG_STATE_HOME: join(root, 'state'), ZDOTDIR: root,
+    LIMPET_HERDR_SOCKET: socket, LIMPET_HOME }
+  for (const key of ['HC_TERMINAL_SOCKET', 'HC_TERMINAL_ID', 'HC_SCOPE', 'HC_SOCKET']) delete env[key]
+  mkdirSync(dirname(LIMPET_HOME), { recursive: true })
+  mkdirSync(LIMPET_HOME, { mode: 0o700 })
+  homeCreated = true
+  writeFileSync(join(root, '.zshrc'), '')
+  const templates = join(env.XDG_CONFIG_HOME, 'herdr-core', 'templates')
+  mkdirSync(templates, { recursive: true })
+  writeFileSync(join(templates, 'e2e-shell.md'), '---\ndescription: E2E shell\ncommand: /bin/sh\n---\n')
+  const started = invoke('server', 'start')
+  const state = JSON.parse(readFileSync(join(env.XDG_STATE_HOME, 'herdr-core', session, 'core.json'), 'utf8'))
+  coreId = state.id
+  assert.equal(started.core.id, coreId)
+  verifyCore()
+  console.log('隔离实例', coreId, socket, LIMPET_HOME)
+  control = hc('run', '--bg', '--name', 'control', '/bin/cat').address
+  assert.match(control, /^t[0-9a-z]+$/)
+}
+
+async function until(check, message, timeout = 10000) {
+  const deadline = Date.now() + timeout
+  do {
+    const value = await check()
+    if (value) return value
+    await sleep(80)
+  } while (Date.now() < deadline)
+  throw new Error(message)
+}
+
+// ---- server 生命周期 ----
 let server = null
 async function portFree(port) {
   return new Promise((r) => {
@@ -76,9 +146,10 @@ async function portFree(port) {
   })
 }
 async function startServer() {
+  verifyCore()
   const child = server = spawn(SERVER_BIN, {
     cwd: repoRoot,
-    env: { ...process.env, LIMPET_ADDR: `127.0.0.1:${PORT}` },
+    env: { ...env, LIMPET_ADDR: `127.0.0.1:${PORT}` },
     stdio: ['ignore', 'inherit', 'inherit'],
   })
   let spawnError
@@ -184,13 +255,14 @@ const relayStall = () => {
 
 // ---- 浏览器侧小工具 ----
 let page
-const badgeSel = 'header [data-status]'
+const badgeSel = 'main[data-terminal-active=true] header [data-status]'
 const badgeText = async () => (await page.locator(badgeSel).first().textContent())?.trim()
 async function waitBadge(text, timeout = 15000) {
   await page.locator(badgeSel, { hasText: text }).first().waitFor({ state: 'visible', timeout })
   return badgeText()
 }
 async function createSession(name) {
+  verifyCore()
   const r = await fetch(`${BASE}/api/term`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -198,9 +270,7 @@ async function createSession(name) {
   })
   if (!r.ok) throw new Error(`创建测试会话失败 HTTP ${r.status}`)
   const { id } = await r.json()
-  if (!/^[0-9a-f]{16}$/.test(id)) throw new Error('未获得本轮测试会话 ID')
-  ids.push(id)
-  return id
+  return remember(id)
 }
 async function openInPage(name) {
   await page.goto(`${ORIGIN}/`)
@@ -211,7 +281,6 @@ async function typeLine(text) {
   await page.keyboard.type(text)
   await page.keyboard.press('Enter')
 }
-// 录制已改为稳态快照（spec 011），不再逐批落原始字节：命令是否到达 Shell
 // 改用独立标记文件探针（tee -a 追加整行），按整行精确计数。
 const markFile = join(LIMPET_HOME, `marks-${runToken}.txt`)
 const shq = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`
@@ -227,7 +296,6 @@ async function markCount(marker, want, timeout = 8000) {
     await sleep(150)
   }
 }
-const workerSock = (id) => join(LIMPET_HOME, 'workers', `${id}.sock`)
 const uploadURL = `${ORIGIN}/api/uploads`
 const png = {
   name: 'screenshot.png', mimeType: 'image/png',
@@ -261,15 +329,6 @@ async function pasteImage(target) {
     return !el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
   }, [...png.buffer])
 }
-// worker socket 消失意味着退出必落盘已完成（socket 在最终落盘之后才移除）。
-async function waitSocketGone(id, timeout = 15000) {
-  const t0 = Date.now()
-  for (;;) {
-    if (!existsSync(workerSock(id))) return true
-    if (Date.now() - t0 > timeout) return false
-    await sleep(100)
-  }
-}
 async function seeBadge(text, within = 6000) {
   const t0 = Date.now()
   while (Date.now() - t0 < within) {
@@ -286,14 +345,14 @@ if (!existsSync(join(repoRoot, 'web', 'dist', 'index.html'))) { console.error('�
 
 const { chromium } = await loadPlaywright()
 let browser
-const ids = []
 try {
+  startCore()
   await startServer()
   relay.listen(PORT + 2, '127.0.0.1')
   try {
-    browser = await chromium.launch({ headless: true })
+    browser = await chromium.launch({ env, headless: true })
   } catch {
-    browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] })
+    browser = await chromium.launch({ env, headless: true, args: ['--no-sandbox'] })
   }
   const desktop = await (await browser.newContext({ viewport: { width: 1100, height: 700 } })).newPage()
   page = desktop
@@ -376,6 +435,10 @@ try {
   await page.locator(`li[data-session-id="${s1}"] .session-entry`).waitFor({ state: 'visible' })
   has('重新登录后刷新能恢复列表', true)
 
+  await coreScenarios(browser)
+  page = desktop
+  await desktop.bringToFront()
+
   // ---- S5 ----
   console.log('S5 无声失联（约 1 分钟）')
   await openInPage('重连-S1')
@@ -420,21 +483,6 @@ try {
   await sleep(6000)
   has('6 秒后仍是「会话已结束」（不再重连）', (await badgeText()) === '会话已结束', await badgeText())
   has('列表里已无该会话', !(await listHas(s1)))
-  // worker socket 消失 = 退出必落盘已完成，冷读取双格式快照核验。
-  has('worker socket 已消失（最终落盘完成）', await waitSocketGone(s1, 20000))
-  const vt = gunzipSync(readFileSync(join(LIMPET_HOME, 'history', `${s1}.vt.gz`))).toString('latin1')
-  const txt = gunzipSync(readFileSync(join(LIMPET_HOME, 'history', `${s1}.txt.gz`))).toString('utf8')
-  for (const m of ['MARK-1', 'MARK-2', 'MARK-5', 'MARK-EXIT']) {
-    has(`纯文本快照包含 ${m}`, txt.includes(m))
-  }
-  has('纯文本快照不含 ANSI 转义序列', !txt.includes('\x1b'))
-  has('VT 快照不含 OSC 4 调色板', !vt.includes('\x1b]4;'))
-  has(
-    '未生成 .log / .meta',
-    !existsSync(join(LIMPET_HOME, 'history', `${s1}.log`)) &&
-      !existsSync(join(LIMPET_HOME, 'history', `${s1}.meta`)),
-  )
-
   // ---- S7 ----
   console.log('S7 列表里关闭会话')
   const s7 = await createSession('重连-S7')
@@ -444,16 +492,40 @@ try {
   has('会话被关闭 → 页面「会话已结束」', true)
 
   // ---- S8 ----
-  console.log('S8 worker 被 kill -9')
-  const s8 = await createSession('重连-S8')
-  await openInPage('重连-S8')
-  const binaryName = basename(SERVER_BIN).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const binaryPattern = binaryName.replace(/[a-zA-Z]/, (letter) => `[${letter}]`)
-  const wpid = execFileSync('pgrep', ['-f', '--', `(^|/)${binaryPattern} worker ${s8}$`], { encoding: 'utf8' }).trim()
-  if (!/^[1-9][0-9]*$/.test(wpid)) throw new Error('预期找到唯一的测试 worker PID')
-  process.kill(Number(wpid), 'SIGKILL')
-  await waitBadge('会话已结束')
-  has('worker 消失 → 核对后进入「会话已结束」', true)
+  console.log('S8 非 keep 终态与 keep 自动恢复')
+  for (const keep of [false, true]) {
+    const id = runTerminal(...(keep ? ['--keep'] : []), '/bin/sh', '-i')
+    await page.goto(ORIGIN)
+    await page.locator('li[data-session-id="' + id + '"] .session-entry').click()
+    await waitBadge('已连接')
+    const before = hc('get', id)
+    assert.equal(before.address, id)
+    assert.equal(before.keep, keep)
+    assert.ok(Number.isInteger(before.pid) && before.pid > 1)
+    const previous = wsOpens
+    await page.evaluate(() => {
+      window.ended = false
+      const badge = document.querySelector('main[data-terminal-active=true] [data-status]')
+      new MutationObserver(records => {
+        if (records.some(record => record.oldValue === 'ended') || badge.dataset.status === 'ended') window.ended = true
+      }).observe(badge, { attributes: true, attributeOldValue: true, attributeFilter: ['data-status'] })
+    })
+    const current = hc('get', id)
+    assert.equal(current.pid, before.pid)
+    process.kill(current.pid, 'SIGKILL')
+    if (!keep) {
+      await waitBadge('会话已结束')
+      has('非 keep 信号退出后进入终态', hc('get', id).state === 'finished')
+    } else {
+      await until(() => {
+        const after = hc('get', id)
+        return after.state === 'live' && after.pid && after.pid !== before.pid && wsOpens > previous
+      }, 'keep 终端未恢复并发起重连', 20000)
+      await waitBadge('已连接')
+      await typeLine(markLine('KEEP'))
+      has('keep 更换进程并自动接回，未误报结束且输入到达', await markCount('KEEP', 1) === 1 && !await page.evaluate(() => window.ended))
+    }
+  }
 
   // ---- S9 ----
   console.log('S9 移动视口 375')
@@ -478,7 +550,10 @@ try {
     })
   })
   const s9 = await createSession('重连-S9')
+  const initialCols = hc('get', s9).cols
   await openInPage('重连-S9')
+  has('375px 默认全宽且未缩窄远端', initialCols >= 120 && hc('get', s9).cols === initialCols &&
+    await page.getByRole('button', { name: '全宽显示' }).getAttribute('aria-pressed') === 'true')
   has('移动视口下徽标为「已连接」', (await badgeText()) === '已连接', await badgeText())
   const action = (name) => page.getByRole('button', { name, exact: true })
   const active = page.locator('main[data-terminal-active="true"]')
@@ -540,6 +615,7 @@ try {
   await typeLine(markLine('MARK-9'))
   has('移动视口下按键到达 Shell', (await markCount('MARK-9', 1)) === 1)
 
+  has('锁宽输入后远端仍保持原宽', hc('get', s9).cols === initialCols)
   await action('草稿').click()
   const draft = page.getByRole('textbox', { name: '终端输入' })
   const send = action('发送')
@@ -1296,24 +1372,192 @@ try {
       console.error(error)
     }
   }
-  for (const id of ids) {
-    await cleanup(`关闭测试会话 ${id}`, async () => {
-      const response = await fetch(`${BASE}/api/term/${id}/close`, { method: 'POST' })
-      if (!response.ok && response.status !== 404) {
-        throw new Error(`HTTP ${response.status}: ${await response.text()}`)
-      }
+  await cleanup('关闭测试浏览器', () => browser?.close())
+  relayCut()
+  if (relay.listening) relay.close()
+  await cleanup('停止测试 server', stopServer)
+  if (coreId) {
+    for (const id of ids.reverse()) {
+      await cleanup('关闭测试终端 ' + id, () => {
+        if (hc('get', id).state === 'live') hc('kill', id)
+      })
+    }
+    await cleanup('核对清理结果', async () => {
+      await until(() => ids.every(id => hc('get', id).state === 'finished'), '有测试终端仍在运行')
+      has('按清单清理 ' + ids.length + ' 个测试终端，对照终端仍 live', hc('get', control).state === 'live')
+    })
+    await cleanup('停止隔离 core', () => {
+      assert.equal(hc('server', 'stop').stopped, true)
+      coreId = undefined
     })
   }
-  // 有界等待本轮创建的 worker 全部退出（socket 消失），替代固定时长的盲等。
-  const t0 = Date.now()
-  while (Date.now() - t0 < 15000 && ids.some((id) => existsSync(workerSock(id)))) await sleep(100)
-  const survivors = ids.filter((id) => existsSync(workerSock(id)))
-  has('清理本轮 worker sockets', survivors.length === 0, survivors.join(', '))
-  await cleanup('关闭测试浏览器', () => browser?.close())
-  relay.close()
-  await cleanup('停止测试 server', stopServer)
-  for (const path of uploaded) await cleanup('清理本轮上传图片', () => rmSync(path))
-  await cleanup('清理输入标记', () => rmSync(markFile, { force: true }))
+  if (root && !coreId) await cleanup('清理独立 XDG 目录', () => rmSync(root, { recursive: true }))
+  if (homeCreated) await cleanup('清理本轮数据', () => rmSync(LIMPET_HOME, { recursive: true }))
 }
-console.log(pass ? '=> 通过' : '=> 失败')
-process.exit(pass ? 0 : 1)
+console.log('=> 通过 ' + (total - failed) + '/' + total + '，失败 ' + failed + '/' + total)
+process.exit(failed ? 1 : 0)
+
+async function coreScenarios(browser) {
+  console.log('HC 父子层级、窄屏与项目面板')
+  const parent = runTerminal('--name', 'parent', '/bin/sh', '-i')
+  const child = runTerminal('--name', 'child', '--parent', parent, '--no-notify', '/bin/sh', '-i')
+  const childSelector = '[data-session-id="' + child + '"]'
+  async function checkTree(container, label) {
+    const childRow = container.locator(childSelector)
+    await childRow.waitFor({ state: 'visible', timeout: 6000 })
+    const metrics = await childRow.evaluate(el => {
+      const row = el.closest('li')
+      const previous = row.previousElementSibling
+      const parent = previous?.matches('[data-session-id]') ? previous : previous?.querySelector('[data-session-id]')
+      const name = el.querySelector('.session-name')
+      const marker = el.querySelector('.child-marker')
+      const rect = name.getBoundingClientRect()
+      return {
+        parent: parent?.dataset.sessionId, child: el.dataset.child, marker: marker?.textContent,
+        indent: rect.left - parent?.querySelector('.session-name').getBoundingClientRect().left,
+        text: name.textContent, width: rect.width,
+        fits: [el, row, name, row.parentElement, document.documentElement].every(node => node.scrollWidth <= node.clientWidth),
+        nowrap: getComputedStyle(name).whiteSpace === 'nowrap',
+      }
+    })
+    has(label + ' 子终端紧随父级、缩进且文字无截断或横溢',
+      metrics.parent === parent && metrics.child === 'true' && metrics.marker === '↳' &&
+      metrics.indent > 0 && metrics.text === 'child' && metrics.width > 30 && metrics.fits && metrics.nowrap,
+      JSON.stringify(metrics))
+  }
+  const narrow = await browser.newPage({ viewport: { width: 1100, height: 720 } })
+  await narrow.addInitScript(() => localStorage.setItem('limpet.sidebar-layout', JSON.stringify({ width: 220, collapsed: false })))
+  page = narrow
+  await page.goto(ORIGIN)
+  const aside = page.getByRole('complementary', { name: '会话列表' })
+  has('桌面 220px 侧栏与壳层入口', await page.getByRole('heading', { name: 'Limpet', exact: true }).isVisible() &&
+    await aside.getByRole('button', { name: '新建会话', exact: true }).isVisible() &&
+    await aside.evaluate(el => el.clientWidth <= 220 && el.clientWidth >= 218))
+  await checkTree(aside, '桌面')
+  await aside.locator(childSelector + ' .session-entry').click()
+  await waitBadge('已连接')
+  await typeLine('cd ' + shq(LIMPET_HOME) + ' && ' + markLine('CHILD-DESKTOP'))
+  has('桌面子终端正常输入', await markCount('CHILD-DESKTOP', 1) === 1)
+  await until(async () => (await (await fetch(BASE + '/api/term')).json()).some(s => s.id === child && s.cwd.endsWith('/e2e-' + runToken)), '子终端 cd 未刷新')
+  await page.getByRole('button', { name: '项目文件', exact: true }).click()
+  await page.getByRole('button', { name: '文件', exact: true }).click()
+  const file = page.locator('.project-row').filter({ hasText: basename(markFile) })
+  await file.click({ timeout: 6000 })
+  await page.getByText('CHILD-DESKTOP', { exact: false }).filter({ visible: true }).first().waitFor({ timeout: 6000 })
+  has('ProjectPanel 跟随子终端 cd 并打开实际标记文件', await page.locator('.project-panel-body').innerText().then(text => text.includes('CHILD-DESKTOP')))
+  await page.getByRole('button', { name: '关闭项目面板' }).click()
+  await aside.getByRole('button', { name: '收起侧边栏' }).click()
+  has('Icon Rail 展示子项标记', await aside.locator(childSelector + ' .rail-child').isVisible())
+  await narrow.close()
+
+  page = await browser.newPage({ viewport: { width: 375, height: 812 }, isMobile: true, hasTouch: true })
+  await page.goto(ORIGIN)
+  await checkTree(page.locator('aside'), '375px 列表')
+  await page.locator('li[data-session-id="' + parent + '"] .session-entry').click()
+  await waitBadge('已连接')
+  await page.getByRole('button', { name: '切换会话' }).click()
+  const menu = page.locator('[id$="-quick-switch"]:popover-open')
+  await checkTree(menu, '375px 快速切换')
+  await page.setViewportSize({ width: 360, height: 800 })
+  await checkTree(menu, '360px 快速切换')
+  await page.setViewportSize({ width: 375, height: 812 })
+  await menu.locator(childSelector).click()
+  await page.locator('main[data-terminal-active=true]' + childSelector + ' [data-status=connected]').waitFor()
+  await page.locator('main[data-terminal-active=true] .terminal-frame').tap({ position: { x: 140, y: 160 } })
+  await typeLine(markLine('CHILD-MOBILE'))
+  has('手机切换至子终端后输入正常', await markCount('CHILD-MOBILE', 1) === 1)
+  await page.close()
+
+  console.log('HC 跨端已读')
+  const done = name => runTerminal('--name', name, '--parent', parent, '--no-notify', '/bin/sh', '-c',
+    String.raw`printf '\033]7501;state=working\033\\'; sleep .3; printf '\033]7501;state=done\033\\'; exec /bin/cat`)
+  const opened = done('opened')
+  const remote = done('remote')
+  const completed = async id => until(() => {
+    const term = hc('get', id)
+    return term.status?.state === 'done' && term.turn > 0 && term.turn
+  }, '缺少真实 done 轮次 ' + id)
+  const openedTurn = await completed(opened)
+  const remoteTurn = await completed(remote)
+  page = await browser.newPage({ viewport: { width: 1100, height: 720 } })
+  await page.addInitScript(() => {
+    localStorage.setItem('limpet.sidebar-layout', JSON.stringify({ width: 220, collapsed: false }))
+    window.sweeps = 0
+    document.addEventListener('animationstart', e => {
+      if (e.target.matches('.completion-sweep, .new-check')) window.sweeps++
+    }, true)
+  })
+  await page.goto(ORIGIN)
+  const unreadRow = id => page.locator('li[data-session-id="' + id + '"][data-unread=true]')
+  for (const id of [opened, remote]) await unreadRow(id).waitFor({ timeout: 4000 })
+  has('首屏两个历史未读显示红点、无完成动画',
+    await page.locator('.completion-sweep, .new-check').count() === 0 && await page.evaluate(() => !window.sweeps) &&
+    await unreadRow(opened).locator('.session-connection').evaluate(el => {
+      const sample = document.createElement('span')
+      sample.style.background = 'var(--limpet-danger)'
+      document.body.appendChild(sample)
+      const red = getComputedStyle(el).backgroundColor === getComputedStyle(sample).backgroundColor
+      sample.remove()
+      return red
+    }))
+  has('220px 子终端名称和已完成徽标同排且可读', await unreadRow(opened).evaluate(el => {
+    const name = el.querySelector('.session-name')
+    const badge = el.querySelector('.session-status-label')
+    return el.dataset.child === 'true' && badge?.textContent.trim() === '已完成' &&
+      [el, name, badge].every(node => node.scrollWidth <= node.clientWidth && node.clientWidth > 0) &&
+      name.getBoundingClientRect().right <= badge.getBoundingClientRect().left &&
+      Math.abs(name.getBoundingClientRect().top - badge.getBoundingClientRect().top) < 6
+  }))
+  hc('label', remote, 'herdr.seen=' + remoteTurn)
+  await unreadRow(remote).waitFor({ state: 'detached', timeout: 3000 })
+  has('桌面已读推送后仅对应红点消退', await page.locator('li[data-session-id="' + remote + '"]').isVisible() && await unreadRow(opened).isVisible())
+  await unreadRow(opened).locator('.session-entry').click()
+  await waitBadge('已连接')
+  await until(() => hc('get', opened).labels['herdr.seen'] === String(openedTurn), '网页未回写实际 turn')
+  has('网页查看后 hc get 确认已读轮次', await unreadRow(opened).count() === 0)
+  await page.close()
+
+  console.log('HC 模板')
+  const templates = await (await fetch(BASE + '/api/templates')).json()
+  has('API 返回临时模板', templates.some(entry => entry.name === 'e2e-shell' && entry.description === 'E2E shell'))
+  page = await browser.newPage()
+  await page.goto(ORIGIN)
+  await page.locator('aside').getByRole('button', { name: '新建会话', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '新建会话' })
+  await dialog.getByRole('combobox', { name: 'hc 模板' }).selectOption('e2e-shell')
+  has('模板支持初始任务', await dialog.getByLabel('初始任务').isVisible())
+  const created = page.waitForResponse(r => r.url() === ORIGIN + '/api/term' && r.request().method() === 'POST')
+  verifyCore()
+  await dialog.getByRole('button', { name: '确定' }).click()
+  const response = await created
+  const result = await response.json()
+  assert.ok(response.ok(), JSON.stringify(result))
+  const id = remember(result.id)
+  await waitBadge('已连接')
+  has('网页创建并打开指定模板终端', hc('get', id).template === 'e2e-shell' &&
+    await page.locator('main[data-terminal-active=true]').getAttribute('data-session-id') === id)
+
+  const workspace = page.locator('section[data-workspace-key="/tmp"]')
+  await workspace.locator('.workspace-heading').hover()
+  await workspace.getByRole('button', { name: '在此工作区新建：临时工作区' }).click()
+  await page.locator('.action-popover:popover-open').getByRole('button', { name: 'e2e-shell' }).click()
+  const task = 'echo manual-task'
+  await dialog.getByLabel('初始任务').fill(task)
+  has('快捷菜单带入模板与工作目录', await dialog.getByLabel('工作目录').inputValue() === '/tmp' &&
+    await dialog.getByRole('combobox').inputValue() === 'e2e-shell')
+  // 模拟上游首条任务未送达，仅检查前端，不向 Shell 投递这条任务。
+  let posts = 0
+  await page.route(ORIGIN + '/api/term', async route => {
+    if (route.request().method() !== 'POST') return route.continue()
+    posts++
+    assert.deepEqual(route.request().postDataJSON(), { name: '', cwd: '/tmp', template: 'e2e-shell', task })
+    await route.fulfill({ json: { ...result, firstMessage: { sent: false, reason: 'busy' } } })
+  })
+  await dialog.getByRole('button', { name: '确定' }).click()
+  const notice = page.getByRole('dialog', { name: '初始任务未送达' })
+  await notice.waitFor({ timeout: 4000 })
+  has('模拟未送达后展示原因并保留原文和复制入口，仅创建一次', posts === 1 &&
+    await notice.getByRole('alert').textContent() === 'busy' &&
+    await notice.getByRole('textbox').inputValue() === task && await notice.getByRole('button', { name: '复制' }).isVisible())
+  await page.close()
+}

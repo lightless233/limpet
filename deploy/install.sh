@@ -5,9 +5,9 @@
 #   deploy/install.sh [安装目录]        默认 /opt/limpet
 #
 # 步骤：构建前端 → 发布构建（内嵌前端、写入版本）→ 原子替换安装目录里的二进制 →
-#       维护本地 CLI 入口 → 生成单元文件 → 注册、启用并重启服务。
+#       清理旧软链 → 生成单元文件 → 注册、启用并重启服务。
 # 服务监听 127.0.0.1:${LIMPET_PORT:-13000}，数据目录是 ~/.limpet。重启服务不影响已有会话
-# （worker 在各自的 systemd 单元里）。详见 deploy/README.md。
+# （终端由 herdr-core 托管）。详见 deploy/README.md。
 set -eu
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -21,26 +21,6 @@ fail() {
   exit 1
 }
 
-check_cli_entry() {
-  if [ ! -L "$cli_link" ] && [ -e "$cli_link" ]; then
-    fail "$cli_link 已存在且不是符号链接，请先移开该文件"
-  fi
-}
-
-link_cli() {
-  mkdir -p "$cli_dir"
-  check_cli_entry
-  if [ -L "$cli_link" ]; then
-    ln -sfnT "$install_dir/limpet-server" "$cli_link"
-  else
-    ln -sT "$install_dir/limpet-server" "$cli_link"
-  fi
-  case ":${PATH:-}:" in
-    *":$cli_dir:"*) ;;
-    *) echo "提示：将 $cli_dir 加入 PATH 后可直接运行 limpet。" ;;
-  esac
-}
-
 command -v go >/dev/null 2>&1 || fail "缺少 go"
 command -v pnpm >/dev/null 2>&1 || fail "缺少 pnpm"
 systemctl --user show-environment >/dev/null 2>&1 || fail "systemd 用户管理器不可用"
@@ -50,13 +30,7 @@ if [ ! -d "$install_dir" ]; then
 fi
 [ -w "$install_dir" ] || fail "安装目录 $install_dir 对当前用户不可写（权限见上一条提示）"
 install_dir=$(cd "$install_dir" && pwd -P)
-cli_dir="$HOME/.local/bin"
-cli_link="$cli_dir/limpet"
-check_cli_entry
-
-# libghostty-vt 的 .pc 不在 pkg-config 的默认搜索路径里；不带上它，构建缓存一失效 go build 就失败。
-: "${LIMPET_PKG_CONFIG:=$HOME/.local/opt/limpet-toolchain/install-1.0.1/usr/lib/pkgconfig}"
-export PKG_CONFIG_PATH="$LIMPET_PKG_CONFIG${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+cli_link="$HOME/.local/bin/limpet"
 
 echo "→ 构建前端"
 (cd "$repo/web" && pnpm build >/dev/null)
@@ -64,10 +38,13 @@ echo "→ 构建前端"
 echo "→ 发布构建（内嵌前端）"
 version=$(git -C "$repo" describe --always --dirty 2>/dev/null || echo unknown)
 tmp="$install_dir/.limpet-server.tmp"
-(cd "$repo" && go build -tags limpet_embed -ldflags "-X main.version=$version" -o "$tmp" ./server)
+(cd "$repo" && CGO_ENABLED=0 go build -tags limpet_embed -ldflags "-X main.version=$version" -o "$tmp" ./server)
 chmod 755 "$tmp"
 mv "$tmp" "$install_dir/limpet-server"
-link_cli
+if [ -L "$cli_link" ] && [ "$(readlink -f "$cli_link")" = "$install_dir/limpet-server" ]; then
+  rm "$cli_link"
+  echo "已移除旧入口 $cli_link，本地终端请改用 hc。"
+fi
 
 echo "→ 生成单元文件"
 # WSL 会话基线：systemd 不继承 WSL 会话环境，而缺 UTF-8 locale 时会话里的中文会出错。
@@ -86,8 +63,6 @@ Type=exec
 WorkingDirectory=$install_dir
 ExecStart=$install_dir/limpet-server
 Environment=LIMPET_ADDR=127.0.0.1:$port
-# worker 必须经 systemd-run 进入自己的单元；留在本单元的控制组里会随服务停止被一并清理（spec 003）。
-Environment=LIMPET_WORKER_LAUNCH=systemd-run
 Environment=LANG=$lang
 UNIT
   if [ -n "${WSL_DISTRO_NAME:-}" ]; then echo "Environment=WSL_DISTRO_NAME=$WSL_DISTRO_NAME"; fi

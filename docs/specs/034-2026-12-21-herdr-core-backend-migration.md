@@ -1,7 +1,7 @@
 # Spec 034 后端迁移至 `herdr-core` 与父子终端视图
 
 - 日期：2026-12-21
-- 状态：已通过设计审计（0 阻断，待实施）
+- 状态：已实现（已验收提交，未执行生产上线）
 - 路线定位：后端迁移 + 手机 Chat 视图三阶段路线中的第 1 阶段（后续为 [Spec 035](035-2026-12-21-chat-mode-and-agy-adapter.md) Chat 框架 + `agy`、[Spec 036](036-2026-12-21-codex-chat-adapter.md) `codex` Chat）
 - 前置实证基线（2026-12-21 本机实测 `herdr-core 0.1.23`）：
   - **传输协议**：本机默认 socket `${XDG_RUNTIME_DIR}/herdr-core/default.sock` 支持 OpenRPC generation 1 与 `hello(framed: true)` 9 字节帧头 `[channel u32 LE][kind u8][len u32 LE][payload]`（`0=DATA`、`1=CREDIT`、`2=CLOSE`、`3=RESIZE`、`4=FOCUS`、`5=FACTS`、`6=AUTOMATIC_INPUT`、`7=SIZE_CONTROL`）。

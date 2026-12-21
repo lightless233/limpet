@@ -35,7 +35,7 @@ function probeRenderer(): 'dom' | 'webgl' {
 </script>
 
 <script setup lang="ts">
-// 终端视图：xterm.js ↔ WebSocket ↔ Go(worker PTY)。
+// 终端视图：xterm.js ↔ WebSocket ↔ Go ↔ herdr-core。
 // 帧约定：二进制帧 = 终端 I/O；文本帧 = 控制 JSON（后端→ready/size/ping，前端→resize/pong）。
 // 接入由调用方给定的会话 ID 直接进行（会话已在列表中创建）。
 // 断线自动重连（spec 005）：网络抖动、切网、锁屏恢复、server 重启之后自动接回原会话。
@@ -449,7 +449,7 @@ async function connect(launchMode: LaunchMode = 'auto', widthOptions: WidthLaunc
   }
 }
 
-// 断线分流：1000 是会话结束；其余（1006 网络断开或握手失败、1011 worker 连接异常、
+// 断线分流：1000 是会话结束；其余（1006 网络断开或握手失败、1011 上游连接异常、
 // 4001 慢连接被丢弃、4002 心跳超时）先核对会话是否还在，再决定重连还是进入终态。
 async function finishConnection(outcome: { code: number } | { error: unknown }) {
   if (unmounted) return
@@ -731,7 +731,7 @@ function fitLayout(current: Connection, terminal: Terminal, initial = false) {
 function fitTerminal(terminal: Terminal, fit: FitAddon, mobileSize?: Dimensions) {
   const size = mobileSize ?? fit.proposeDimensions()
   if (!size || !Number.isFinite(size.cols) || !Number.isFinite(size.rows)) return false
-  // FitAddon 允许一行，超大浏览器也能测出超过 worker 协议上限的尺寸。
+  // FitAddon 允许一行，超大浏览器也能测出超过尺寸协议上限的尺寸。
   const cols = Math.min(500, size.cols)
   const rows = Math.min(200, Math.max(2, size.rows))
   if (cols !== terminal.cols || rows !== terminal.rows) {
@@ -923,7 +923,7 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
   })
   term.value = terminal
   try {
-    // 拦截老 worker 快照里的 OSC 4 调色板覆写，守住前端深/浅色 ANSI 16 色主题；
+    // 拦截重绘里的 OSC 4 调色板覆写，守住前端深/浅色 ANSI 16 色主题；
     // 返回 true 吞掉调色板写入，含 ? 的查询放行给 xterm 默认处理。
     terminal.parser.registerOscHandler(4, (data) => !data.includes('?'))
     registerClipboardOsc(terminal, () => current.parsedClipboardEpoch, (data, epoch) => {
@@ -1004,7 +1004,7 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
       return false
     })
     if (!current.mountedLocked) {
-      // Older workers omit the grid size. Initialize the local grid before replay.
+      // Initialize the local grid before replay when the size is absent.
       if (!remoteSize) fitLayout(current, terminal, true)
       current.pendingFit = true
     }
@@ -2479,7 +2479,7 @@ function reloadPage() {
         <AppIcon name="bottom" />
       </button>
       <button class="icon-btn" :aria-pressed="fullWidthActive" aria-label="全宽显示"
-        :title="supportsFullWidth === false ? '旧版 worker 不支持全宽显示' : fullWidthActive ? '退出全宽显示' : '全宽显示'"
+        :title="supportsFullWidth === false ? '当前终端不支持全宽显示' : fullWidthActive ? '退出全宽显示' : '全宽显示'"
         :disabled="status !== 'connected' || !supportsFullWidth" @click="toggleFullWidth">
         <AppIcon name="fullWidth" />
       </button>
@@ -2507,12 +2507,13 @@ function reloadPage() {
           <ul class="grid gap-1">
             <li v-for="session in group.items" :key="session.id" class="min-w-0">
               <button class="terminal-menu-row terminal-switch-item w-full min-w-0" :aria-current="session.id === sessionId ? 'true' : undefined"
-                :data-session-status="switchStatus(session)"
+                :data-session-status="switchStatus(session)" :data-child="session.child" :data-session-id="session.id"
                 :disabled="session.id === sessionId" @click="emit('openSession', session.id, session.name)">
+                <span v-if="session.child" class="child-marker" aria-hidden="true">↳</span>
                 <span class="size-1.5 shrink-0 rounded-full" aria-hidden="true"
-                  :class="switchStatus(session) ? 'bg-[var(--limpet-status-color)]' :
+                  :class="unread.has(session.id) ? 'bg-[var(--limpet-danger)]' : switchStatus(session) ? 'bg-[var(--limpet-status-color)]' :
                     session.attached ? 'bg-[var(--limpet-accent)]' : 'bg-[var(--limpet-muted)]'"></span>
-                <span class="min-w-0 flex-1 truncate">{{ session.name }}</span>
+                <span class="session-name min-w-0 flex-1 truncate">{{ session.name }}</span>
                 <SessionStatus v-if="session.status && switchStatus(session)" :status="session.status" compact />
               </button>
             </li>
@@ -2590,7 +2591,7 @@ function reloadPage() {
         </button>
       </div>
       <p v-if="supportsFullWidth === false" role="status" class="terminal-setting-hint mt-2 text-[var(--limpet-subtle)]">
-        旧版 worker 不支持全宽显示
+        当前终端不支持全宽显示
       </p>
     </div>
 

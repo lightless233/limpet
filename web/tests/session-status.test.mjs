@@ -3,7 +3,7 @@ import { setImmediate, setTimeout } from 'node:timers/promises'
 import { test } from 'node:test'
 import { tabAttention } from '../src/attention.ts'
 import { terminalIme } from '../src/terminal-ime.ts'
-import { formatRelativeTime, groupSessions, parseValidTime, useSessions } from '../src/sessions.ts'
+import { formatRelativeTime, groupSessions, workspaceSessionIds, undeliveredTask, parseValidTime, useSessions } from '../src/sessions.ts'
 
 const status = (id, statusSeq, state, attentionSeq = 0) => ({
   id, statusSeq, attentionSeq,
@@ -24,6 +24,7 @@ function browser(t) {
   window.setInterval = globalThis.setInterval
   const sockets = []
   const lists = []
+  const writes = []
   const auth = []
   const workspaceReads = []
   const workspaceCloses = []
@@ -52,11 +53,12 @@ function browser(t) {
       if (path === '/api/order') return Promise.resolve(Response.json({ workspaces: [], sessions: {} }))
       const response = Promise.withResolvers()
       if (path === '/api/settings') auth.push({ ...response, signal: init.signal })
+      else if (path.endsWith('/seen')) writes.push({ ...response, path, body: JSON.parse(init.body) })
       else if (path === '/api/workspaces/open') workspaceReads.push(response)
       else if (path === '/api/workspaces/close') workspaceCloses.push({ ...response, body: JSON.parse(init.body) })
       else {
         assert.equal(path, '/api/term')
-        lists.push({ reply: (items) => response.resolve(Response.json(items)) })
+        lists.push({ reply: (items, status = 200) => response.resolve(Response.json(items, { status })) })
       }
       return response.promise
     },
@@ -75,7 +77,7 @@ function browser(t) {
   })
 
   return {
-    sockets, lists, auth, requests, storage, workspaceReads, workspaceCloses,
+    sockets, lists, writes, auth, requests, storage, workspaceReads, workspaceCloses,
     connect(store) {
       stop?.()
       stop = store.startAutoRefresh(() => active)
@@ -94,7 +96,7 @@ function browser(t) {
   }
 }
 
-test('HTTP is outside the unique first WS baseline; reload preserves unread', async (t) => {
+test('historical unread survives HTTP, first snapshot and reload without a sweep', async (t) => {
   const env = browser(t)
   const store = useSessions()
   const ws = env.connect(store)
@@ -103,17 +105,19 @@ test('HTTP is outside the unique first WS baseline; reload preserves unread', as
   env.lists[0].reply([row('a', historical)])
   await initial
   assert.equal(env.seen(), null)
-  assert.equal(store.unread.value.size, 0)
+  assert.deepEqual([...store.unread.value], ['a'])
+  assert.equal(store.completions.size, 0)
 
   ws.message({ type: 'snapshot', items: [historical] })
-  assert.deepEqual(env.seen(), { initialized: true, seen: { a: 2 } })
-  assert.equal(store.unread.value.size, 0)
+  assert.equal(env.seen(), null)
+  assert.deepEqual([...store.unread.value], ['a'])
+  assert.equal(store.completions.size, 0)
   const fresh = status('a', 3, 'done', 3)
   ws.message({ type: 'status', ...fresh })
   assert.deepEqual([...store.unread.value], ['a'])
   assert.equal(store.completions.get('a'), 3)
   ws.message({ type: 'status', ...status('a', 4, 'blocked', 4) })
-  ws.message({ type: 'status', ...status('a', 5, 'done', 2) })
+  ws.message({ type: 'status', ...status('a', 5, 'done', 2), seenSeq: 2 })
   assert.equal(store.unread.value.size, 0)
   assert.equal(store.completions.has('a'), false)
 
@@ -122,7 +126,8 @@ test('HTTP is outside the unique first WS baseline; reload preserves unread', as
   const reloadWS = env.connect(reloaded)
   reloadWS.message({ type: 'snapshot', items: [{ ...fresh, statusSeq: 6 }] })
   assert.deepEqual([...reloaded.unread.value], ['a'])
-  assert.equal(env.seen().seen.a, 2)
+  assert.equal(reloaded.completions.size, 0)
+  assert.equal(env.seen(), null)
 })
 
 test('empty first snapshot fixes the baseline and later snapshots count new alerts', (t) => {
@@ -130,7 +135,7 @@ test('empty first snapshot fixes the baseline and later snapshots count new aler
   const store = useSessions()
   const ws = env.connect(store)
   ws.message({ type: 'snapshot', items: [] })
-  assert.deepEqual(env.seen(), { initialized: true, seen: {} })
+  assert.equal(env.seen(), null)
 
   ws.disconnect(4001)
   assert.equal(env.auth.length, 1)
@@ -550,4 +555,111 @@ test('workspace close reconciles confirmed IDs even on a failed final cleanup', 
   env.workspaceReads[0].resolve(Response.json([]))
   env.lists[0].reply([])
   await setImmediate()
+})
+
+test('root order moves a whole subtree; closing uses actual directories', () => {
+  const root = row('root', { cwd: '/a' })
+  const child = row('child', { parent: 'root', cwd: '/b' })
+  const grand = row('grand', { parent: 'child', cwd: '/c' })
+  const other = row('other', { cwd: '/a' })
+  const all = [grand, other, root, child]
+  const grouped = (order) => groupSessions(all, { workspaces: [], sessions: { '/a': order } })[0].items
+  assert.deepEqual(grouped(['root', 'other']).map(s => s.id), ['root', 'child', 'grand', 'other'])
+  assert.deepEqual(grouped(['grand', 'other', 'root']).map(s => [s.id, !!s.child]),
+    [['other', false], ['root', false], ['child', true], ['grand', true]])
+  assert.deepEqual(workspaceSessionIds(all, '/a'), ['other', 'root'])
+  assert.deepEqual(workspaceSessionIds(all, '/b'), ['child'])
+  assert.deepEqual(groupSessions([grand, child]).map(g => [g.key, g.items.map(s => s.id)]), [['/b', ['child', 'grand']]])
+  const cycle = groupSessions([row('a', { parent: 'b' }), row('b', { parent: 'a' }), row('c', { parent: 'c' })])
+  assert.deepEqual(cycle.flatMap(g => g.items.map(s => s.id)).sort(), ['a', 'b', 'c'])
+})
+
+test('explicit turns coalesce, retry after failure and merge server reads monotonically', async (t) => {
+  const env = browser(t)
+  const store = useSessions()
+  const ws = env.connect(store)
+  const item = { ...status('a', 9, 'done', 4), seenSeq: 2 }
+  ws.message({ type: 'snapshot', items: [item, status('b', 1, 'blocked', 0)] })
+  env.lists[0].reply([row('a', item), row('b', status('b', 1, 'blocked', 0))])
+  await setImmediate()
+  assert.deepEqual([...store.unread.value], ['a'])
+  store.markSeen('b')
+  store.markSeen('a')
+  env.setActive(store, 'a')
+  env.focus(true)
+  assert.equal(env.writes.length, 1)
+  assert.equal(env.writes[0].path, '/api/term/a/seen')
+  assert.deepEqual(env.writes[0].body, { turn: 4 })
+  env.writes[0].resolve(Response.json({}, { status: 503 }))
+  await setImmediate()
+  store.markSeen('a')
+  assert.equal(env.writes.length, 2)
+  env.writes[1].resolve(Response.json({ seenSeq: 4 }))
+  await setImmediate()
+  env.focus(false)
+  ws.message({ type: 'status', ...status('a', 10, 'done', 5), seenSeq: 3 })
+  assert.equal(store.sessions.value[0].seenSeq, 4)
+  assert.deepEqual([...store.unread.value], ['a'])
+  ws.message({ type: 'status', ...status('a', 11, 'done', 5), seenSeq: 5 })
+  assert.equal(store.unread.value.size, 0)
+})
+
+test('gateway restart resets status version, replaces old HTTP and keeps polling available', async (t) => {
+  const env = browser(t)
+  const store = useSessions()
+  const ws = env.connect(store)
+  const old = row('a', status('a', 98, 'working'))
+  ws.message({ type: 'snapshot', items: [old] })
+  env.lists[0].reply([old])
+  await setImmediate()
+  ws.disconnect()
+  env.online()
+  const next = env.sockets[1]
+  next.message({ type: 'backend', available: true })
+  next.message({ type: 'snapshot', items: [{ ...status('a', 1, 'done', 6), parent: 'p' }] })
+  assert.equal(store.sessions.value[0].statusSeq, 1)
+  assert.equal(store.sessions.value[0].parent, 'p')
+  next.message({ type: 'status', ...status('a', 2, 'blocked', 7) })
+  env.lists[2].reply([row('a', status('a', 1, 'idle'))])
+  env.lists[1].reply([old])
+  await setImmediate()
+  assert.equal(store.sessions.value[0].status.state, 'blocked')
+  assert.equal(store.loading.value, false)
+  const poll = store.refresh({ silent: true })
+  env.lists[3].reply([row('a', status('a', 3, 'working'))])
+  await poll
+  assert.equal(store.sessions.value[0].statusSeq, 3)
+})
+
+test('silent 503 and backend outage preserve rows and allow recovery', async (t) => {
+  const env = browser(t)
+  const store = useSessions()
+  const ws = env.connect(store)
+  const list = [row('a')]
+  const initial = store.refresh()
+  env.lists[0].reply(list)
+  await initial
+  const silent = store.refresh({ silent: true })
+  env.lists[1].reply({ error: 'core offline' }, 503)
+  await silent
+  assert.equal(store.loadError.value, 'core offline')
+  assert.equal(store.sessions.value.length, 1)
+  const delayed = store.refresh({ silent: true })
+  ws.message({ type: 'backend', available: false, error: 'offline' })
+  env.lists[2].reply([])
+  await delayed
+  ws.message({ type: 'snapshot', items: [] })
+  assert.equal(store.sessions.value.length, 1)
+  assert.equal(store.authExpired.value, false)
+  assert.equal(store.loadError.value, 'offline')
+  ws.message({ type: 'backend', available: true })
+  ws.message({ type: 'snapshot', items: list })
+  assert.equal(store.loadError.value, '')
+})
+
+test('unsent first message retains the original task and reason', () => {
+  const task = '  original\ntask'
+  assert.deepEqual(undeliveredTask({ firstMessage: { sent: false, reason: 'busy' } }, task), { reason: 'busy', task })
+  assert.equal(undeliveredTask({ firstMessage: { sent: true } }, task), undefined)
+  assert.equal(undeliveredTask({}, ''), undefined)
 })
