@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { parseUnifiedDiff, alignSplitDiff } from '../src/project-diff.ts'
-import { extractProjectPaths, parseProjectOscURI, projectTerminalLinks } from '../src/project-terminal-links.ts'
+import { parseProjectOscURI, projectCellAtPoint, projectRangeContains } from '../src/project-terminal-links.ts'
 import { projectPanelWidths } from '../src/project-panel-layout.ts'
 import { projectMarkdownLink } from '../src/project-markdown.ts'
 
@@ -24,57 +24,25 @@ test('unified diff keeps hunk numbers and no-newline markers; split diff aligns 
   assert.deepEqual(parseUnifiedDiff('@@ -1 +0,0 @@\n-last\n').at(-1), { kind: 'delete', text: 'last', oldLine: 1 })
 })
 
-test('project paths recognize common file references while leaving URLs and host:port alone', () => {
-  const hits = extractProjectPaths('http://x/a.ts:1 虚 b/src/a.ts:12:3 ("space name.md":5) ./foo.go(9,2) README.md#L2 localhost:3000')
-  assert.deepEqual(hits.map(({ path, line, column }) => [path, line, column]), [
-    ['b/src/a.ts', 12, 3], ['space name.md', 5, undefined], ['./foo.go', 9, 2], ['README.md', 2, undefined],
-  ])
+test('terminal points include the viewport offset and exclude the screen edges beyond the grid', () => {
+  const screen = { left: 10, top: 20, right: 110, bottom: 80, width: 100, height: 60 }
+  const cell = (x, y) => projectCellAtPoint({ viewportY: 7 }, 10, 3, screen, x, y)
+  assert.deepEqual(cell(10, 20), { x: 1, y: 8 })
+  assert.deepEqual(cell(109, 79), { x: 10, y: 10 })
+  for (const [x, y] of [[9, 20], [110, 20], [10, 19], [10, 80]]) assert.equal(cell(x, y), undefined)
 })
 
-test('terminal path wrappers keep line positions and preserve brackets in filenames', () => {
-  const cases = [
-    ['`server/handlers.go:42`', 'server/handlers.go', 42, 'server/handlers.go:42'],
-    ['`server/handlers.go`:42', 'server/handlers.go', 42, 'server/handlers.go`:42'],
-    ['[server/handlers.go:42]', 'server/handlers.go', 42, 'server/handlers.go:42'],
-    ['src/[id].vue:10', 'src/[id].vue', 10, 'src/[id].vue:10'],
-    ['[src/[id].vue:10]', 'src/[id].vue', 10, 'src/[id].vue:10'],
-    ['[dir]/file[name]', '[dir]/file[name]', undefined, '[dir]/file[name]'],
-    ['`sub/space name.go`:15', 'sub/space name.go', 15, 'sub/space name.go`:15'],
-  ]
-  for (const [token, path, line, range] of cases) {
-    const source = '中文 ' + token
-    const hits = extractProjectPaths(source)
-    assert.equal(hits.length, 1, token)
-    const [hit] = hits
-    assert.deepEqual([hit.path, hit.line, source.slice(hit.start, hit.end)], [path, line, range], token)
-  }
-})
-
-test('soft-wrapped project paths map logical text back to wide cells including a surrogate pair', () => {
-  const lines = [
-    { chars: ['中', '', ' ', 's', 'r', 'c', '/', '😀', ''], widths: [2, 0, 1, 1, 1, 1, 1, 2, 0] },
-    { chars: ['文', '', '.', 't', 's', ':', '4'], widths: [2, 0, 1, 1, 1, 1, 1] },
-  ]
-  const buffer = {
-    getNullCell: () => ({}),
-    getLine(row) {
-      const line = lines[row]
-      if (!line) return
-      return {
-        length: line.chars.length,
-        isWrapped: row > 0,
-        getCell(col) {
-          return { getWidth: () => line.widths[col], getChars: () => line.chars[col] }
-        },
-      }
-    },
-  }
-  const expected = [{
-    path: 'src/😀文.ts', line: 4, column: undefined, text: 'src/😀文.ts:4',
-    range: { start: { x: 4, y: 1 }, end: { x: 7, y: 2 } },
-  }]
-  assert.deepEqual(projectTerminalLinks(buffer, 9, 1), expected)
-  assert.deepEqual(projectTerminalLinks(buffer, 9, 2), expected)
+test('multi-row OSC 8 ranges include both endpoints and all intermediate cells', () => {
+  const range = { start: { x: 6, y: 8 }, end: { x: 3, y: 10 } }
+  const contains = (x, y) => projectRangeContains(range, { x, y })
+  assert.equal(contains(5, 8), false)
+  assert.equal(contains(6, 8), true)
+  assert.equal(contains(1, 9), true)
+  assert.equal(contains(10, 9), true)
+  assert.equal(contains(3, 10), true)
+  assert.equal(contains(4, 10), false)
+  assert.equal(contains(6, 7), false)
+  assert.equal(contains(3, 11), false)
 })
 
 test('OSC 8 local file URIs decode paths and carry an optional line and column', () => {

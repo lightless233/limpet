@@ -60,7 +60,7 @@ import { terminalCanvasSelection, type CanvasSelection, type SelectionOverlay } 
 import { terminalTouchGesture, TOUCH_DEAD_ZONE } from '../terminal-touch-gesture'
 import { projectURL, requestProject, type ProjectLocation, type ProjectRequest, type ProjectResolution } from '../project-api'
 import {
-  parseProjectOscURI, projectCellAtPoint, projectPathAtPoint, projectRangeContains, projectTerminalLinks,
+  parseProjectOscURI, projectCellAtPoint, projectRangeContains,
   type ProjectOscLink, type ProjectPathTarget,
 } from '../project-terminal-links'
 import { activeContentScrollTop, needsMobileFit, type MobileFitBaseline } from '../terminal-viewport'
@@ -213,7 +213,7 @@ type Connection = {
   mobileFit?: MobileFitBaseline
   screen?: HTMLElement
   hoveredOsc?: { parsed: ProjectOscLink; range: IBufferRange }
-  cleanTap?: { x: number; y: number; time: number; path: boolean }
+  cleanTap?: { x: number; y: number; time: number }
   webgl?: WebglRenderer
   webglRecovery: WebglRecovery
   webglRecoveryTimer?: number
@@ -936,20 +936,6 @@ function openTerminal(current: Connection, remoteSize?: Dimensions) {
     terminal.unicode.activeVersion = '11'
     terminal.loadAddon(new WebLinksAddon())
     terminal.open(host)
-    terminal.registerLinkProvider({
-      provideLinks(row, callback) {
-        const links = coarsePointer.matches ? [] : projectTerminalLinks(terminal.buffer.active, terminal.cols, row)
-        callback(links.map((link) => ({
-          text: link.text,
-          range: link.range,
-          activate(event) {
-            if (!coarsePointer.matches && event.button === 0 && !terminal.hasSelection() && terminal.modes.mouseTrackingMode === 'none') {
-              void resolveProjectPath(current, link, false)
-            }
-          },
-        })))
-      },
-    })
     current.screen = host.querySelector<HTMLElement>('.xterm-screen')!
     const fit = measureTerminalViewport(current, terminal)
     const width = widthLaunch(current.launchMode, current.fullWidthProtocol, current.preferenceSnapshot,
@@ -1420,9 +1406,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     tap({ x, y }) {
       clearProjectOffer()
       if (selection.active || pinching) return
-      const target = hitPath(x, y)
-      if (target && !hitHoveredOsc(x, y)) void resolveProjectPath(current, target, true)
-      current.cleanTap = { x, y, time: performance.now(), path: !!target }
+      current.cleanTap = { x, y, time: performance.now() }
     },
     interruptTap() {
       clearProjectOffer()
@@ -1436,7 +1420,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   frame.addEventListener('click', (event) => {
     const tap = current.cleanTap
     current.cleanTap = undefined
-    if (!tap || tap.path || !coarsePointer.matches || !realtimeActive() || connection !== current ||
+    if (!tap || !coarsePointer.matches || !realtimeActive() || connection !== current ||
         event.button !== 0 || event.defaultPrevented || performance.now() - tap.time > OSC_TAP_WINDOW_MS ||
         Math.hypot(event.clientX - tap.x, event.clientY - tap.y) >= TOUCH_DEAD_ZONE ||
         selection.active || terminal.hasSelection() || screen.classList.contains('xterm-cursor-pointer') ||
@@ -1444,26 +1428,17 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     focusRealtime()
   }, { signal })
 
-  function hitPath(x: number, y: number) {
-    return projectPathAtPoint(terminal.buffer.active, terminal.cols, terminal.rows, screen.getBoundingClientRect(), x, y)
-  }
   function hitHoveredOsc(x: number, y: number) {
     const hovered = current.hoveredOsc
     if (!hovered) return
     const cell = projectCellAtPoint(terminal.buffer.active, terminal.cols, terminal.rows, screen.getBoundingClientRect(), x, y)
     if (cell && projectRangeContains(hovered.range, cell)) return hovered.parsed
   }
-  function hitTrackedLink(x: number, y: number): ProjectOscLink | undefined {
-    const osc = hitHoveredOsc(x, y)
-    if (osc) return osc
-    const path = hitPath(x, y)
-    if (path) return { kind: 'file', target: path }
-  }
   let pendingLink: { target: ProjectOscLink; x: number; y: number } | undefined
   host.addEventListener('mousedown', (e) => {
     if (e.button !== 0 || !(apple ? e.metaKey : e.ctrlKey) || coarsePointer.matches || !props.active ||
         terminal.modes.mouseTrackingMode === 'none') return
-    const target = hitTrackedLink(e.clientX, e.clientY)
+    const target = hitHoveredOsc(e.clientX, e.clientY)
     if (!target) return
     pendingLink = { target, x: e.clientX, y: e.clientY }
     e.preventDefault()
@@ -1476,7 +1451,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
     e.preventDefault()
     e.stopImmediatePropagation()
     if (!props.active || Math.hypot(e.clientX - x, e.clientY - y) >= 5) return
-    const end = hitTrackedLink(e.clientX, e.clientY)
+    const end = hitHoveredOsc(e.clientX, e.clientY)
     if (sameProjectLink(target, end)) activateProjectLink(current, target)
   }, { capture: true, signal })
   window.addEventListener('blur', () => { pendingLink = undefined }, { signal })

@@ -1204,8 +1204,12 @@ try {
   has('滑动后 700ms 窗口内直接轻点终端可恢复实时输入', disabledBeforeWindowTap && await focused() && !await realtime.isDisabled())
 
   await readFrames(Array.from({ length: 60 }, (_, i) => `HLINE-${String(i).padStart(2, '0')}`).join('\r\n') + '\r\n')
+  // DSR 回包时 xterm 可能还没在下一帧绘制对应的行。
+  const lastHistoryRow = active.locator('.xterm-rows > div').filter({ hasText: 'HLINE-59' })
+  await lastHistoryRow.waitFor({ state: 'attached', timeout: 3000 })
   const beforeScrollText = await active.locator('.xterm-rows').textContent()
   const shortV = await swipeBlurs(180, 140, 180, 220, 4)
+  await lastHistoryRow.waitFor({ state: 'detached', timeout: 3000 })
   const afterScrollText = await active.locator('.xterm-rows').textContent()
   has('轻点终端后有历史纵滑滚回、失焦并禁用实时输入，松手不重聚焦',
     beforeScrollText.includes('HLINE-59') && !afterScrollText.includes('HLINE-59') &&
@@ -1229,9 +1233,10 @@ try {
   await draft.fill('')
   await action('收起草稿').click()
 
-  // B1 回归：键盘缩高导致外层 scrollTop > 0 时，轻点可见明文文件路径不得主动 blur 导致视口回落撤销提示。
+  // B1 回归：键盘缩高导致外层 scrollTop > 0 时，轻点 OSC 8 文件链接不得主动 blur 导致视口回落撤销提示。
   const gridRows = await active.locator('.xterm-rows > div').count()
-  await readFrames(`\x1b[2J\x1b[3J\x1b[${Math.max(2, gridRows - 1)};1Hsrc/app.ts:12\r\nbottom`)
+  const fileLink = '\x1b]8;;file:///repo/src/app.ts#L12\x07查看源码\x1b]8;;\x07'
+  await readFrames(`\x1b[2J\x1b[3J\x1b[${Math.max(2, gridRows - 1)};1H${fileLink}\r\nsrc/app.ts:12`)
   await page.setViewportSize({ width: 375, height: 440 })
   const scrollTopDeadline = Date.now() + 3000
   while (await frame.evaluate((el) => el.scrollTop <= 0) && Date.now() < scrollTopDeadline) await sleep(20)
@@ -1239,38 +1244,50 @@ try {
   const resolvePattern = `**/api/term/${s9}/resolve*`
   let releaseResolve
   const holdResolve = new Promise((r) => { releaseResolve = r })
-  const resolveSeen = Promise.withResolvers()
+  const targets = []
   await page.route(resolvePattern, async (route) => {
-    resolveSeen.resolve(route.request().url())
+    targets.push(new URL(route.request().url()).searchParams.get('target'))
     await holdResolve
     await route.fulfill({ json: { exists: true, projectKey: 'demo', kind: 'file', path: 'src/app.ts' } })
   })
   try {
-    const pathPoint = await active.evaluate((root) => {
-      const rows = Array.from(root.querySelectorAll('.xterm-rows > div'))
-      const row = rows.find((el) => el.textContent?.includes('src/app.ts:12'))
-      if (!row) return null
-      const box = row.getBoundingClientRect()
-      return { x: Math.round(box.left + 24), y: Math.round(box.top + box.height / 2) }
-    })
-    if (!pathPoint) throw new Error('未定位到测试文件路径行')
-    await page.touchscreen.tap(pathPoint.x, pathPoint.y)
-    const resolveURL = await Promise.race([resolveSeen.promise, sleep(3000).then(() => '')])
+    const tapRow = async (text, offset = 24) => {
+      const row = active.locator('.xterm-rows > div').filter({ hasText: text })
+      const box = await row.boundingBox()
+      if (!box) throw new Error('未定位到终端测试行 ' + text)
+      await page.touchscreen.tap(Math.round(box.x + offset), Math.round(box.y + box.height / 2))
+    }
+    await tapRow('查看源码')
+    await until(() => targets.length, 'OSC 8 文件链接未请求解析', 3000)
     const stillFocusedOnResolve = await focused()
+    const scrollTopOnResolve = await frame.evaluate((el) => el.scrollTop)
     if (!stillFocusedOnResolve) await page.setViewportSize({ width: 375, height: 812 })
     releaseResolve()
     const projectOffer = active.locator('.terminal-project-offer')
     await projectOffer.waitFor({ state: 'visible', timeout: 3000 })
     const offerText = await projectOffer.textContent()
     const scrollTopWithOffer = await frame.evaluate((el) => el.scrollTop)
-    has('键盘缩高外层滚动时轻点文件路径不主动失焦且保留打开提示',
-      beforeTapScrollTop > 0 && resolveURL.includes('src%2Fapp.ts') &&
+    has('键盘缩高外层滚动时轻点 OSC 8 文件链接不主动失焦且保留打开提示',
+      beforeTapScrollTop > 0 && scrollTopOnResolve > 0 && targets.length === 1 && targets[0] === '/repo/src/app.ts' &&
       stillFocusedOnResolve && await focused() && scrollTopWithOffer > 0 &&
       offerText.includes('打开 src/app.ts:12'),
-      JSON.stringify({ beforeTapScrollTop, resolveURL, stillFocusedOnResolve, scrollTopWithOffer, offerText }))
+      JSON.stringify({ beforeTapScrollTop, scrollTopOnResolve, targets, stillFocusedOnResolve, scrollTopWithOffer, offerText }))
     await touchSwipe(180, 120, 180, 200, 4)
     has('文件提示出现后主动滑动仍撤销提示并失焦实时输入',
       !await projectOffer.isVisible() && !await focused() && await realtime.isDisabled())
+
+    await page.setViewportSize({ width: 375, height: 812 })
+    // xterm 缓存上次命中的 cell，恢复视口后换同一链接内的另一格触发 hover。
+    await tapRow('查看源码', 8)
+    await projectOffer.waitFor({ state: 'visible', timeout: 3000 })
+    has('禁用实时输入时轻点 OSC 8 文件链接出胶囊且不拉起键盘',
+      targets.length === 2 && targets[1] === '/repo/src/app.ts' &&
+      (await projectOffer.textContent()).includes('打开 src/app.ts:12') &&
+      !await focused() && await realtime.isDisabled())
+
+    await tapRow('src/app.ts:12')
+    has('轻点明文路径只聚焦实时输入，不解析也不出胶囊',
+      await focused() && !await realtime.isDisabled() && !await projectOffer.isVisible() && targets.length === 2)
   } finally {
     releaseResolve?.()
     await page.unroute(resolvePattern)

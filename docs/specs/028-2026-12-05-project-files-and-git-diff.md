@@ -3,7 +3,7 @@
 - **日期**：2026-12-05（修订三）
 - **状态**：已实施并验收
 - **关联与范围**：
-  - 涉及 `server/`（worker PID 记录、按需 `/proc` 实时工作目录探测、基于 `os.Root` 的只读项目文件与 Git 查询 HTTP API、路径解析与跨请求项目身份校验）与 `web/`（桌面三栏可调宽面板 / 移动全屏抽屉、变更与最近 Commit Diff 查看器、文件树与代码/Markdown/图片预览、终端路径点击跳转）；
+  - 涉及 `server/`（worker PID 记录、按需 `/proc` 实时工作目录探测、基于 `os.Root` 的只读项目文件与 Git 查询 HTTP API、路径解析与跨请求项目身份校验）与 `web/`（桌面三栏可调宽面板 / 移动全屏抽屉、变更与最近 Commit Diff 查看器、文件树与代码/Markdown/图片预览、终端 OSC 8 文件链接跳转）；
   - 不修改 worker 二进制协议、SQLite schema、`tests/limet-reconnect-browser-test.mjs` 或 `deploy/install.sh`；
   - 完整保留 [Spec 006](006-2026-11-26-local-cli-attach.md) CLI 所有权、[Spec 014](014-2026-12-01-canvas-touch-selection.md) 画布触控选区、[Spec 015](015-2026-12-01-resizable-sidebar-and-icon-rail.md) 侧栏调宽与 `fitPaused()`、[Spec 016](016-2026-12-01-session-keepalive-pool.md) 保活池、[Spec 023](023-2026-12-03-osc52-remote-clipboard.md) OSC 52、[Spec 025](025-2026-12-03-keepalive-render-pause-and-webgl-recovery.md) 离屏暂停、[Spec 026](026-2026-12-04-full-width-display.md) 全宽显示，以及 `tests/limet-reconnect-browser-test.mjs` `S1–S10` 全部既有回归断言。
 
@@ -17,7 +17,7 @@
 1. **原生内置**：直接集成进 Limpet 单二进制（Go 后端 + 内嵌 Vue 前端），复用既有会话与 Cloudflare Access 门禁，不另起服务或端口；
 2. **严格只读**：仅提供查看与原始文件下载，不提供在线编辑、删除、上传或任何 Git 写操作（stage/commit/discard 等留给终端）；
 3. **目录限制在当前项目**：所有浏览、Diff 与下载严格锚定并限制在当前会话所属项目根目录内；
-4. **首期包含终端路径跳转**：识别终端输出中的项目内文件路径及行号，支持点击/轻点直达面板对应文件与行号。
+4. **终端文件跳转**：点击或轻点 OSC 8 本地文件链接可在面板中定位项目内文件与行号。明文文件路径按普通文本处理。
 
 ---
 
@@ -288,19 +288,18 @@
    - **图片**：适应容器预览（透明背景棋盘格衬底）+ 元信息 + 下载；
    - **二进制 / 超大文件**：清晰原因提示 + 文件大小/MIME + 下载按钮。
 
-### 4.3 终端路径点击跳转契约
-- **识别与宽字符坐标映射**：
-  - 在 `TerminalView.vue` 注册自定义 xterm `ILinkProvider`（注册顺序保持 OSC 8 与 `WebLinksAddon` 优先，不拦截 `http(s)://` / `mailto:`）；
+### 4.3 终端链接点击跳转契约
+- **链接来源与命中范围**：
+  - 仅处理终端程序显式输出的 OSC 8 链接和由 `WebLinksAddon` 识别的普通 HTTP(S) URL。明文文件路径（含纯文本 `file://`）不高亮、不请求 `/resolve`；
   - OSC 8 链接使用底层 URI，显示文字可以是「Spec 005」等标签。仅接受 `http:`、`https:` 和 host 为空或 `localhost` 的 `file:`。本地文件解码百分号编码，支持 `#L10`、`#L10-L20`（定位起始行）及路径末尾的 `:42`、`:42:5`。拒绝远端文件 host、畸形文件编码和其他协议；
-  - 合并 xterm `isWrapped` 软折行后提取路径候选（`path:line`、`path:line:col`、`path(line,col)`、`path#Lline`、`./...`、`a/` `b/`、项目内绝对路径与常见根目录文件名），过滤 URL 与 `host:port`；
-  - 将正则字符串索引经 buffer cell 宽度映射到 xterm 一基闭区间 `range`（参考 `@xterm/addon-web-links` 的 `_mapStrIdx` 宽字符处理），保证含中文、emoji、组合字及软折行的文本点击坐标零偏移（明确边界：TUI 自行插入硬换行或框线 `│` 切碎的路径不做启发式拼接）。
+  - 将触点或鼠标位置换算为包含 `viewportY` 偏移的一基 buffer cell，按 xterm 提供的 OSC 8 闭区间 `range` 判断命中。
 - **桌面端事件归属（`pointer: fine`）**：
-  - 普通终端（`terminal.modes.mouseTrackingMode === 'none'`）：无选区时，明文路径通过 xterm `ILinkProvider` 单击触发 `/resolve`。OSC 8 由 xterm `linkHandler` 接管，本地文件走同一个 `/resolve`，网页用带 `noopener,noreferrer` 的新窗口打开。刷新并重新接入后，快照重放中的 OSC 8 文件链接仍支持定位；
-  - **TUI 鼠标追踪开启时（`terminal.modes.mouseTrackingMode !== 'none'`）**：普通单击归 TUI。**仅 `Ctrl`（Windows/Linux）或 `Cmd`（macOS）+ 左键单击**激活链接，capture 阶段先用 buffer cell 命中悬停 OSC 8 范围，再查明文路径。命中后阻断 `mousedown` 和匹配的 `mouseup`，确认无拖动后按普通模式打开文件或网页，该次点击向 PTY 上报零鼠标帧；
+  - 普通终端（`terminal.modes.mouseTrackingMode === 'none'`）：无选区时，左键单击 OSC 8 链接由 xterm `linkHandler` 接管，本地文件走 `/resolve`，网页用带 `noopener,noreferrer` 的新窗口打开。刷新并重新接入后，快照重放中的 OSC 8 文件链接仍支持定位；
+  - **TUI 鼠标追踪开启时（`terminal.modes.mouseTrackingMode !== 'none'`）**：普通单击归 TUI。**仅 `Ctrl`（Windows/Linux）或 `Cmd`（macOS）+ 左键单击**激活 OSC 8 链接，capture 阶段用 buffer cell 命中悬停 OSC 8 范围。命中后阻断 `mousedown` 和匹配的 `mouseup`，确认无拖动后按普通模式打开文件或网页，该次点击向 PTY 上报零鼠标帧；
   - 命中文件则打开面板定位并高亮目标行（Markdown 带行号自动切源码）；命中目录则进入该目录；未命中弹轻提示「项目内未找到：<target>」不抢终端焦点。
 - **移动端事件归属（`pointer: coarse`）**：
-  - 明文路径直接复用 `terminal-touch-gesture.ts` 判定的**干净短轻点**（无长按选区、无捏合、无滚动位移），按触点映射 buffer cell。OSC 8 的兼容鼠标激活还须匹配同一次轻点的触点和链接范围，并在 500 ms 内发生。仅本地文件链接可触发胶囊，网页链接不触发应用导航；
-  - 命中候选时静默请求 `/resolve`，请求绑定 `(sessionId, connectionEpoch, tapToken)`，期间若发生滚动、输入、切会话或失活立即作废；
+  - OSC 8 的兼容鼠标激活须匹配 `terminal-touch-gesture.ts` 判定的同一次干净短轻点（无长按选区、无捏合、无滚动位移），在轻点结束后 500 ms 内命中对应触点和链接范围。激活不改变实时输入焦点。仅本地文件链接可触发胶囊，OSC 8 网页链接不触发应用导航；
+  - 命中 OSC 8 本地文件链接时静默请求 `/resolve`，请求绑定 `(sessionId, connectionEpoch, tapToken)`，期间若发生滚动、输入、切会话或失活立即作废；
   - 仅当回包 `exists === true` 且代次仍有效时，在快捷键条上方弹出可关闭胶囊 `打开 <短路径>[:行号]`（胶囊携带该次 `/resolve` 返回的 `projectKey`，与选区浮条、OSC 52 提示协调互斥，滚动/输入/切会话/6s 后自动收起）；未命中静默忽略，不打扰输入与手势；点胶囊以该 `projectKey` 对齐并打开全屏抽屉直达目标文件与行号。
 
 ---
@@ -323,15 +322,15 @@
 3. **Git 只读契约**：覆盖空仓库（0 commit，含 unborn `scope=all`）、首个 root commit、merge commit（`--diff-merges=first-parent`，验证不包含第二父独有改动）、含空格/中文/方括号 `[id].vue`/前导 `-` 路径、rename 精确配对双路径增量 diff（及拒绝伪配对输出双文件）与 `status -z`/`numstat -z` 字段顺序、同文件 staged+unstaged（含净 diff 为空 `emptyNetDiff`）、`T` 与 unmerged 冲突态（工作区 diff 返回 `conflicted: true` 不输出 combined diff，同时验证同名文件处于工作区冲突时查历史 commit diff 仍正常返回该提交 patch）、untracked 合成 diff（含空文件与无末尾换行）、二进制与 >512 KiB 超限中止（进程组清理无泄漏）、`--no-ext-diff --no-textconv` 屏蔽外部 diff、`hash` 防注入。
 
 ### 6.2 前端单测与构建（`pnpm --dir web test` & `pnpm --dir web build`）
-1. 纯逻辑单测覆盖：Unified Diff 解析与 Split 对齐、终端路径提取与中文/emoji 宽字符 cell 坐标映射（含软折行）、三栏有效宽度让宽算子（含 `1024px` + 左栏 `480px` 偏好不溢出且不改偏好）；
+1. 纯逻辑单测覆盖：Unified Diff 解析与 Split 对齐、OSC 8 URI 解析与协议白名单、viewportY 偏移及跨行闭区间命中、三栏有效宽度让宽算子（含 `1024px` + 左栏 `480px` 偏好不溢出且不改偏好）；
 2. TypeScript 检查与生产构建零报错，依赖精简（不引入空壳 `@types/dompurify`）。
 
 ### 6.3 内嵌构建与真实浏览器端到端验收（独立隔离临时 `LIMPET_HOME`）
 1. **Git 变更与自动 Commit 审阅**：未提交改动（staged + unstaged + untracked + 冲突/删除）与普通/merge commit（仅第一父改动）展开、Unified/Split 切换、冲突项展示说明与查看完整文件、已删除文件不给工作树下载按钮、`cd` 切仓后点击旧列表与旧图片预览触发 `409`/探测自动刷新；
 2. **文件浏览、预览与安全**：多级目录懒加载、隐藏文件、代码高亮行号、Markdown 预览与源码切换（验证 `<img onerror>`/`<script>` 清洗、子目录 `.md` 相对链接跳转、`#fragment` 锚点）、图片正常加载、>1 MiB/二进制降级下载、越界与悬空软链置灰且接口拒绝、面板接口 `302` 触发 `authExpired` 登录失效提示；
-3. **终端路径点击跳转**：
-   - 桌面普通终端单击 `sub/demo.go:15`、中文行内路径与软折行路径直达高亮；`README.md:5` 自动切源码定位；TUI 鼠标追踪开启时普通单击归 TUI、不误开面板，`Ctrl/Cmd + 单击` 独立命中打开目标文件且断言未向 PTY 发送鼠标上报帧；
-   - 移动 `375px` 干净轻点真实路径出胶囊、点胶囊开全屏抽屉；实测「开面板后切会话 + 前进落到失效面板项后退回唯一终端再单步返回列表」「跨 `64rem` 断点」「刷新重载后后退」均无脏历史项复活旧会话或复制双层终端项；
+3. **终端链接点击跳转**：
+   - 桌面普通终端单击 OSC 8 本地文件链接直达高亮（含中文标签）；带行号的 Markdown 文件链接自动切源码定位；TUI 鼠标追踪开启时普通单击归 TUI、不误开面板，`Ctrl/Cmd + 单击` 命中 OSC 8 链接后打开目标文件且断言未向 PTY 发送鼠标上报帧；
+   - 移动 `375px` 干净轻点 OSC 8 本地文件链接出胶囊，点胶囊开全屏抽屉。已聚焦时保持焦点与外层滚动位置，未聚焦时不拉起键盘，滑动撤销提示并失焦；轻点明文路径正常聚焦且不请求解析、不出胶囊；实测「开面板后切会话 + 前进落到失效面板项后退回唯一终端再单步返回列表」「跨 `64rem` 断点」「刷新重载后后退」均无脏历史项复活旧会话或复制双层终端项；
 4. **量化布局与既有回归**：
    - 桌面 `1024px`（左栏设最大偏好 `480px`）与移动 `375px` 视口下，DOM 量化校验顶栏单行无溢出、三栏不挤压溢出、右侧拖拽期间零 WS `resize` 帧、松手恢复 `fit`/Spec 026 收敛；
    - 原样运行 `tests/limet-reconnect-browser-test.mjs` 验证 `S1–S10` 全绿。
