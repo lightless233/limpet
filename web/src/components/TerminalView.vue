@@ -1421,9 +1421,7 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
       clearProjectOffer()
       if (selection.active || pinching) return
       const target = hitPath(x, y)
-      const hoveredOsc = hitHoveredOsc(x, y)
-      if (target && !hoveredOsc) void resolveProjectPath(current, target, true)
-      if (target || hoveredOsc) dismissTouchInput()
+      if (target && !hitHoveredOsc(x, y)) void resolveProjectPath(current, target, true)
       current.cleanTap = { x, y, time: performance.now(), path: !!target }
     },
     interruptTap() {

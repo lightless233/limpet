@@ -1155,45 +1155,128 @@ try {
     await sleep(80)
   }
   const swipeBlurs = async (x1, y1, x2, y2, steps) => {
-    const refocuses = await page.evaluate(() => {
-      window.__swipeFocuses = 0
-      const orig = HTMLElement.prototype.focus
-      window.__origFocus = orig
-      HTMLElement.prototype.focus = function (...args) {
-        window.__swipeFocuses++
-        return orig.apply(this, args)
+    await realtime.evaluate((el) => {
+      el.__swipeFocuses = 0
+      const orig = el.focus.bind(el)
+      el.__origFocus = orig
+      el.focus = (...args) => {
+        el.__swipeFocuses++
+        return orig(...args)
       }
-      return 0
     })
     try {
       await touchSwipe(x1, y1, x2, y2, steps)
       return {
         focused: await focused(),
         disabled: await realtime.isDisabled(),
-        refocuses: await page.evaluate(() => window.__swipeFocuses) - refocuses,
+        refocuses: await realtime.evaluate((el) => el.__swipeFocuses),
       }
     } finally {
-      await page.evaluate(() => {
-        if (window.__origFocus) {
-          HTMLElement.prototype.focus = window.__origFocus
-          delete window.__origFocus
+      await realtime.evaluate((el) => {
+        if (el.__origFocus) {
+          el.focus = el.__origFocus
+          delete el.__origFocus
         }
+        delete el.__swipeFocuses
       })
     }
   }
+  const probeScreenMousedown = () => active.locator('.xterm-screen').evaluate((screen) => {
+    let reached = false
+    const onDown = () => { reached = true }
+    screen.addEventListener('mousedown', onDown)
+    try {
+      const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 })
+      screen.dispatchEvent(event)
+      return { reached, prevented: event.defaultPrevented }
+    } finally {
+      screen.removeEventListener('mousedown', onDown)
+    }
+  })
+
   const shortH = await swipeBlurs(180, 140, 190, 140, 2)
   has('收起草稿后短横滑失焦并禁用实时输入，松手不重聚焦', !shortH.focused && shortH.disabled && shortH.refocuses === 0, JSON.stringify(shortH))
+  const compatDown = await probeScreenMousedown()
+  has('blocked 短横滑后抑制窗口拦截合成 mousedown', !compatDown.reached && compatDown.prevented && await realtime.isDisabled(), JSON.stringify(compatDown))
+
+  const disabledBeforeWindowTap = await realtime.isDisabled()
   await focusInput()
-  const shortV = await swipeBlurs(180, 140, 180, 130, 2)
-  has('轻点终端后短纵滑失焦并禁用实时输入，松手不重聚焦', !shortV.focused && shortV.disabled && shortV.refocuses === 0, JSON.stringify(shortV))
+  has('滑动后 700ms 窗口内直接轻点终端可恢复实时输入', disabledBeforeWindowTap && await focused() && !await realtime.isDisabled())
+
+  await readFrames(Array.from({ length: 60 }, (_, i) => `HLINE-${String(i).padStart(2, '0')}`).join('\r\n') + '\r\n')
+  const beforeScrollText = await active.locator('.xterm-rows').textContent()
+  const shortV = await swipeBlurs(180, 140, 180, 220, 4)
+  const afterScrollText = await active.locator('.xterm-rows').textContent()
+  has('轻点终端后有历史纵滑滚回、失焦并禁用实时输入，松手不重聚焦',
+    beforeScrollText.includes('HLINE-59') && !afterScrollText.includes('HLINE-59') &&
+    !shortV.focused && shortV.disabled && shortV.refocuses === 0, JSON.stringify(shortV))
+
+  await sleep(750)
+  const disabledAfterWindow = await realtime.isDisabled()
+  await focusInput()
+  has('滑动超 700ms 窗口后直接轻点终端仍可恢复实时输入', disabledAfterWindow && await focused() && !await realtime.isDisabled())
+
+  await swipeBlurs(180, 140, 190, 140, 2)
+  await page.evaluate(() => document.dispatchEvent(new PointerEvent('pointerdown', { pointerType: 'mouse', bubbles: true })))
+  const mouseDown = await probeScreenMousedown()
+  has('真实鼠标 pointerdown 后 mousedown 正常放行', mouseDown.reached && await realtime.isDisabled(), JSON.stringify(mouseDown))
+
   await action('草稿').click()
   await draft.fill('滑动保留')
   await touchSwipe(180, 160, 180, 100, 4)
-  has('草稿聚焦时滑动终端失焦草稿且保稿', !await hasFocus() && await draft.inputValue() === '滑动保留')
+  has('草稿聚焦时滑动终端失焦草稿、保稿且实时框保持禁用',
+    !await hasFocus() && await draft.inputValue() === '滑动保留' && await realtime.isDisabled())
   await draft.fill('')
   await action('收起草稿').click()
+
+  // B1 回归：键盘缩高导致外层 scrollTop > 0 时，轻点可见明文文件路径不得主动 blur 导致视口回落撤销提示。
+  const gridRows = await active.locator('.xterm-rows > div').count()
+  await readFrames(`\x1b[2J\x1b[3J\x1b[${Math.max(2, gridRows - 1)};1Hsrc/app.ts:12\r\nbottom`)
+  await page.setViewportSize({ width: 375, height: 440 })
+  const scrollTopDeadline = Date.now() + 3000
+  while (await frame.evaluate((el) => el.scrollTop <= 0) && Date.now() < scrollTopDeadline) await sleep(20)
+  const beforeTapScrollTop = await frame.evaluate((el) => el.scrollTop)
+  const resolvePattern = `**/api/term/${s9}/resolve*`
+  let releaseResolve
+  const holdResolve = new Promise((r) => { releaseResolve = r })
+  const resolveSeen = Promise.withResolvers()
+  await page.route(resolvePattern, async (route) => {
+    resolveSeen.resolve(route.request().url())
+    await holdResolve
+    await route.fulfill({ json: { exists: true, projectKey: 'demo', kind: 'file', path: 'src/app.ts' } })
+  })
+  try {
+    const pathPoint = await active.evaluate((root) => {
+      const rows = Array.from(root.querySelectorAll('.xterm-rows > div'))
+      const row = rows.find((el) => el.textContent?.includes('src/app.ts:12'))
+      if (!row) return null
+      const box = row.getBoundingClientRect()
+      return { x: Math.round(box.left + 24), y: Math.round(box.top + box.height / 2) }
+    })
+    if (!pathPoint) throw new Error('未定位到测试文件路径行')
+    await page.touchscreen.tap(pathPoint.x, pathPoint.y)
+    const resolveURL = await Promise.race([resolveSeen.promise, sleep(3000).then(() => '')])
+    const stillFocusedOnResolve = await focused()
+    if (!stillFocusedOnResolve) await page.setViewportSize({ width: 375, height: 812 })
+    releaseResolve()
+    const projectOffer = active.locator('.terminal-project-offer')
+    await projectOffer.waitFor({ state: 'visible', timeout: 3000 })
+    const offerText = await projectOffer.textContent()
+    const scrollTopWithOffer = await frame.evaluate((el) => el.scrollTop)
+    has('键盘缩高外层滚动时轻点文件路径不主动失焦且保留打开提示',
+      beforeTapScrollTop > 0 && resolveURL.includes('src%2Fapp.ts') &&
+      stillFocusedOnResolve && await focused() && scrollTopWithOffer > 0 &&
+      offerText.includes('打开 src/app.ts:12'),
+      JSON.stringify({ beforeTapScrollTop, resolveURL, stillFocusedOnResolve, scrollTopWithOffer, offerText }))
+    await touchSwipe(180, 120, 180, 200, 4)
+    has('文件提示出现后主动滑动仍撤销提示并失焦实时输入',
+      !await projectOffer.isVisible() && !await focused() && await realtime.isDisabled())
+  } finally {
+    releaseResolve?.()
+    await page.unroute(resolvePattern)
+    await page.setViewportSize({ width: 375, height: 812 })
+  }
   await focusInput()
-  has('滑动后再次轻点终端仍可聚焦实时输入', await focused() && !await realtime.isDisabled())
 
   await unfinished(realtime, '结束前')
   const composingBeforeEnd = await focused() && await preview.isVisible()
