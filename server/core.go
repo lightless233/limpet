@@ -60,8 +60,8 @@ type coreTerminal struct {
 		Argv      []string
 	}
 	Status *struct {
-		State, Kind, Msg, Title string
-		Progress                *int
+		State, Kind, App, Msg, Title string
+		Progress                     *int
 	}
 	FirstMessage *struct {
 		Sent   bool   `json:"sent"`

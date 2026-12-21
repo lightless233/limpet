@@ -2503,9 +2503,9 @@ function reloadPage() {
                 :disabled="session.id === sessionId" @click="emit('openSession', session.id, session.name)">
                 <span v-for="(branch, level) in session.branches" :key="level" class="tree-line" :data-branch="branch"
                   :class="{ 'tree-start': !index || level > group.items[index - 1]!.depth }" aria-hidden="true"></span>
-                <HarnessIcon :command="session.harness || session.cmd" />
+                <HarnessIcon :command="session.harness || session.cmd" :app="session.status?.app" />
                 <span :title="session.name" class="session-name">{{ session.name }}</span>
-                <SessionStatus ring :status="session.status" :attached="session.attached" :unread="unread.has(session.id)" />
+                <SessionStatus ring :status="session.status" :unread="unread.has(session.id)" />
               </button>
             </li>
           </ul>

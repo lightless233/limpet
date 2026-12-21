@@ -1,48 +1,84 @@
 <script setup lang="ts">
-import { computed, useId } from 'vue'
-import { harnessIcon } from '../sidebar-layout'
+import { computed } from 'vue'
+import { harnessIcon, type HarnessIconId } from '../sidebar-layout'
+import agentSrc from '../assets/harness-icons/agent.svg'
+import ampSrc from '../assets/harness-icons/amp.svg'
+import antigravitySrc from '../assets/harness-icons/antigravity.svg'
+import claudeSrc from '../assets/harness-icons/claude.svg'
+import codexSrc from '../assets/harness-icons/codex.svg'
+import copilotSrc from '../assets/harness-icons/copilot.svg'
+import crushSrc from '../assets/harness-icons/crush.svg'
+import cursorSrc from '../assets/harness-icons/cursor.svg'
+import dshTuiSrc from '../assets/harness-icons/dsh-tui.svg'
+import geminiSrc from '../assets/harness-icons/gemini.svg'
+import gooseSrc from '../assets/harness-icons/goose.svg'
+import grokSrc from '../assets/harness-icons/grok.svg'
+import kimiSrc from '../assets/harness-icons/kimi.svg'
+import kiroSrc from '../assets/harness-icons/kiro.svg'
+import ollamaSrc from '../assets/harness-icons/ollama.svg'
+import ompSrc from '../assets/harness-icons/omp.svg'
+import opencodeSrc from '../assets/harness-icons/opencode.svg'
+import piSrc from '../assets/harness-icons/pi.svg'
+import programSrc from '../assets/harness-icons/program.svg'
+import qoderSrc from '../assets/harness-icons/qoder.svg'
+import shellSrc from '../assets/harness-icons/shell.svg'
 
-const props = defineProps<{ command?: string }>()
-const icon = computed(() => harnessIcon(props.command))
-const gradient = useId()
+const ICONS: Record<HarnessIconId, { src: string; tint: boolean; tile?: boolean }> = {
+  antigravity: { src: antigravitySrc, tint: false },
+  claude: { src: claudeSrc, tint: false },
+  codex: { src: codexSrc, tint: false },
+  omp: { src: ompSrc, tint: true },
+  pi: { src: piSrc, tint: true },
+  gemini: { src: geminiSrc, tint: true },
+  opencode: { src: opencodeSrc, tint: true },
+  cursor: { src: cursorSrc, tint: true },
+  copilot: { src: copilotSrc, tint: true },
+  amp: { src: ampSrc, tint: false },
+  kimi: { src: kimiSrc, tint: false, tile: true },
+  kiro: { src: kiroSrc, tint: false },
+  goose: { src: gooseSrc, tint: true },
+  grok: { src: grokSrc, tint: true },
+  'dsh-tui': { src: dshTuiSrc, tint: true },
+  crush: { src: crushSrc, tint: false },
+  qoder: { src: qoderSrc, tint: true },
+  ollama: { src: ollamaSrc, tint: true },
+  agent: { src: agentSrc, tint: true },
+  shell: { src: shellSrc, tint: true },
+  program: { src: programSrc, tint: true },
+}
+
+const props = defineProps<{ command?: string; app?: string }>()
+const icon = computed(() => harnessIcon(props.command, props.app))
+const spec = computed(() => ICONS[icon.value])
+const maskUrl = computed(() => `url(${JSON.stringify(spec.value.src)})`)
 </script>
 
 <template>
-  <svg class="harness-icon" :data-icon="icon" viewBox="0 0 16 16" aria-hidden="true">
-    <template v-if="icon === 'agy'">
-      <linearGradient :id="gradient" x1="2" y1="13.5" x2="14" y2="2.5" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stop-color="#3b82f6"/>
-        <stop offset="42%" stop-color="#38bdf8"/>
-        <stop offset="76%" stop-color="#34d399"/>
-        <stop offset="100%" stop-color="#f59e0b"/>
-      </linearGradient>
-      <path d="M2.2 13.1c2.1-3.3 3.9-10.3 5.8-10.3 1.9 0 3.7 7 5.8 10.3.35.55-.18 1.05-.75.72-1.7-1-3.3-2.55-5.05-2.55s-3.35 1.55-5.05 2.55c-.57.33-1.1-.17-.75-.72Z" :fill="`url(#${gradient})`"/>
-    </template>
-    <template v-else-if="icon === 'pi'">
-      <path d="M3 4.2h10v1.7h-1.8v6.2h-1.8V5.9H6.8v4.3c0 1.4-.4 2.2-1.4 2.7l-.9-1.3c.5-.3.7-.8.7-1.5V5.9H3V4.2Z" fill="currentColor"/>
-    </template>
-    <template v-else-if="icon === 'codex'">
-      <g fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M8 2.1 13 5v6l-5 2.9L3 11V5l5-2.9Z"/>
-        <path d="M8 5.4v5.2M5.7 6.7l4.6 2.6M10.3 6.7 5.7 9.3"/>
-      </g>
-    </template>
-    <template v-else-if="icon === 'claude'">
-      <path d="M8 1.6v12.8M2.5 4.8l11 6.4M13.5 4.8l-11 6.4M5 2.3l6 11.4M11 2.3 5 13.7" stroke="#e07b53" stroke-width="1.55" stroke-linecap="round"/>
-    </template>
-    <template v-else-if="icon === 'shell'">
-      <path d="M3 4.8 6.8 8 3 11.2M8.2 11.2h4.8" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
-    </template>
-    <template v-else>
-      <rect x="2" y="3" width="12" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/>
-      <path d="M4.8 6.5 7 8.2 4.8 9.9M8.3 9.9h2.8" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
-    </template>
-  </svg>
+  <span v-if="spec.tint" class="harness-icon harness-icon-tinted" :data-icon="icon"
+    :style="{ '--harness-icon': maskUrl }" aria-hidden="true"></span>
+  <img v-else :src="spec.src" alt="" class="harness-icon" :class="{ 'harness-icon-tile': spec.tile }"
+    :data-icon="icon" aria-hidden="true" draggable="false" />
 </template>
 
 <style scoped>
-.harness-icon { flex: none; color: var(--limpet-text); }
-[data-icon="term"] { color: var(--limpet-muted); }
+.harness-icon {
+  display: block;
+  flex: none;
+  object-fit: contain;
+}
+.harness-icon-tile {
+  background: #1c1d21;
+  border-radius: 3px;
+  padding: 1.5px;
+  box-sizing: border-box;
+}
+.harness-icon-tinted {
+  background-color: currentColor;
+  color: var(--limpet-text);
+  mask: var(--harness-icon) center / contain no-repeat;
+  forced-color-adjust: none;
+}
+[data-icon="program"], [data-icon="agent"] { color: var(--limpet-muted); }
 [data-icon="shell"] { color: light-dark(#0284c7, #60a5fa); }
-[data-icon="codex"] { color: light-dark(#7c3aed, #a78bfa); }
+[data-icon="gemini"] { color: light-dark(#6d4aff, #a78bfa); }
 </style>

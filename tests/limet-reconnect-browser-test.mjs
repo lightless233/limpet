@@ -1565,12 +1565,21 @@ async function coreScenarios(browser) {
       const name = el.querySelector('.session-name')
       const lines = [...el.querySelectorAll('.tree-line')]
       const rect = name.getBoundingClientRect()
+      const ring = el.querySelector('.status-ring')
+      const boxLeft = node => {
+        const box = node?.getBoundingClientRect()
+        return box && box.width > 0 ? box.left : undefined
+      }
+      const rightEdge = boxLeft(ring)
+        ?? boxLeft(row.querySelector('.drag-handle, .drag-placeholder'))
+        ?? boxLeft(row.querySelector('.session-menu-trigger'))
+        ?? el.getBoundingClientRect().right
       return {
         parent: parent?.dataset.sessionId, child: el.dataset.child, depth: el.dataset.depth,
         lines: lines.map(line => line.dataset.branch),
         aligned: Math.abs(lines.at(-1).getBoundingClientRect().left + lines.at(-1).clientWidth / 2 -
           (parent.querySelector('.harness-icon').getBoundingClientRect().left + parent.querySelector('.harness-icon').getBoundingClientRect().width / 2)) < 1,
-        clear: rect.right <= el.querySelector('.status-ring').getBoundingClientRect().left,
+        clear: rect.right <= rightEdge && (!ring || el.dataset.sessionStatus !== undefined),
         indent: rect.left - parent?.querySelector('.session-name').getBoundingClientRect().left,
         text: name.textContent, width: rect.width,
         fits: [el, row, name, row.parentElement, document.documentElement].every(node => node.scrollWidth <= node.clientWidth),
@@ -1595,12 +1604,33 @@ async function coreScenarios(browser) {
   const childRow = aside.locator(childSelector)
   const title = childRow.locator('.session-name')
   const before = await title.boundingBox()
+  const beforeWeight = await title.evaluate(el => getComputedStyle(el).fontWeight)
   await childRow.hover()
+  const rowBox = await childRow.boundingBox()
   const more = await childRow.locator('.session-menu-trigger').boundingBox()
   const after = await title.boundingBox()
-  has('220px 悬停操作按钮不遮挡标题且无位移', before.x === after.x && before.width === after.width &&
+  const afterWeight = await title.evaluate(el => getComputedStyle(el).fontWeight)
+  const moreBg = await childRow.locator('.session-menu-trigger').evaluate(el => getComputedStyle(el).backgroundColor)
+  has('220px 悬停操作按钮居中、透明且不改字重不遮挡标题', before.x === after.x && before.width === after.width &&
+    beforeWeight === afterWeight && moreBg === 'rgba(0, 0, 0, 0)' &&
+    Math.abs((more.y + more.height / 2) - (rowBox.y + rowBox.height / 2)) <= 1 &&
     after.x + after.width <= more.x && await childRow.locator('.session-menu-trigger').evaluate(el =>
       document.elementFromPoint(el.getBoundingClientRect().left + 5, el.getBoundingClientRect().top + 5)?.closest('button') === el))
+  const wsHeading = childRow.locator('xpath=ancestor::section[1]').locator('.workspace-heading')
+  await wsHeading.hover()
+  const wsMetrics = await wsHeading.evaluate(el => {
+    const host = el.getBoundingClientRect()
+    const mid = host.top + host.height / 2
+    const btns = [...el.querySelectorAll('.workspace-actions > button')]
+    return {
+      count: btns.length,
+      centered: btns.every(b => {
+        const r = b.getBoundingClientRect()
+        return r.height > 0 && Math.abs((r.top + r.height / 2) - mid) <= 1
+      }),
+    }
+  })
+  has('工作区悬停操作按钮垂直居中', wsMetrics.count >= 1 && wsMetrics.centered, JSON.stringify(wsMetrics))
   await aside.locator(childSelector + ' .session-entry').click()
   await waitBadge('已连接')
   await typeLine('cd ' + shq(LIMPET_HOME) + ' && ' + markLine('CHILD-DESKTOP'))
@@ -1679,10 +1709,10 @@ async function coreScenarios(browser) {
       [el, name, badge].every(node => node.scrollWidth <= node.clientWidth && node.clientWidth > 0) &&
       text.right <= ring.left && Math.abs(text.y + text.height / 2 - ring.y - ring.height / 2) < 1
   }))
-  const idleRing = id => page.locator('li[data-session-id="' + id + '"] .ring-idle')
+  const statusRing = id => page.locator('li[data-session-id="' + id + '"] .status-ring')
   hc('label', remote, 'herdr.seen=' + remoteTurn)
   await unreadRow(remote).waitFor({ state: 'detached', timeout: 3000 })
-  has('桌面已读推送后仅对应绿点恢复为空心环', await idleRing(remote).isVisible() && await unreadRow(opened).isVisible())
+  has('桌面已读推送后仅对应绿点清除为空白空闲态', await statusRing(remote).count() === 0 && await unreadRow(opened).isVisible())
   await unreadRow(opened).locator('.session-entry').click()
   await waitBadge('已连接')
   await until(() => hc('get', opened).labels['herdr.seen'] === String(openedTurn), '网页未回写实际 turn')
@@ -1690,8 +1720,8 @@ async function coreScenarios(browser) {
   const refreshed = page.waitForResponse(ORIGIN + '/api/term')
   await page.getByRole('button', { name: '刷新列表' }).click()
   const rows = await (await refreshed).json()
-  has('网页查看后 hc get 确认已读轮次且已附着仍为空心环', rows.some(row => row.id === opened && row.attached) &&
-    await unreadRow(opened).count() === 0 && await idleRing(opened).isVisible())
+  has('网页查看后 hc get 确认已读轮次且已附着保持空白无状态环', rows.some(row => row.id === opened && row.attached) &&
+    await unreadRow(opened).count() === 0 && await statusRing(opened).count() === 0)
   await page.close()
 
   console.log('HC 模板')
@@ -1804,6 +1834,28 @@ async function sidebarScenarios(browser) {
   await row(parent).locator('.session-entry').click()
   await waitBadge('已连接')
   await page.mouse.move(600, 400)
+  const iconCheck = await page.evaluate(({ parentId, doneId, blockedId, childId }) => {
+    const imgOk = id => {
+      const el = document.querySelector(`li[data-session-id="${id}"] .harness-icon`)
+      return el?.tagName === 'IMG' && el.complete && el.naturalWidth > 0 && el.dataset.icon
+    }
+    const maskOk = id => {
+      const el = document.querySelector(`li[data-session-id="${id}"] .harness-icon`)
+      const mask = el ? (getComputedStyle(el).maskImage || getComputedStyle(el).webkitMaskImage) : ''
+      return el?.tagName === 'SPAN' && mask.includes('url(') && el.dataset.icon
+    }
+    return {
+      agy: imgOk(parentId),
+      codex: imgOk(doneId),
+      omp: maskOk(blockedId),
+      shell: maskOk(childId),
+      idleRings: document.querySelectorAll(`li[data-session-id="${childId}"] .status-ring`).length,
+    }
+  }, { parentId: parent, doneId: done, blockedId: blocked, childId: child })
+  has('Herdr 官方 Harness 图标渲染正常且空闲行无状态环',
+    iconCheck.agy === 'antigravity' && iconCheck.codex === 'codex' &&
+    iconCheck.omp === 'omp' && iconCheck.shell === 'shell' && iconCheck.idleRings === 0,
+    JSON.stringify(iconCheck))
   await capture('desktop-dark-260')
   await button('切换浅色模式').click()
   await capture('desktop-light-260')
@@ -1887,9 +1939,10 @@ async function sidebarScenarios(browser) {
   const menu = row(parent).locator('.session-menu-trigger')
   const wsGrip = await group(parent).locator('.workspace-heading .drag-handle').boundingBox()
   const ringX = async id => (await row(id).locator('.status-ring').boundingBox()).x
-  has('375px 手柄热区和顺序正确，子项状态对齐，临时工作区不可拖', grip.width >= 32 && grip.height >= 40 &&
+  has('375px 手柄热区和顺序正确，活跃子项状态对齐，空闲子项空白，临时工作区不可拖', grip.width >= 32 && grip.height >= 40 &&
     wsGrip.width >= 32 && wsGrip.height >= 38 && grip.x + grip.width <= (await menu.boundingBox()).x &&
-    await ringX(parent) === await ringX(child) && !await row(child).locator('.drag-handle').count() &&
+    await ringX(parent) === await ringX(done) && await row(child).locator('.status-ring').count() === 0 &&
+    !await row(child).locator('.drag-handle').count() &&
     !await page.locator('section[data-workspace-key="/tmp"] .workspace-heading .drag-handle').count())
   await menu.tap()
   has('触屏菜单不打开会话', await aside().locator('.action-popover:popover-open').isVisible() && await row(child).isVisible())

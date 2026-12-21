@@ -3,6 +3,7 @@ import { computed, ref, shallowReactive } from 'vue'
 export interface HarnessStatus {
   state: 'idle' | 'working' | 'done' | 'blocked' | 'error'
   kind?: 'permission' | 'question' | 'auth'
+  app?: string
   progress?: number
   message?: string
   updatedAt: number

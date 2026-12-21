@@ -67,15 +67,52 @@ export function aggregateSidebarStatus(statuses: (VisibleStatus | undefined)[]) 
   return statusPriority.find((status) => statuses.includes(status))
 }
 
-export function harnessIcon(command?: string) {
-  switch (command?.toLowerCase()) {
-    case 'agy': case 'antigravity': return 'agy'
-    case 'codex': return 'codex'
-    case 'claude': case 'claude-code': return 'claude'
-    case 'pi': case 'omp': return 'pi'
-    case 'zsh': case 'bash': case 'sh': case 'fish': case 'dash': case 'ash': return 'shell'
-    default: return 'term'
-  }
+export type HarnessIconId =
+  | 'antigravity' | 'claude' | 'codex' | 'omp' | 'pi' | 'gemini' | 'opencode'
+  | 'cursor' | 'copilot' | 'amp' | 'kimi' | 'kiro' | 'goose' | 'grok'
+  | 'dsh-tui' | 'crush' | 'qoder' | 'ollama' | 'agent' | 'shell' | 'program'
+
+const HARNESS_ALIASES: Record<string, HarnessIconId> = {
+  agy: 'antigravity', antigravity: 'antigravity',
+  claude: 'claude', 'claude-code': 'claude',
+  codex: 'codex',
+  omp: 'omp', 'oh-my-pi': 'omp',
+  pi: 'pi',
+  gemini: 'gemini',
+  opencode: 'opencode',
+  cursor: 'cursor', 'cursor-agent': 'cursor', agent: 'cursor',
+  copilot: 'copilot', 'github-copilot': 'copilot',
+  amp: 'amp',
+  kimi: 'kimi', 'kimi-code': 'kimi', kimicodecli: 'kimi',
+  kiro: 'kiro', 'kiro-cli': 'kiro',
+  goose: 'goose',
+  grok: 'grok', 'grok-build': 'grok',
+  'dsh-tui': 'dsh-tui',
+  crush: 'crush',
+  qoder: 'qoder', qodercli: 'qoder',
+  ollama: 'ollama',
+}
+
+const SHELL_COMMANDS = new Set([
+  'zsh', 'bash', 'fish', 'sh', 'dash', 'ash', 'nu', 'pwsh', 'powershell',
+  'cmd', 'elvish', 'xonsh', 'tcsh', 'csh', 'ksh', 'ion',
+])
+
+function normalizeCommandName(raw?: string) {
+  const trimmed = raw?.trim()
+  if (!trimmed) return ''
+  const base = trimmed.split(/[\\/]/).pop()!.replace(/^-+/, '').toLowerCase()
+  return base.replace(/\.(?:exe|m?js|cjs|ts|py|rb)$/, '')
+}
+
+export function harnessIcon(command?: string, app?: string): HarnessIconId {
+  const cmd = normalizeCommandName(command)
+  if (cmd && HARNESS_ALIASES[cmd]) return HARNESS_ALIASES[cmd]
+  const appKey = normalizeCommandName(app)
+  if (appKey && HARNESS_ALIASES[appKey]) return HARNESS_ALIASES[appKey]
+  if (appKey) return 'agent'
+  if (cmd && SHELL_COMMANDS.has(cmd)) return 'shell'
+  return 'program'
 }
 
 const swatches = ['#0d9488', '#2563eb', '#8b5bb5', '#b77931', '#507b56', '#bc5979']

@@ -140,7 +140,7 @@ func projectTerminal(t coreTerminal, custom string) sessionView {
 	if v.Cmd == "" {
 		name, args := t.Foreground.Name, t.Foreground.Argv
 		switch {
-		case (name == "node" || name == "nodejs") && len(args) > 1 && !strings.HasPrefix(args[1], "-"):
+		case (name == "node" || name == "nodejs" || name == "bun" || name == "bunx" || name == "deno") && len(args) > 1 && !strings.HasPrefix(args[1], "-"):
 			v.Cmd = filepath.Base(args[1])
 		case isShell(name) && len(args) > 2 && strings.HasSuffix(args[1], "c"):
 			command := strings.Fields(strings.TrimPrefix(strings.TrimSpace(args[2]), "exec "))
@@ -161,7 +161,7 @@ func projectTerminal(t coreTerminal, custom string) sessionView {
 	title := ""
 	if s := t.Status; s != nil {
 		title = s.Title
-		v.Status = &harnessStatus{State: s.State, Kind: s.Kind, Message: cleanStatusMessage(s.Msg), Progress: s.Progress, UpdatedAt: t.StatusMS}
+		v.Status = &harnessStatus{State: s.State, Kind: s.Kind, App: cleanStatusMessage(s.App), Message: cleanStatusMessage(s.Msg), Progress: s.Progress, UpdatedAt: t.StatusMS}
 		switch s.State {
 		case "done", "blocked", "error":
 			v.AttentionSeq = t.Turn

@@ -62,11 +62,33 @@ test('workspace attention uses visible row states and ignores read completions',
   assert.equal(aggregateSidebarStatus([rowStatus('blocked'), rowStatus('error'), done]), 'error')
 })
 
-test('harness aliases and shell commands map to the intended icons', () => {
+test('harness aliases, status.app fallback, and shell commands map to Herdr icons', () => {
   for (const [icon, commands] of Object.entries({
-    agy: ['Agy', 'Antigravity'], codex: ['CODEX'], claude: ['Claude', 'claude-code'],
-    pi: ['pi', 'OMP'], shell: ['zsh', 'bash', 'sh', 'fish', 'dash', 'ash'], term: [undefined, 'something'],
-  })) for (const cmd of commands) assert.equal(harnessIcon(cmd), icon)
+    antigravity: ['Agy', 'Antigravity', '/usr/local/bin/agy'],
+    codex: ['CODEX', 'codex.js'],
+    claude: ['Claude', 'claude-code'],
+    omp: ['OMP', 'oh-my-pi'],
+    pi: ['pi', 'pi.mjs'],
+    gemini: ['gemini'],
+    opencode: ['opencode'],
+    cursor: ['cursor', 'cursor-agent', 'agent'],
+    copilot: ['copilot', 'github-copilot'],
+    amp: ['amp'],
+    kimi: ['kimi', 'kimi-code', 'kimicodecli'],
+    kiro: ['kiro', 'kiro-cli'],
+    goose: ['goose'],
+    grok: ['grok', 'grok-build'],
+    'dsh-tui': ['dsh-tui'],
+    crush: ['crush'],
+    qoder: ['qoder', 'qodercli'],
+    ollama: ['ollama'],
+    shell: ['zsh', '-zsh', 'bash', 'sh', 'fish', 'dash', 'ash', 'nu', 'pwsh.exe'],
+    program: [undefined, '', 'something'],
+  })) for (const cmd of commands) assert.equal(harnessIcon(cmd), icon, String(cmd))
+  assert.equal(harnessIcon('2.1.288', 'claude'), 'claude')
+  assert.equal(harnessIcon('zsh', 'omp'), 'omp')
+  assert.equal(harnessIcon('2.1.288', 'custom-agent'), 'agent')
+  assert.equal(harnessIcon('agy', 'custom-agent'), 'antigravity')
 })
 
 test('workspace colors use stable keys and reserve red for temporary sessions', () => {

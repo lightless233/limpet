@@ -16,6 +16,7 @@ const (
 type harnessStatus struct {
 	State     string `json:"state"`
 	Kind      string `json:"kind,omitempty"`
+	App       string `json:"app,omitempty"`
 	Progress  *int   `json:"progress,omitempty"`
 	Message   string `json:"message,omitempty"`
 	UpdatedAt int64  `json:"updatedAt"`

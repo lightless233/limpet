@@ -138,7 +138,7 @@ func TestTerminalProjection(t *testing.T) {
 	}
 	check := func(custom, want string) {
 		v := projectTerminal(term, custom)
-		if v.Name != want || v.Harness != "" || v.Parent != "t4" || v.Template != "dev" || v.Status.Message != "ab c" || v.Status.Progress == nil || v.SeenSeq != 2 || v.AttentionSeq != 4 || v.LastActive.UnixMilli() != 200 {
+		if v.Name != want || v.Harness != "" || v.Parent != "t4" || v.Template != "dev" || v.Status.App != "codex" || v.Status.Message != "ab c" || v.Status.Progress == nil || v.SeenSeq != 2 || v.AttentionSeq != 4 || v.LastActive.UnixMilli() != 200 {
 			t.Fatalf("view %+v", v)
 		}
 	}
@@ -152,6 +152,12 @@ func TestTerminalProjection(t *testing.T) {
 	check("", "place")
 	delete(term.Labels, "where")
 	check("", "sh (ta)")
+	bunTerm := coreTerminal{Address: "tb", CreatedMS: 100}
+	bunTerm.Foreground.Name = "bun"
+	bunTerm.Foreground.Argv = []string{"bun", "/home/user/.local/bin/omp"}
+	if v := projectTerminal(bunTerm, ""); v.Cmd != "omp" || v.Harness != "" {
+		t.Fatalf("bun wrapper view %+v", v)
+	}
 	if len([]rune(cleanStatusMessage(strings.Repeat("中", 130)))) != 120 {
 		t.Fatal("message length")
 	}
