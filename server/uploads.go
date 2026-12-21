@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log"
@@ -106,4 +108,10 @@ func (m *manager) cleanUploads(cutoff time.Time) {
 			log.Printf("清理上传图片 %s 失败: %v", entry.Name(), err)
 		}
 	}
+}
+
+func newID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }

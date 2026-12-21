@@ -16,7 +16,7 @@ import (
 func TestImageUpload(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("LIMPET_HOME", "dev")
-	m, err := newManager(launchDirect)
+	m, err := newManager()
 	if err != nil {
 		t.Fatal(err)
 	}

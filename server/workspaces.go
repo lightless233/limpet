@@ -2,10 +2,10 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"maps"
 	"net/http"
 	"os"
@@ -40,62 +40,6 @@ func normalizeWorkspaceKey(cwd, home string) (string, error) {
 		return tempWorkspaceKey, nil
 	default:
 		return key, nil
-	}
-}
-
-// registerSessionLocked publishes both caches only after SQLite commits.
-func (m *manager) registerSessionLocked(id string, reg regEntry) error {
-	previous, registered := m.registry[id]
-	writeSession := !registered || previous != reg
-	var key string
-	var updated time.Time
-	if reg.Cwd != "" {
-		home, _ := os.UserHomeDir()
-		var err error
-		key, err = normalizeWorkspaceKey(reg.Cwd, home)
-		if err != nil {
-			return fmt.Errorf("登记会话 %s: %w", id, err)
-		}
-		if key != tempWorkspaceKey {
-			updated = reg.CreatedAt
-			if updated.IsZero() {
-				updated = time.Now()
-			}
-			if !updated.After(m.openWorkspaces[key]) {
-				updated = time.Time{}
-			}
-		}
-	}
-	if !writeSession && updated.IsZero() {
-		return nil
-	}
-	if err := m.store.registerSession(id, reg, writeSession, key, updated); err != nil {
-		return fmt.Errorf("登记会话失败 (%s): %w", m.store.path, err)
-	}
-	m.registry[id] = reg
-	if !updated.IsZero() {
-		m.openWorkspaces[key] = updated.UTC()
-	}
-	return nil
-}
-
-func (m *manager) advanceWorkspaceActivityLocked(id string, activity time.Time) {
-	cwd := m.registry[id].Cwd
-	if activity.IsZero() || cwd == "" {
-		return
-	}
-	home, _ := os.UserHomeDir()
-	key, err := normalizeWorkspaceKey(cwd, home)
-	if err != nil {
-		log.Printf("更新会话 %s 的工作区活动时间: %v", id, err)
-		return
-	}
-	if updated, open := m.openWorkspaces[key]; !open || key == tempWorkspaceKey || !activity.After(updated) {
-		return
-	}
-	m.openWorkspaces[key] = activity
-	if err := m.store.advanceWorkspaceActivity(key, activity); err != nil {
-		log.Printf("更新工作区 %q (%s) 的活动时间: %v", key, m.store.path, err)
 	}
 }
 
@@ -153,86 +97,110 @@ func (m *manager) handleCloseWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	status, result := m.closeWorkspace(key, home, body.ExpectedIDs)
+	status, result := m.closeWorkspace(r.Context(), key, home, body.ExpectedIDs)
 	writeJSON(w, status, result)
 }
 
-// The caller holds m.mu. Empty legacy cwd has no known workspace.
-func (m *manager) sessionMatchesWorkspace(id, key, home string) bool {
-	cwd := m.registry[id].Cwd
-	if cwd == "" {
-		return false
+func (m *manager) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
+	terms, err := m.backend().list(r.Context(), true)
+	if err != nil {
+		apiError(w, err)
+		return
 	}
-	normalized, err := normalizeWorkspaceKey(cwd, home)
-	return err == nil && normalized == key
-}
-
-func (m *manager) workspacePendingLocked(key string) bool {
-	for _, pending := range m.pendingWorkspaces {
-		if pending == key {
-			return true
+	home, _ := os.UserHomeDir()
+	m.mu.Lock()
+	recent := maps.Clone(m.openWorkspaces)
+	delete(recent, "")
+	for _, t := range terms {
+		if !filepath.IsAbs(t.cwd()) {
+			continue
+		}
+		key := displayCwd(filepath.Clean(t.cwd()), home)
+		if key == "~" {
+			continue
+		}
+		when := time.UnixMilli(max(t.CreatedMS, t.StatusMS, t.FinishedMS))
+		if s := m.sessions[t.Address]; s != nil && s.view.LastActive.After(when) {
+			when = s.view.LastActive
+		}
+		if when.After(recent[key]) {
+			recent[key] = when
 		}
 	}
-	return false
+	m.mu.Unlock()
+	out := make([]string, 0, len(recent))
+	for key := range recent {
+		if _, err := workspaceDir(key); err == nil {
+			out = append(out, key)
+		}
+	}
+	slices.SortFunc(out, func(a, b string) int { return cmp.Or(recent[b].Compare(recent[a]), strings.Compare(a, b)) })
+	writeJSON(w, 200, out)
 }
 
-func (m *manager) closeWorkspace(key, home string, expected *[]string) (int, workspaceCloseResult) {
+func (m *manager) closeWorkspace(ctx context.Context, key, home string, expected *[]string) (int, workspaceCloseResult) {
 	result := workspaceCloseResult{Key: key, ClosedIDs: []string{}}
-	replyLocked := func(status int, message string) (int, workspaceCloseResult) {
+	reply := func(status int, message string) (int, workspaceCloseResult) {
 		result.Error = message
 		result.Workspaces = m.openWorkspaceSnapshotLocked()
 		return status, result
 	}
-	abortScan := func(status int, message string) (int, workspaceCloseResult) {
-		defer m.mu.Unlock()
-		return replyLocked(status, message)
-	}
-	_, scanErr := m.scanWorkers(false)
+	c := m.backend()
+	terms, err := c.list(ctx, false)
 	m.mu.Lock()
-	if scanErr != nil {
-		return abortScan(http.StatusServiceUnavailable, "扫描 worker 失败："+scanErr.Error())
+	defer m.mu.Unlock()
+	if err != nil {
+		return reply(503, err.Error())
 	}
-	if m.workspacePendingLocked(key) {
-		return abortScan(http.StatusConflict, "该工作区有新会话正在启动，请稍后重试")
+	if m.pendingWorkspaces[key] > 0 {
+		return reply(409, "该工作区有新会话正在启动，请稍后重试")
 	}
-	var ids []string
-	for id := range m.sessions {
-		if m.registry[id].Cwd == "" {
-			return abortScan(http.StatusServiceUnavailable, "无法确认会话 "+id+" 的工作目录，请刷新后重试")
+	targets := map[string]bool{}
+	live := map[string]coreTerminal{}
+	for _, t := range terms {
+		live[t.Address] = t
+		k, err := normalizeWorkspaceKey(t.cwd(), home)
+		if err != nil || t.cwd() == "" {
+			return reply(503, "无法确认会话 "+t.Address+" 的工作目录")
 		}
-		if m.sessionMatchesWorkspace(id, key, home) {
-			if expected != nil && !slices.Contains(*expected, id) {
-				return abortScan(http.StatusConflict, "该工作区有新会话启动，请确认最新会话数后重试")
+		if k == key {
+			if expected == nil || !slices.Contains(*expected, t.Address) {
+				return reply(409, "该工作区有新会话启动，请确认最新会话数后重试")
 			}
-			ids = append(ids, id)
+			targets[t.Address] = true
 		}
 	}
-	for id := range m.drainingSockets {
-		if m.sessionMatchesWorkspace(id, key, home) {
-			ids = append(ids, id)
+	var affected []string
+	for id, t := range live {
+		if targets[id] {
+			continue
 		}
+		for child, depth := t, 0; child.DieWithParent && depth < len(live); depth++ {
+			if targets[child.Parent] {
+				affected = append(affected, fmt.Sprintf("%s (%s)", projectTerminal(t, m.names[id]).Name, id))
+				break
+			}
+			child = live[child.Parent]
+		}
+	}
+	if len(affected) > 0 {
+		slices.Sort(affected)
+		return reply(409, "关闭会连带终止其他工作区的子终端："+strings.Join(affected, "、"))
 	}
 	m.mu.Unlock()
-
-	slices.Sort(ids)
+	ids := slices.Sorted(maps.Keys(targets))
 	results := make([]error, len(ids))
-	var workers sync.WaitGroup
+	var wg sync.WaitGroup
 	for i, id := range ids {
-		workers.Go(func() {
-			err := m.closeSession(id)
-			if errors.Is(err, errNotFound) {
-				_, statErr := os.Lstat(filepath.Join(m.workersDir, id+".sock"))
-				if errors.Is(statErr, os.ErrNotExist) {
-					err = nil
-				} else if statErr != nil {
-					err = fmt.Errorf("检查 worker socket: %w", statErr)
-				}
+		wg.Go(func() {
+			if err := c.kill(ctx, id); !errors.Is(err, errMissing) {
+				results[i] = err
 			}
-			results[i] = err
 		})
 	}
-	workers.Wait()
-
+	wg.Wait()
+	remaining, checkErr := c.list(ctx, false)
+	m.mu.Lock()
 	var closeErr error
 	for i, err := range results {
 		id := ids[i]
@@ -243,31 +211,32 @@ func (m *manager) closeWorkspace(key, home string, expected *[]string) (int, wor
 			closeErr = errors.Join(closeErr, fmt.Errorf("%s: %w", id, err))
 		}
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if closeErr != nil {
-		return replyLocked(http.StatusServiceUnavailable, fmt.Sprintf(
+		return reply(http.StatusServiceUnavailable, fmt.Sprintf(
 			"已关闭 %d 个会话，%d 个会话关闭失败：%s", len(result.ClosedIDs), len(result.FailedIDs), closeErr))
 	}
 
 	m.orderMu.Lock()
 	defer m.orderMu.Unlock()
 	const conflict = "关闭期间该工作区有新会话启动或仍在收尾，请确认最新会话后重试"
-	if m.workspacePendingLocked(key) {
-		return replyLocked(http.StatusConflict, conflict)
+
+	if checkErr != nil {
+		return reply(503, checkErr.Error())
 	}
-	for id := range m.sessions {
-		if m.sessionMatchesWorkspace(id, key, home) {
-			return replyLocked(http.StatusConflict, conflict)
+	if m.pendingWorkspaces[key] > 0 {
+		return reply(409, conflict)
+	}
+	for _, t := range remaining {
+		k, err := normalizeWorkspaceKey(t.cwd(), home)
+		if err != nil || t.cwd() == "" {
+			return reply(503, "无法确认会话 "+t.Address+" 的工作目录")
 		}
-	}
-	for id := range m.drainingSockets {
-		if m.sessionMatchesWorkspace(id, key, home) {
-			return replyLocked(http.StatusConflict, conflict)
+		if k == key {
+			return reply(409, conflict)
 		}
 	}
 	if err := m.store.removeWorkspace(key); err != nil {
-		return replyLocked(http.StatusInternalServerError, fmt.Sprintf("清理工作区 %q (%s): %v", key, m.store.path, err))
+		return reply(http.StatusInternalServerError, fmt.Sprintf("清理工作区 %q (%s): %v", key, m.store.path, err))
 	}
 
 	result.Removed = key != tempWorkspaceKey
@@ -278,5 +247,5 @@ func (m *manager) closeWorkspace(key, home string, expected *[]string) (int, wor
 	sessions := maps.Clone(m.order.Sessions)
 	delete(sessions, key)
 	m.order = sessionOrder{Workspaces: workspaces, Sessions: sessions}
-	return replyLocked(http.StatusOK, "")
+	return reply(http.StatusOK, "")
 }

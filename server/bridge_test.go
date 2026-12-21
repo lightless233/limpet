@@ -3,313 +3,210 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/binary"
 	"net"
-	"net/http"
 	"net/http/httptest"
-	"path/filepath"
-	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 )
 
-func TestHandshakeAndCrossOriginGuards(t *testing.T) {
-	m := testManager(t)
-	h, err := createTestShell(m, "terminal")
-	if err != nil {
-		t.Fatal(err)
+func attachMock(t *testing.T, srv *httptest.Server, l *net.UnixListener, notifications, automatic bool) (*websocket.Conn, *coreConn) {
+	t.Helper()
+	type result struct {
+		ws  *websocket.Conn
+		err error
 	}
-
-	t.Run("worker 报文没有协议版本", func(t *testing.T) {
-		conn, err := net.DialTimeout("unix", h.socketPath, time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-		if err := writeJSONFrame(conn, ftHandshake, map[string]string{"op": "probe", "uuid": h.uuid}); err != nil {
-			t.Fatal(err)
-		}
-		kind, payload, err := readFrame(conn)
-		if err != nil || kind != ftHandshakeAck {
-			t.Fatalf("握手应答类型 = %v, err=%v", kind, err)
-		}
-		var ack handshakeAck
-		if err := json.Unmarshal(payload, &ack); err != nil || !ack.OK || ack.Op != "probe" || ack.UUID != h.uuid {
-			t.Fatalf("握手应答 = %s, err=%v", payload, err)
-		}
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(payload, &fields); err != nil {
-			t.Fatal(err)
-		}
-		if _, exists := fields["proto"]; exists {
-			t.Errorf("握手应答仍带 proto: %s", payload)
-		}
-	})
-
-	server := httptest.NewServer(m.handler())
-	defer server.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	post := func(t *testing.T, origin, name string, want int) {
-		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/api/term/"+h.uuid+"/rename",
-			strings.NewReader(string(mustJSON(map[string]string{"name": name}))))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Origin", origin)
-		res, err := server.Client().Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer res.Body.Close()
-		if res.StatusCode != want {
-			t.Errorf("origin=%q POST 状态=%d，期望 %d", origin, res.StatusCode, want)
-		}
-	}
-	t.Run("HTTP 同源写入与跨站拦截", func(t *testing.T) {
-		post(t, server.URL, "accepted", http.StatusOK)
-		post(t, "https://cross-site.invalid", "rejected", http.StatusForbidden)
-		if list := m.list(); len(list) != 1 || list[0]["name"] != "accepted" {
-			t.Errorf("HTTP 写入后的列表 = %v", list)
-		}
-	})
-	t.Run("WS 同源升级与跨站拦截", func(t *testing.T) {
-		url := server.URL + "/api/ws/term/" + h.uuid
-		conn, res, err := websocket.Dial(ctx, url, &websocket.DialOptions{
-			HTTPHeader:      http.Header{"Origin": {"https://cross-site.invalid"}},
-			CompressionMode: websocket.CompressionContextTakeover,
-		})
-		if conn != nil {
-			conn.CloseNow()
-		}
-		if err == nil || res == nil || res.StatusCode != http.StatusForbidden {
-			t.Fatalf("跨站 WS 响应=%v, err=%v", res, err)
-		}
-
-		conn, res, err = websocket.Dial(ctx, url, &websocket.DialOptions{
-			HTTPHeader: http.Header{"Origin": {server.URL}},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.CloseNow()
-		if ext := res.Header.Get("Sec-WebSocket-Extensions"); ext != "" {
-			t.Fatalf("未提供压缩 offer，服务端仍返回 %q", ext)
-		}
-		kind, body, err := conn.Read(ctx)
-		if err != nil || kind != websocket.MessageText || string(body) != `{"type":"ready","cols":80,"rows":24,"fullWidth":true}` {
-			t.Fatalf("同源接入的首帧 = %v %q, err=%v", kind, body, err)
-		}
-	})
-}
-
-func TestTerminalWSCompression(t *testing.T) {
-	m := testManager(t)
-	id := newID()
-	path := filepath.Join(m.workersDir, id+".sock")
-	m.sessions[id] = &workerHandle{uuid: id, socketPath: path}
-	listener, err := listenWorker(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-
-	attached := make(chan net.Conn, 1)
+	ready := make(chan result, 1)
 	go func() {
-		c, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-		kind, body, err := readFrame(c)
-		var req handshakeReq
-		if err != nil || kind != ftHandshake || json.Unmarshal(body, &req) != nil || req.Op != "attach" || req.UUID != id {
-			_ = c.Close()
-			return
-		}
-		if err := writeJSONFrame(c, ftHandshakeAck, handshakeAck{Op: "attach", UUID: id, OK: true}); err != nil {
-			_ = c.Close()
-			return
-		}
-		attached <- c
+		ws, _, err := websocket.Dial(t.Context(), srv.URL+"/api/ws/term/t1", nil)
+		ready <- result{ws, err}
 	}()
+	c := acceptCore(t, l)
+	req := mockRPC(t, c, "terminal.attach")
+	if req.Params.History != 10000 || req.Params.Observe || !req.Params.Resumed || !req.Params.ResizeNotifications || req.Params.Cols != 100 || req.Params.Rows != 30 {
+		t.Fatal(req)
+	}
+	term := terminal("t1", "/tmp")
+	term["cols"] = 120
+	answer(t, c, req, params{"channel": 9, "terminal": term, "resize_notifications": notifications, "automatic_input": automatic})
+	r := <-ready
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	t.Cleanup(func() { r.ws.CloseNow() })
+	wsRead(t, r.ws, 1, `"type":"ready"`, `"cols":120`, `"fullWidth":true`)
+	return r.ws, c
+}
 
-	server := httptest.NewServer(m.handler())
-	defer server.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	conn, res, err := websocket.Dial(ctx, server.URL+"/api/ws/term/"+id, &websocket.DialOptions{
-		CompressionMode: websocket.CompressionContextTakeover,
+func testBridge(t *testing.T) (*manager, *net.UnixListener, *coreConn, *httptest.Server) {
+	t.Helper()
+	term := terminal("t1", "/tmp")
+	m, l, c := startMock(t, term)
+	respond(t, c, func(r mockRequest) any {
+		if r.Method != "terminal.get" {
+			t.Errorf("unexpected %v", r)
+		}
+		return term
 	})
-	if err != nil {
+	srv := httptest.NewServer(m.handler())
+	t.Cleanup(srv.Close)
+	return m, l, c, srv
+}
+
+func sendWS(t *testing.T, ws *websocket.Conn, kind websocket.MessageType, msg string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := ws.Write(ctx, kind, []byte(msg)); err != nil {
 		t.Fatal(err)
 	}
-	defer conn.CloseNow()
-	var worker net.Conn
-	select {
-	case worker = <-attached:
-		defer worker.Close()
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+}
+
+func requireClosed(t *testing.T, ws *websocket.Conn, want websocket.StatusCode) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if _, _, err := ws.Read(ctx); websocket.CloseStatus(err) != want {
+		t.Fatalf("close want %d: %v", want, err)
 	}
-	if ext := res.Header.Get("Sec-WebSocket-Extensions"); ext != "permessage-deflate" {
-		t.Fatalf("终端协商扩展 = %q", ext)
-	}
-	check := func(frame frameType, payload []byte, wantKind websocket.MessageType, want []byte) {
-		t.Helper()
-		if err := writeFrame(worker, frame, payload); err != nil {
+}
+
+func TestAttachFramesAndWidth(t *testing.T) {
+	m, l, events, srv := testBridge(t)
+	ws, c := attachMock(t, srv, l, true, true)
+	for _, chunk := range [][]byte{bytes.Repeat([]byte("a"), 16384), []byte("paint")} {
+		if err := c.send(9, 0, chunk); err != nil {
 			t.Fatal(err)
 		}
-		kind, body, err := conn.Read(ctx)
-		if err != nil || kind != wantKind || !bytes.Equal(body, want) {
-			t.Fatalf("收到消息类型 %v、长度 %d，期待类型 %v、长度 %d 且内容一致: %v", kind, len(body), wantKind, len(want), err)
+		if b := wsRead(t, ws, 2); !bytes.Equal(b, chunk) {
+			t.Fatal("output changed")
+		}
+		if n := binary.LittleEndian.Uint32(mockFrame(t, c, 9, 1)); int(n) != len(chunk) {
+			t.Fatal(n)
 		}
 	}
-	check(ftReady, mustJSON(sizeMsg{Cols: 80, Rows: 24, FullWidth: true}), websocket.MessageText,
-		[]byte(`{"type":"ready","cols":80,"rows":24,"fullWidth":true}`))
-	output := bytes.Repeat([]byte("\x1b[1;1H\x1b[32mworking\x1b[0m"), 512)
-	check(ftOutput, output, websocket.MessageBinary, output)
-	check(ftOutput, output, websocket.MessageBinary, output)
-	check(ftLive, nil, websocket.MessageText, []byte(`{"type":"live"}`))
-
-	paste := bytes.Repeat([]byte("x"), wsReadLimit+1)
-	if err := conn.Write(ctx, websocket.MessageBinary, paste[:wsReadLimit]); err != nil {
+	wsRead(t, ws, 1, `"type":"live"`)
+	for kind, msg := range map[byte]string{6: "\x1b[?5u", 0: "abc"} {
+		sendWS(t, ws, 2, msg)
+		if b := mockFrame(t, c, 9, kind); string(b) != msg {
+			t.Fatal(b)
+		}
+	}
+	if err := events.send(7, 0, []byte(`{"method":"event","params":{"type":"size","terminal":"t1","seq":1,"data":{"cols":80,"rows":24}}}
+`)); err != nil {
 		t.Fatal(err)
 	}
-	kind, data, err := readFrame(worker)
-	if err != nil || kind != ftInput || !bytes.Equal(data, paste[:wsReadLimit]) {
-		t.Fatalf("解压后输入类型 %v、长度 %d，期待 %d 字节完整转发: %v", kind, len(data), wsReadLimit, err)
-	}
-	if err := conn.Write(ctx, websocket.MessageBinary, paste); err != nil {
+	sendWS(t, ws, 1, `{"type":"resize","cols":0,"rows":0}`)
+	size := []byte{150, 0, 45, 0}
+	if err := c.send(9, 3, size); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
-		t.Fatalf("解压后超限的关闭状态 = %v: %v", websocket.CloseStatus(err), err)
+	if got := mockFrame(t, c, 9, 3); !bytes.Equal(got, size) {
+		t.Fatal(got)
 	}
+	wsRead(t, ws, 1, `"cols":150`)
+	for _, tc := range []struct{ body, status string }{
+		{`{"type":"resize","cols":140,"rows":40,"expandOnly":true}`, "enabled"},
+		{`{"type":"resize","cols":150,"rows":40,"expandOnly":true}`, "exited"},
+		{`{"type":"resize","cols":160,"rows":40,"expandOnly":true}`, "exited"},
+		{`{"type":"resize","cols":0,"rows":0,"fullWidth":true,"fitCols":160,"fitRows":40}`, "already_widest"},
+	} {
+		sendWS(t, ws, 1, tc.body)
+		wsRead(t, ws, 1, `"type":"fullWidth"`, tc.status)
+	}
+	if got := mockFrame(t, c, 9, 3); !bytes.Equal(got, []byte{160, 0, 40, 0}) {
+		t.Fatal(got)
+	}
+	m.change(coreEvent{Type: "finished", Terminal: "t1"})
+	requireClosed(t, ws, 1000)
 }
 
-func TestRelayLegacyReadyAndExplicitResize(t *testing.T) {
-	for _, payload := range []string{"", `{"cols":80,"rows":null}`} {
-		t.Run(payload, func(t *testing.T) {
-			serverEnd, worker := net.Pipe()
-			defer worker.Close()
-			_ = worker.SetDeadline(time.Now().Add(3 * time.Second))
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				conn, err := websocket.Accept(w, r, nil)
-				if err == nil {
-					relay(&wsConn{c: conn}, newFrameConn(serverEnd))
-				}
-			}))
-			defer server.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			conn, _, err := websocket.Dial(ctx, server.URL, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.CloseNow()
-			if err := writeFrame(worker, ftReady, []byte(payload)); err != nil {
-				t.Fatal(err)
-			}
-			kind, body, err := conn.Read(ctx)
-			if err != nil || kind != websocket.MessageText || string(body) != `{"type":"ready"}` {
-				t.Fatalf("旧 worker ready = %v %q, %v", kind, body, err)
-			}
-			for _, msg := range []string{
-				`{"type":"resize","restore":true}`, `{"type":"resize","cols":null,"rows":0,"restore":true}`,
-				`{"type":"resize","cols":0,"rows":20,"restore":true}`, `{"type":"resize","cols":0,"rows":0}`,
-				`{"type":"resize","cols":0,"rows":0,"restore":false}`,
-				`{"type":"resize","cols":0,"rows":0,"restore":true}`,
-				`{"type":"resize","cols":90,"rows":30,"restore":true}`,
-				`{"type":"resize","cols":0,"rows":0,"fullWidth":true,"fitCols":42,"fitRows":28,"restore":false}`,
-				`{"type":"resize","cols":90,"rows":30,"immediate":true,"restore":true}`,
-				`{"type":"resize","cols":120,"rows":30,"expandOnly":true,"immediate":false}`,
-				`{"type":"resize","cols":0,"rows":0,"fullWidth":true,"fitCols":42,"fitRows":28,"restore":true}`,
-				`{"type":"resize","cols":0,"rows":0,"fullWidth":true,"fitCols":42,"fitRows":201}`,
-				`{"type":"resize","cols":0,"rows":0,"fullWidth":true,"fitCols":42}`,
-				`{"type":"resize","cols":0,"rows":0,"immediate":true}`,
-				`{"type":"resize","cols":0,"rows":0,"expandOnly":true}`,
-				`{"type":"resize","cols":0,"rows":0,"fitCols":42}`,
-				`{"type":"resize","cols":90,"rows":30,"fullWidth":true,"immediate":true}`,
-				`{"type":"resize","cols":90,"rows":30,"expandOnly":true,"immediate":true}`,
-				`{"type":"resize","cols":90,"rows":30,"fitRows":30}`,
-				`{"type":"resize","cols":90,"rows":30,"immediate":null}`,
-			} {
-				if err := conn.Write(ctx, websocket.MessageText, []byte(msg)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := conn.Write(ctx, websocket.MessageBinary, []byte("marker")); err != nil {
-				t.Fatal(err)
-			}
-			for _, want := range []string{
-				`{"cols":0,"rows":0}`, `{"cols":0,"rows":0}`,
-				`{"cols":0,"rows":0,"restore":true}`, `{"cols":90,"rows":30}`,
-				`{"cols":0,"rows":0,"fullWidth":true,"fitCols":42,"fitRows":28}`,
-				`{"cols":90,"rows":30,"immediate":true}`,
-				`{"cols":120,"rows":30,"expandOnly":true}`,
-			} {
-				frame, data, err := readFrame(worker)
-				if err != nil || frame != ftResize || string(data) != want {
-					t.Fatalf("转发尺寸 = %v %q, %v, want %s", frame, data, err, want)
-				}
-			}
-			frame, data, err := readFrame(worker)
-			if err != nil || frame != ftInput || string(data) != "marker" {
-				t.Fatalf("清空后的下一帧 = %v %q, %v", frame, data, err)
-			}
-		})
+func TestAttachRetryAndFallback(t *testing.T) {
+	m, l, _, srv := testBridge(t)
+	ws, c := attachMock(t, srv, l, false, false)
+	sendWS(t, ws, websocket.MessageBinary, "\x1b[?5u")
+	if got := mockFrame(t, c, 9, coreData); string(got) != "\x1b[?5u" {
+		t.Fatalf("automatic input fallback %q", got)
 	}
+	m.change(coreEvent{Type: "size", Terminal: "t1", Data: []byte(`{"cols":95,"rows":40}`)})
+	if got := mockFrame(t, c, 9, 3); !bytes.Equal(got, []byte{95, 0, 40, 0}) {
+		t.Fatal(got)
+	}
+	wsRead(t, ws, 1, `"cols":95`)
+	sendWS(t, ws, 1, `{"type":"resize","cols":0,"rows":0,"fullWidth":true,"fitCols":40,"fitRows":41}`)
+	if got := mockFrame(t, c, 9, 3); !bytes.Equal(got, []byte{120, 0, 41, 0}) {
+		t.Fatal(got)
+	}
+	wsRead(t, ws, 1, `"cols":120`)
+	wsRead(t, ws, 1, "enabled")
+	if err := c.send(9, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	requireClosed(t, ws, 1011)
+	ws, _ = attachMock(t, srv, l, false, true)
+	m.change(coreEvent{Type: "lost", Terminal: "t1"})
+	requireClosed(t, ws, 1011)
 }
 
-func TestRelayLiveBoundary(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		live bool
-	}{{"legacy", false}, {"live", true}} {
-		t.Run(tc.name, func(t *testing.T) {
-			serverEnd, worker := net.Pipe()
-			defer worker.Close()
-			_ = worker.SetDeadline(time.Now().Add(3 * time.Second))
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				conn, err := websocket.Accept(w, r, nil)
-				if err == nil {
-					relay(&wsConn{c: conn}, newFrameConn(serverEnd))
-				}
-			}))
-			defer server.Close()
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-			defer cancel()
-			conn, _, err := websocket.Dial(ctx, server.URL, nil)
-			if err != nil {
+func TestSlowBrowserReleasesAttach(t *testing.T) {
+	_, l, _, srv := testBridge(t)
+	_, slow := attachMock(t, srv, l, true, true)
+	fast, other := attachMock(t, srv, l, true, true)
+	payload := make([]byte, 64<<10)
+	start := time.Now()
+	for i := 0; i < 256; i++ {
+		if err := slow.send(9, 0, payload); err != nil {
+			t.Fatal(err)
+		}
+		slow.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		f, err := slow.read()
+		if err != nil {
+			if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
 				t.Fatal(err)
 			}
-			defer conn.CloseNow()
-			check := func(frame frameType, body string, kind websocket.MessageType, want string) {
-				t.Helper()
-				if err := writeFrame(worker, frame, []byte(body)); err != nil {
-					t.Fatal(err)
-				}
-				gotKind, got, err := conn.Read(ctx)
-				if err != nil || gotKind != kind || string(got) != want {
-					t.Fatalf("frame %v → %v %q, %v; want %v %q", frame, gotKind, got, err, kind, want)
-				}
+			sendWS(t, fast, 2, "ok")
+			if string(mockFrame(t, other, 9, 0)) != "ok" {
+				t.Fatal("other viewer blocked")
 			}
-			check(ftReady, `{"cols":80,"rows":24}`, websocket.MessageText, `{"type":"ready","cols":80,"rows":24}`)
-			check(ftOutput, "snapshot", websocket.MessageBinary, "snapshot")
-			check(ftOutput, "\x1b]", websocket.MessageBinary, "\x1b]")
-			if tc.live {
-				check(ftLive, "", websocket.MessageText, `{"type":"live"}`)
+			slow.SetReadDeadline(time.Now().Add(7 * time.Second))
+			if f, err = slow.read(); err == nil {
+				t.Fatalf("credit for stalled write: %+v", f)
+			} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				t.Fatal("attach not released")
 			}
-			check(ftOutput, "52;c;T0s=\a", websocket.MessageBinary, "52;c;T0s=\a")
-			check(ftSize, `{"cols":120,"rows":30}`, websocket.MessageText, `{"type":"size","cols":120,"rows":30}`)
-			for _, status := range []string{widthEnabled, widthWidest, widthExited} {
-				check(ftFullWidth, `{"status":"`+status+`"}`, websocket.MessageText, `{"type":"fullWidth","status":"`+status+`"}`)
+			if elapsed := time.Since(start); elapsed < 5*time.Second || elapsed > 8*time.Second {
+				t.Fatalf("release after %s", elapsed)
 			}
-		})
+			return
+		}
+		if f.kind != coreCredit || binary.LittleEndian.Uint32(f.data) != uint32(len(payload)) {
+			t.Fatal(f)
+		}
 	}
+	t.Fatal("browser did not stall")
+}
+
+func TestStreamCloseChecksTerminal(t *testing.T) {
+	live := terminal("t1", "/tmp")
+	m, l, c := startMock(t, live)
+	var checks atomic.Int32
+	respond(t, c, func(req mockRequest) any {
+		if req.Method != "terminal.get" {
+			t.Errorf("unexpected %s", req.Method)
+		}
+		if checks.Add(1) == 1 {
+			return live
+		}
+		return params{"address": "t1", "state": "finished"}
+	})
+	srv := httptest.NewServer(m.handler())
+	defer srv.Close()
+	ws, stream := attachMock(t, srv, l, true, true)
+	if err := stream.send(9, coreClose, nil); err != nil {
+		t.Fatal(err)
+	}
+	requireClosed(t, ws, 1000)
 }

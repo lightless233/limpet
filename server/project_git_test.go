@@ -14,9 +14,9 @@ import (
 
 func projectGitFixture(t *testing.T) (string, func(string, url.Values, int) map[string]any) {
 	t.Helper()
-	root, id := t.TempDir(), newID()
+	root, id := t.TempDir(), "t"+newID()
 	testProjectGit(t, root, "init", "-b", "main")
-	m := &manager{registry: map[string]regEntry{id: {Cwd: root}}}
+	m := projectManager(t, map[string]string{id: root})
 	handler := m.handler()
 	return root, func(route string, query url.Values, status int) map[string]any {
 		t.Helper()
@@ -28,7 +28,7 @@ func TestProjectGitWorkingTreeHTTP(t *testing.T) {
 	root, request := projectGitFixture(t)
 	write := func(name, content string) {
 		t.Helper()
-		writeLaunchFixture(t, filepath.Join(root, name), content, 0o600)
+		writeProjectFixture(t, filepath.Join(root, name), content, 0o600)
 	}
 	diff := func(path, scope string, status int) map[string]any {
 		t.Helper()
@@ -69,7 +69,7 @@ func TestProjectGitWorkingTreeHTTP(t *testing.T) {
 	write("large.txt", strings.Repeat("replacement line\n", 40_000))
 	write("byte.bin", "\x00after")
 	outside := filepath.Join(t.TempDir(), "outside.txt")
-	writeLaunchFixture(t, outside, "outside content", 0o600)
+	writeProjectFixture(t, outside, "outside content", 0o600)
 	if err := os.Symlink(outside, filepath.Join(root, "outside-link")); err != nil {
 		t.Fatal(err)
 	}
@@ -139,14 +139,14 @@ func TestProjectCommitsUnbornBranchHTTP(t *testing.T) {
 func TestProjectGitDiffFileMetadataHTTP(t *testing.T) {
 	root, request := projectGitFixture(t)
 	name := filepath.Join(root, "demo.go")
-	writeLaunchFixture(t, name, "package demo\n", 0o600)
+	writeProjectFixture(t, name, "package demo\n", 0o600)
 	testProjectGit(t, root, "add", "--", "demo.go")
 	testProjectGit(t, root, "commit", "-m", "add Go source")
 	commit := testProjectGit(t, root, "rev-parse", "HEAD")
 	inside := filepath.Join(root, "inside")
 	outside := filepath.Join(t.TempDir(), "outside")
-	writeLaunchFixture(t, inside, "inside\n", 0o600)
-	writeLaunchFixture(t, outside, "outside\n", 0o600)
+	writeProjectFixture(t, inside, "inside\n", 0o600)
+	writeProjectFixture(t, outside, "outside\n", 0o600)
 
 	for _, tc := range []struct {
 		name   string
@@ -181,7 +181,7 @@ func TestProjectGitDiffFileMetadataHTTP(t *testing.T) {
 
 func TestProjectGitMergeAndConflictHTTP(t *testing.T) {
 	root, request := projectGitFixture(t)
-	write := func(name, text string) { writeLaunchFixture(t, filepath.Join(root, name), text, 0o600) }
+	write := func(name, text string) { writeProjectFixture(t, filepath.Join(root, name), text, 0o600) }
 	write("shared.txt", "base\n")
 	testProjectGit(t, root, "add", "--all")
 	testProjectGit(t, root, "commit", "-m", "base")
@@ -240,7 +240,7 @@ func TestProjectGitPatchLimitKillsProcessGroup(t *testing.T) {
 	pidPath := filepath.Join(dir, "child.pid")
 	t.Setenv("LIMPET_PATCH_TEST_PID", pidPath)
 	// A producer and its background child both retain the output pipe until the process group is stopped.
-	writeLaunchFixture(t, filepath.Join(dir, "git"), `#!/bin/sh
+	writeProjectFixture(t, filepath.Join(dir, "git"), `#!/bin/sh
 sleep 30 &
 printf '%s\n' "$!" > "$LIMPET_PATCH_TEST_PID"
 head -c 524289 /dev/zero
@@ -268,8 +268,8 @@ wait
 }
 
 func TestProjectGitOutsideRepositoryHTTP(t *testing.T) {
-	id := newID()
-	m := &manager{registry: map[string]regEntry{id: {Cwd: t.TempDir()}}}
+	id := "t" + newID()
+	m := projectManager(t, map[string]string{id: t.TempDir()})
 	for route, key := range map[string]string{"status": "changes", "commits": "commits"} {
 		meta := projectJSON(t, projectHTTP(t, m.handler(), id, "git/"+route, nil, http.StatusOK))
 		if meta["isGit"] != false || len(meta[key].([]any)) != 0 {

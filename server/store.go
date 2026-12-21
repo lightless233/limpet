@@ -15,8 +15,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-	"modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
+	_ "modernc.org/sqlite"
 )
 
 const (
@@ -25,14 +24,6 @@ const (
 )
 
 var schemaMigrations = [...]string{`
-CREATE TABLE sessions (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  created_at INTEGER,
-  ended_at INTEGER,
-  cwd TEXT NOT NULL DEFAULT '',
-  cmd TEXT NOT NULL DEFAULT ''
-);
 CREATE TABLE settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -55,6 +46,11 @@ CREATE TABLE store_meta (
 CREATE TABLE open_workspaces (
   workspace_key TEXT PRIMARY KEY,
   updated_at INTEGER NOT NULL
+);`, `
+CREATE TABLE session_names (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 );`}
 
 const currentSchemaVersion = len(schemaMigrations)
@@ -147,7 +143,7 @@ func openStore(path string) (_ *store, err error) {
 	}
 	var tables int
 	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
-		('sessions','settings','workspace_order','session_order','store_meta','open_workspaces')`).Scan(&tables); err != nil {
+		('session_names','settings','workspace_order','session_order','store_meta','open_workspaces')`).Scan(&tables); err != nil {
 		return nil, fmt.Errorf("检查存储表: %w", err)
 	}
 	if tables != 6 {
@@ -196,7 +192,6 @@ func migrateLegacy(ctx context.Context, conn *sql.Conn, dir string) error {
 		return err
 	}
 
-	var registry map[string]regEntry
 	var scrollback int
 	var haveScrollback bool
 	var order sessionOrder
@@ -207,14 +202,6 @@ func migrateLegacy(ctx context.Context, conn *sql.Conn, dir string) error {
 		imported bool
 	}
 	files := []legacyFile{
-		{path: filepath.Join(dir, "sessions.json"), parse: func(data []byte) error {
-			var parsed map[string]regEntry
-			if err := json.Unmarshal(data, &parsed); err != nil {
-				return err
-			}
-			registry = parsed
-			return nil
-		}},
 		{path: filepath.Join(dir, "settings.json"), parse: func(data []byte) error {
 			var err error
 			scrollback, err = parseScrollback(data)
@@ -254,7 +241,7 @@ func migrateLegacy(ctx context.Context, conn *sql.Conn, dir string) error {
 	if _, err := conn.ExecContext(ctx, "PRAGMA synchronous=FULL"); err != nil {
 		return fmt.Errorf("设置迁移同步级别: %w", err)
 	}
-	if err := importLegacy(ctx, conn, registry, haveScrollback, scrollback, order); err != nil {
+	if err := importLegacy(ctx, conn, haveScrollback, scrollback, order); err != nil {
 		return err
 	}
 	var busy, logPages, checkpointed int
@@ -292,17 +279,12 @@ func migrateLegacy(ctx context.Context, conn *sql.Conn, dir string) error {
 	return nil
 }
 
-func importLegacy(ctx context.Context, conn *sql.Conn, registry map[string]regEntry, haveScrollback bool, lines int, order sessionOrder) error {
+func importLegacy(ctx context.Context, conn *sql.Conn, haveScrollback bool, lines int, order sessionOrder) error {
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for id, entry := range registry {
-		if err := upsertSession(tx, id, entry); err != nil {
-			return fmt.Errorf("导入 sessions.json: %w", err)
-		}
-	}
 	if haveScrollback {
 		if err := writeScrollback(tx, lines); err != nil {
 			return fmt.Errorf("导入 settings.json: %w", err)
@@ -326,31 +308,6 @@ func timeNanos(t time.Time) (sql.NullInt64, error) {
 		return sql.NullInt64{}, fmt.Errorf("时间 %s 超出 int64 纳秒范围", t.Format(time.RFC3339Nano))
 	}
 	return sql.NullInt64{Int64: t.UnixNano(), Valid: true}, nil
-}
-
-func upsertSession(exec sqlExecer, id string, entry regEntry) error {
-	var created, ended sql.NullInt64
-	var err error
-	if !entry.CreatedAt.IsZero() {
-		created, err = timeNanos(entry.CreatedAt)
-		if err != nil {
-			return fmt.Errorf("会话 %q createdAt: %w", id, err)
-		}
-	}
-	if entry.EndedAt != nil {
-		ended, err = timeNanos(*entry.EndedAt)
-		if err != nil {
-			return fmt.Errorf("会话 %q endedAt: %w", id, err)
-		}
-	}
-	_, err = exec.Exec(`INSERT INTO sessions(id,name,created_at,ended_at,cwd,cmd) VALUES (?,?,?,?,?,?)
-		ON CONFLICT(id) DO UPDATE SET name=excluded.name, created_at=excluded.created_at,
-			ended_at=excluded.ended_at, cwd=excluded.cwd, cmd=excluded.cmd`,
-		id, entry.Name, created, ended, entry.Cwd, entry.Cmd)
-	if err != nil {
-		return fmt.Errorf("保存会话 %q: %w", id, err)
-	}
-	return nil
 }
 
 func writeScrollback(exec sqlExecer, lines int) error {
@@ -390,34 +347,21 @@ func (s *store) saveOrder(order sessionOrder) error {
 	return tx.Commit()
 }
 
-type rowsQuerier interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}
-
-func queryRegistry(ctx context.Context, q rowsQuerier) (map[string]regEntry, error) {
-	rows, err := q.QueryContext(ctx, "SELECT id,name,created_at,ended_at,cwd,cmd FROM sessions")
+func (s *store) loadNames() (map[string]string, error) {
+	rows, err := s.db.Query("SELECT id,name FROM session_names")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	registry := make(map[string]regEntry)
+	names := make(map[string]string)
 	for rows.Next() {
-		var id string
-		var e regEntry
-		var created, ended sql.NullInt64
-		if err := rows.Scan(&id, &e.Name, &created, &ended, &e.Cwd, &e.Cmd); err != nil {
+		var id, name string
+		if err := rows.Scan(&id, &name); err != nil {
 			return nil, err
 		}
-		if created.Valid {
-			e.CreatedAt = time.Unix(0, created.Int64)
-		}
-		if ended.Valid {
-			t := time.Unix(0, ended.Int64)
-			e.EndedAt = &t
-		}
-		registry[id] = e
+		names[id] = name
 	}
-	return registry, rows.Err()
+	return names, rows.Err()
 }
 
 func queryScrollback(ctx context.Context, q rowQuerier) (int, error) {
@@ -471,84 +415,6 @@ func (s *store) loadOrder() (sessionOrder, error) {
 	return order, sessions.Err()
 }
 
-// Both observations use short, independent connections, so the second one can
-// see a migration that committed during the legacy file read.
-func readStoreValue[T any](ctx context.Context, path string, busy time.Duration, query func(context.Context, *sql.Tx) (T, error), legacy func() (T, error)) (T, error) {
-	value, migrated, err := readMigratedValue(ctx, path, busy, query)
-	if err != nil || migrated {
-		return value, err
-	}
-	fallback, fallbackErr := legacy()
-	value, migrated, err = readMigratedValue(ctx, path, busy, query)
-	if err != nil || migrated {
-		return value, err
-	}
-	return fallback, fallbackErr
-}
-
-func readMigratedValue[T any](ctx context.Context, path string, busy time.Duration, query func(context.Context, *sql.Tx) (T, error)) (_ T, _ bool, err error) {
-	var value T
-	defer func() {
-		if err != nil {
-			err = fmt.Errorf("读取 SQLite %s: %w", path, err)
-		}
-	}()
-	info, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return value, false, nil
-	}
-	if err != nil {
-		return value, false, err
-	}
-	if !info.Mode().IsRegular() {
-		return value, false, errors.New("数据库路径不是普通文件")
-	}
-	dsn, err := sqliteDSN(path, fmt.Sprintf("busy_timeout(%d)", busy.Milliseconds()), "query_only(ON)")
-	if err != nil {
-		return value, false, err
-	}
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return value, false, err
-	}
-	db.SetMaxOpenConns(1)
-	defer func() { err = errors.Join(err, db.Close()) }()
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		var sqliteErr *sqlite.Error
-		if errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqlite3.SQLITE_CANTOPEN {
-			if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
-				return value, false, nil
-			}
-		}
-		return value, false, err
-	}
-	defer tx.Rollback()
-	var version int
-	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return value, false, err
-	}
-	if version < 0 {
-		return value, false, fmt.Errorf("无效的 schema 版本 %d", version)
-	}
-	if version == 0 {
-		var tables int
-		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").Scan(&tables); err != nil {
-			return value, false, err
-		}
-		if tables != 0 {
-			return value, false, errors.New("未版本化数据库含有 schema 对象")
-		}
-		return value, false, nil
-	}
-	migrated, err := legacyMigrated(ctx, tx)
-	if err != nil || !migrated {
-		return value, false, err
-	}
-	value, err = query(ctx, tx)
-	return value, true, err
-}
-
 func (s *store) loadOpenWorkspaces() (map[string]time.Time, error) {
 	rows, err := s.db.Query("SELECT workspace_key,updated_at FROM open_workspaces")
 	if err != nil {
@@ -567,14 +433,14 @@ func (s *store) loadOpenWorkspaces() (map[string]time.Time, error) {
 	return workspaces, rows.Err()
 }
 
-func (s *store) registerSession(id string, reg regEntry, writeSession bool, key string, updated time.Time) error {
+func (s *store) saveSession(id, name, key string, updated time.Time) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if writeSession {
-		if err := upsertSession(tx, id, reg); err != nil {
+	if name != "" {
+		if _, err = tx.Exec("INSERT INTO session_names(id,name,updated_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,updated_at=excluded.updated_at", id, name, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			return err
 		}
 	}
@@ -589,15 +455,6 @@ func (s *store) registerSession(id string, reg regEntry, writeSession bool, key 
 		}
 	}
 	return tx.Commit()
-}
-
-func (s *store) advanceWorkspaceActivity(key string, activity time.Time) error {
-	nanos, err := timeNanos(activity)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.Exec("UPDATE open_workspaces SET updated_at = max(updated_at, ?) WHERE workspace_key = ?", nanos, key)
-	return err
 }
 
 func (s *store) removeWorkspace(key string) error {

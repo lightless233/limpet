@@ -2,7 +2,7 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
+
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -50,7 +50,7 @@ func projectJSON(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 func TestProjectFilesHTTP(t *testing.T) {
 	root, outside := t.TempDir(), t.TempDir()
 	secret := filepath.Join(outside, "secret.txt")
-	writeLaunchFixture(t, secret, "outside", 0o600)
+	writeProjectFixture(t, secret, "outside", 0o600)
 	if err := os.Mkdir(filepath.Join(root, "sub"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestProjectFilesHTTP(t *testing.T) {
 		"index.html": "<script>example()</script>", "tiny.svg": "<svg/>",
 		"binary": "\x00\xff", "large": strings.Repeat("x", projectTextLimit+1), ".hidden": "",
 	} {
-		writeLaunchFixture(t, filepath.Join(root, name), value, 0o600)
+		writeProjectFixture(t, filepath.Join(root, name), value, 0o600)
 	}
 	for name, target := range map[string]string{
 		"outside": secret, "broken": "missing", "absolute": filepath.Join(root, "sub"), "inside": "sub",
@@ -71,9 +71,9 @@ func TestProjectFilesHTTP(t *testing.T) {
 	if err := syscall.Mkfifo(filepath.Join(root, "fifo"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	id := newID()
-	now := time.Now()
-	m := &manager{registry: map[string]regEntry{id: {Cwd: root, EndedAt: &now}}}
+	id := "t" + newID()
+
+	m := projectManager(t, map[string]string{id: root})
 	handler := m.handler()
 	meta := projectJSON(t, projectHTTP(t, handler, id, "project", nil, 200))
 	key, _ := meta["projectKey"].(string)
@@ -161,7 +161,7 @@ func TestProjectFilesHTTP(t *testing.T) {
 			t.Fatalf("resolve %q = %v", target, got)
 		}
 	}
-	projectHTTP(t, handler, newID(), "project", nil, 404)
+	projectHTTP(t, handler, "t"+newID(), "project", nil, 404)
 	head := httptest.NewRecorder()
 	handler.ServeHTTP(head, httptest.NewRequest(http.MethodHead, "/api/term/"+id+"/file/raw?path=tiny.svg", nil))
 	if head.Code != http.StatusMethodNotAllowed || head.Header().Get("Allow") != http.MethodGet {
@@ -178,12 +178,10 @@ func TestProjectGitDiscoveryHTTP(t *testing.T) {
 	separateDir := t.TempDir()
 	separateGit := filepath.Join(t.TempDir(), "metadata")
 	broken := t.TempDir()
-	writeLaunchFixture(t, filepath.Join(broken, ".git"), "gitdir: ../does-not-exist\n", 0o600)
+	writeProjectFixture(t, filepath.Join(broken, ".git"), "gitdir: ../does-not-exist\n", 0o600)
 
-	rootID, subID, treeID, badID := newID(), newID(), newID(), newID()
-	m := &manager{registry: map[string]regEntry{
-		rootID: {Cwd: root}, subID: {Cwd: filepath.Join(root, "sub")}, treeID: {Cwd: separateDir}, badID: {Cwd: broken},
-	}}
+	rootID, subID, treeID, badID := "t"+newID(), "t"+newID(), "t"+newID(), "t"+newID()
+	m := projectManager(t, map[string]string{rootID: root, subID: filepath.Join(root, "sub"), treeID: separateDir, badID: broken})
 	h := m.handler()
 	meta := func(id string) map[string]any { return projectJSON(t, projectHTTP(t, h, id, "project", nil, 200)) }
 	first, sub := meta(rootID), meta(subID)
@@ -205,64 +203,22 @@ func TestProjectGitDiscoveryHTTP(t *testing.T) {
 	}
 }
 
-func TestProjectPTYWorkingDirectoryHTTP(t *testing.T) {
-	for _, cli := range []bool{false, true} {
-		t.Run(fmt.Sprintf("CLI=%t", cli), func(t *testing.T) {
-			m := testManager(t)
-			first, next := t.TempDir(), t.TempDir()
-			testProjectGit(t, first, "init", "-b", "first")
-			testProjectGit(t, next, "init", "-b", "next")
-			var id string
-			var fc *frameConn
-			if cli {
-				var socket string
-				_, id, socket = startTestCLIWorker(t, filepath.Dir(m.workersDir), first, "/bin/sh", "-i")
-				var ack handshakeAck
-				var err error
-				fc, ack, err = openWorker(socket, handshakeReq{Op: "start", UUID: id}, frameBudget)
-				if err != nil || !ack.OK {
-					t.Fatalf("CLI start: %+v %v", ack, err)
-				}
-				if _, err := m.discover(id, "cli-project", false); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				id = createWeb(t, m, fmt.Sprintf("{\"name\":\"web-project\",\"cwd\":%q}", first))["id"]
-				var ack handshakeAck
-				var err error
-				fc, ack, err = attachWorker(filepath.Join(m.workersDir, id+".sock"), id)
-				if err != nil || !ack.OK {
-					t.Fatalf("Web attach: %+v %v", ack, err)
-				}
-			}
-			defer fc.close()
-
-			h := m.handler()
-			meta := func() map[string]any { return projectJSON(t, projectHTTP(t, h, id, "project", nil, 200)) }
-			before := meta()
-			if before["branch"] != "first" {
-				t.Fatalf("starting project = %v", before)
-			}
-			if err := fc.writeFrame(ftInput, []byte("cd '"+next+"'\n")); err != nil {
-				t.Fatal(err)
-			}
-			deadline := time.Now().Add(3 * time.Second)
-			for current := meta(); current["branch"] != "next"; current = meta() {
-				if time.Now().After(deadline) {
-					t.Fatalf("PTY cd did not change context: %v", current)
-				}
-				time.Sleep(15 * time.Millisecond)
-			}
-			stale := projectJSON(t, projectHTTP(t, h, id, "files", url.Values{"root": {before["projectKey"].(string)}}, 409))
-			if stale["code"] != "project_changed" || stale["projectKey"] == before["projectKey"] {
-				t.Fatalf("stale project = %v", stale)
-			}
-			if err := m.closeSession(id); err != nil {
-				t.Fatal(err)
-			}
-			if ended := meta(); ended["projectKey"] != before["projectKey"] {
-				t.Fatalf("ended project should use startup directory: %v", ended)
-			}
-		})
+func writeProjectFixture(t *testing.T, path, data string, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(data), mode); err != nil {
+		t.Fatal(err)
 	}
+}
+
+func TestProjectRequiresLiveTerminal(t *testing.T) {
+	m, _, c := startMock(t)
+	dir := t.TempDir()
+	respond(t, c, func(req mockRequest) any {
+		if req.Method != "terminal.get" {
+			t.Errorf("unexpected %s", req.Method)
+		}
+		return params{"address": "t1", "state": "finished", "cwd": dir}
+	})
+	projectHTTP(t, m.handler(), "t1", "project", nil, 404)
+	projectHTTP(t, testManager(t).handler(), "invalid", "project", nil, 503)
 }

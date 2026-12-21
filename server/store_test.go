@@ -1,10 +1,8 @@
 package main
 
 import (
-	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -74,7 +72,7 @@ func TestStoreOpenAndReaders(t *testing.T) {
 		db           *sql.DB
 		pragma, want string
 	}{
-		{s.db, "journal_mode", "wal"}, {s.db, "user_version", "2"},
+		{s.db, "journal_mode", "wal"}, {s.db, "user_version", "3"},
 		{s.db, "synchronous", "1"}, {s.db, "foreign_keys", "1"}, {s.db, "busy_timeout", "5000"},
 		{reader, "query_only", "1"}, {reader, "busy_timeout", "500"},
 	} {
@@ -89,21 +87,15 @@ func TestStoreOpenAndReaders(t *testing.T) {
 	if err := reader.Close(); err != nil {
 		t.Fatal(err)
 	}
-	read := func(ctx context.Context, tx *sql.Tx) (int, error) { return queryScrollback(ctx, tx) }
-	legacy := func() (int, error) { t.Error("read legacy despite migrated DB"); return 0, nil }
-	for _, running := range []bool{true, false} {
-		if !running {
-			if err := s.db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			for _, suffix := range []string{"-wal", "-shm"} {
-				if _, err := os.Stat(path + suffix); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("clean shutdown left %s: %v", suffix, err)
-				}
-			}
-		}
-		if got, err := readStoreValue(ctx, path, 500*time.Millisecond, read, legacy); err != nil || got != 23456 {
-			t.Fatalf("running=%t: scrollback = %d: %v", running, got, err)
+	if got, err := queryScrollback(ctx, s.db); err != nil || got != 23456 {
+		t.Fatalf("scrollback = %d: %v", got, err)
+	}
+	if err := s.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("clean shutdown left %s: %v", suffix, err)
 		}
 	}
 
@@ -130,11 +122,11 @@ func TestStoreMigration(t *testing.T) {
 	writeStoreFixture(t, order, `{"workspaces":["/x","/tmp","/x",""],"sessions":{"":["old","","old","other"],"/tmp":["past"]}}`)
 	writeStoreFixture(t, sessions+".migrated", "previous backup")
 	s := testStore(t, dir)
-	reg, err := queryRegistry(t.Context(), s.db)
-	if err != nil || len(reg) != 2 || reg["old"].Name != "untimed" || !reg["old"].CreatedAt.IsZero() ||
-		reg["past"].CreatedAt.Nanosecond() != 123456789 || reg["past"].Cwd != "/x" || reg["past"].Cmd != "sh" ||
-		reg["past"].EndedAt == nil || reg["past"].EndedAt.UTC().Day() != 3 {
-		t.Fatalf("migrated registry = %+v: %v", reg, err)
+	if names, err := s.loadNames(); err != nil || len(names) != 0 {
+		t.Fatalf("imported old sessions: %v %v", names, err)
+	}
+	if _, err := os.Stat(sessions); err != nil {
+		t.Fatal(err)
 	}
 	want := sessionOrder{Workspaces: []string{"/x", ""}, Sessions: map[string][]string{"": {"old", "other"}, "/tmp": {"past"}}}
 	if got, err := s.loadOrder(); err != nil || !reflect.DeepEqual(got, want) {
@@ -146,7 +138,7 @@ func TestStoreMigration(t *testing.T) {
 	if data, err := os.ReadFile(sessions + ".migrated"); err != nil || string(data) != "previous backup" {
 		t.Fatalf("existing archive changed: %q %v", data, err)
 	}
-	for _, pattern := range []string{sessions + ".migrated-*", settings + ".migrated", order + ".migrated"} {
+	for _, pattern := range []string{settings + ".migrated", order + ".migrated"} {
 		if matches, err := filepath.Glob(pattern); err != nil || len(matches) != 1 {
 			t.Fatalf("archive %s = %v: %v", pattern, matches, err)
 		}
@@ -180,16 +172,13 @@ func TestStoreMigrationFailures(t *testing.T) {
 			writeStoreFixture(t, filepath.Join(dir, file), data)
 		}
 		s := testStore(t, dir)
-		if got, err := queryRegistry(t.Context(), s.db); err != nil || len(got) != 0 {
-			t.Fatalf("partial registry published: %v %v", got, err)
-		}
 		if got, err := s.loadOrder(); err != nil || len(got.Workspaces) != 0 || len(got.Sessions) != 0 {
 			t.Fatalf("partial order published: %v %v", got, err)
 		}
 		if got, err := queryScrollback(t.Context(), s.db); err != nil || got != defaultScrollback {
 			t.Fatalf("invalid settings not reset: %d %v", got, err)
 		}
-		for file, want := range map[string]string{"sessions.json.corrupt-*": reg, "settings.json.corrupt-*": settings, "order.json": order} {
+		for file, want := range map[string]string{"sessions.json": reg, "settings.json.corrupt-*": settings, "order.json": order} {
 			matches, err := filepath.Glob(filepath.Join(dir, file))
 			if err != nil || len(matches) != 1 {
 				t.Fatalf("preserved %s: %v %v", file, matches, err)
@@ -207,7 +196,7 @@ func TestStoreMigrationFailures(t *testing.T) {
 			if err := os.Mkdir(source, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if name == "order.json" {
+			if name != "settings.json" {
 				testStore(t, dir)
 				return
 			}
@@ -218,26 +207,6 @@ func TestStoreMigrationFailures(t *testing.T) {
 		})
 	}
 
-	t.Run("time conversion rolls back and preserves all files", func(t *testing.T) {
-		dir := t.TempDir()
-		reg := filepath.Join(dir, "sessions.json")
-		settings := filepath.Join(dir, "settings.json")
-		writeStoreFixture(t, reg, `{"old":{"createdAt":"1600-01-01T00:00:00Z"}}`)
-		writeStoreFixture(t, settings, `{"scrollback":321}`)
-		if _, err := openStore(filepath.Join(dir, dbFilename)); err == nil || !strings.Contains(err.Error(), "int64") {
-			t.Fatalf("invalid time: %v", err)
-		}
-		for _, path := range []string{reg, settings} {
-			if _, err := os.Stat(path); err != nil {
-				t.Fatal(err)
-			}
-		}
-		writeStoreFixture(t, reg, `{"old":{"createdAt":"1969-12-31T23:59:59.999999999Z"}}`)
-		s := testStore(t, dir)
-		if got, err := queryScrollback(t.Context(), s.db); err != nil || got != 321 {
-			t.Fatalf("retry failed to import: %d %v", got, err)
-		}
-	})
 }
 
 func TestStoreRejectsBadOrFutureSchema(t *testing.T) {
@@ -276,64 +245,10 @@ func TestStoreRejectsBadOrFutureSchema(t *testing.T) {
 		if _, err := s.db.Exec("DROP TABLE store_meta"); err != nil {
 			t.Fatal(err)
 		}
-		read := func(ctx context.Context, tx *sql.Tx) (int, error) { return queryScrollback(ctx, tx) }
-		legacy := func() (int, error) { t.Error("fell back from broken versioned database"); return 0, nil }
-		if _, err := readStoreValue(t.Context(), s.path, 500*time.Millisecond, read, legacy); err == nil {
-			t.Fatal("reader ignored missing metadata table")
-		}
 		if _, err := openStore(s.path); err == nil || !strings.Contains(err.Error(), "核心存储表") {
 			t.Fatalf("server ignored missing metadata table: %v", err)
 		}
 	})
-}
-
-func TestStoreFallbackRechecksAllResults(t *testing.T) {
-	for _, fallbackErr := range []error{nil, os.ErrNotExist, errors.New("read failed")} {
-		t.Run("fallback error="+fmt.Sprint(fallbackErr), func(t *testing.T) {
-			dir := t.TempDir()
-			path := filepath.Join(dir, dbFilename)
-			writeStoreFixture(t, path, "") // server created file but has not set up schema
-			read := func(ctx context.Context, tx *sql.Tx) (int, error) { return queryScrollback(ctx, tx) }
-			settings := filepath.Join(dir, "settings.json")
-			writeStoreFixture(t, settings, `{"scrollback":200}`)
-			fallback := func() (int, error) {
-				testStore(t, dir)
-				return 0, fallbackErr
-			}
-			if got, err := readStoreValue(t.Context(), path, 500*time.Millisecond, read, fallback); err != nil || got != 200 {
-				t.Fatalf("fallback was not replaced by migrated value: %d %v", got, err)
-			}
-		})
-	}
-}
-
-func TestStoreReaderBusyBudget(t *testing.T) {
-	path := filepath.Join(t.TempDir(), dbFilename)
-	writeStoreFixture(t, path, "")
-	dsn, err := sqliteDSN(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if _, err := db.Exec("BEGIN EXCLUSIVE"); err != nil {
-		t.Fatal(err)
-	}
-	defer db.Exec("ROLLBACK")
-	ctx, cancel := context.WithTimeout(t.Context(), 800*time.Millisecond)
-	defer cancel()
-	begin := time.Now()
-	read := func(ctx context.Context, tx *sql.Tx) (int, error) { return queryScrollback(ctx, tx) }
-	legacy := func() (int, error) { t.Error("database lock was treated as missing"); return 0, nil }
-	if _, err := readStoreValue(ctx, path, 500*time.Millisecond, read, legacy); err == nil {
-		t.Fatal("reader unexpectedly succeeded with exclusive lock")
-	}
-	if elapsed := time.Since(begin); elapsed >= frameBudget {
-		t.Fatalf("blocked reader exceeded worker frame budget: %v", elapsed)
-	}
 }
 
 func TestStoreBusyCheckpointPreservesOriginal(t *testing.T) {
@@ -387,5 +302,47 @@ func TestStoreBusyCheckpointPreservesOriginal(t *testing.T) {
 	}
 	if _, err := os.Stat(settings); err != nil {
 		t.Fatalf("restart touched the original: %v", err)
+	}
+}
+
+func TestStoreUpgradeKeepsLegacyTables(t *testing.T) {
+	dir := t.TempDir()
+	s := testStore(t, dir)
+	var count int
+	if err := s.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table'").Scan(&count); err != nil || count != 6 {
+		t.Fatal(count, err)
+	}
+	if _, err := s.db.Exec(`DROP TABLE session_names;
+ CREATE TABLE sessions(id TEXT PRIMARY KEY,name TEXT);
+ INSERT INTO sessions VALUES('t1','old');
+ INSERT INTO settings VALUES('scrollback','123');
+ INSERT INTO workspace_order VALUES(0,'/x');
+ INSERT INTO session_order VALUES('/x',0,'t1');
+ INSERT INTO open_workspaces VALUES('/x',5);
+ PRAGMA user_version=2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = testStore(t, dir)
+	if err := s.saveSession("t1", "new", "", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	var name string
+	if err := s.db.QueryRow("SELECT name FROM sessions WHERE id='t1'").Scan(&name); err != nil || name != "old" {
+		t.Fatal(name, err)
+	}
+	if names, err := s.loadNames(); err != nil || names["t1"] != "new" {
+		t.Fatal(names, err)
+	}
+	if order, err := s.loadOrder(); err != nil || len(order.Workspaces) != 1 || order.Sessions["/x"][0] != "t1" {
+		t.Fatal(order, err)
+	}
+	if open, err := s.loadOpenWorkspaces(); err != nil || open["/x"].UnixNano() != 5 {
+		t.Fatal(open, err)
+	}
+	if lines, err := queryScrollback(t.Context(), s.db); err != nil || lines != 123 {
+		t.Fatal(lines, err)
 	}
 }

@@ -1,12 +1,3 @@
-// Limpet server：自研会话宿主（spec 003/004/005）。单二进制两种角色：
-//
-//	limpet-server               —— server：路由 + 注册表 + worker 监督。前台运行或作为
-//	                               systemd 用户服务运行，由 LIMPET_WORKER_LAUNCH 选择 worker 的启动方式
-//	limpet-server worker <uuid> —— worker：PTY 持有进程，自成会话，独立存活；
-//	                               多视图（spec 004）：PTY 输出广播给所有接入的渲染器
-//
-// server 停止（Ctrl+C / kill / systemctl stop / 崩溃）绝不触碰 worker——它们继续运行，
-// 新 server 靠扫描 socket 目录 + 探测握手找回（spec 003「运行方式与生命周期边界」）。
 package main
 
 import (
@@ -25,9 +16,6 @@ import (
 // version 是构建时写入的版本（提交号），见 deploy/install.sh；开发构建为 dev。
 var version = "dev"
 
-// limpetHome 是数据根目录（会话 socket、录制、注册表）。默认 ~/.limpet，正式服务用它；
-// 开发与测试用 LIMPET_HOME 指向别的目录——两个 server 不能共用一个注册表：注册表由 server
-// 单写者在内存里持有，互相覆盖会丢掉对方登记的会话名。
 func limpetHome() (string, error) {
 	if h := os.Getenv("LIMPET_HOME"); h != "" {
 		return h, nil
@@ -45,28 +33,8 @@ func main() {
 		fmt.Println(version)
 		return
 	}
-	if len(args) >= 2 && args[0] == "worker" {
-		base, err := limpetHome()
-		if err != nil {
-			log.Fatal(err)
-		}
-		paths := sessionPaths{
-			histDir:   filepath.Join(base, "history"),
-			socketDir: filepath.Join(base, "workers"),
-			dbPath:    filepath.Join(base, dbFilename),
-		}
-		if err := runWorker(args[1], paths); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
-
-	if filepath.Base(os.Args[0]) == "limpet" {
-		code, err := runCLI(args)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-		}
-		os.Exit(code)
+	if len(args) > 0 {
+		log.Fatal("未知参数")
 	}
 	if err := runServer(); err != nil {
 		log.Fatal(err)
@@ -76,15 +44,6 @@ func main() {
 func runServer() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	// worker 的启动方式要先核实：systemd-run 方式下拉不起单元就不启动（见 launch.go）。
-	launch, err := launchFromEnv(os.Getenv("LIMPET_WORKER_LAUNCH"))
-	if err != nil {
-		return err
-	}
-	if err := checkLaunch(launch); err != nil {
-		return err
-	}
-
 	addr := os.Getenv("LIMPET_ADDR")
 	if addr == "" {
 		addr = "127.0.0.1:4040"
@@ -97,30 +56,16 @@ func runServer() error {
 	if err != nil {
 		return err
 	}
-	m, err := newManager(launch)
+	m, err := newManager()
 	if err != nil {
 		return errors.Join(fmt.Errorf("初始化失败: %w", err), releaseLock())
 	}
 
-	control, err := listenControl(base)
-	if err != nil {
-		return errors.Join(fmt.Errorf("启动本机控制通道: %w", err), m.close(), releaseLock())
-	}
-	controlDone := make(chan struct{})
-	go func() {
-		defer close(controlDone)
-		m.serveControl(control)
-	}()
-	m.reconcileWorkersContext(ctx)
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	defer cancelWatch()
 	go m.cleanUploadsPeriodically(watchCtx)
 	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		m.watchWorkers(watchCtx, reconcileInterval)
-	}()
-
+	go func() { defer close(watchDone); supervise(watchCtx, m.socket, m) }()
 	srv := &http.Server{Addr: addr, Handler: m.handler()}
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- srv.ListenAndServe() }()
@@ -128,7 +73,7 @@ func runServer() error {
 	var serveErr error
 	select {
 	case <-ctx.Done():
-		log.Printf("server 停止（worker 不受影响）")
+		log.Printf("server 停止")
 	case err := <-serveDone:
 		if !errors.Is(err, http.ErrServerClosed) {
 			serveErr = err
@@ -136,25 +81,23 @@ func runServer() error {
 	}
 
 	cancelWatch()
-	controlErr := control.Close()
+
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelDrain()
-	if !drainServer(drainCtx, srv, controlDone, watchDone) {
+	if !drainServer(drainCtx, srv, watchDone) {
 		// The OS releases the directory lock with the remaining connections.
-		return errors.Join(serveErr, controlErr)
+		return serveErr
 	}
-	return errors.Join(serveErr, controlErr, m.close(), releaseLock())
+	return errors.Join(serveErr, m.close(), releaseLock())
 }
 
-func drainServer(ctx context.Context, srv *http.Server, controlDone, watchDone <-chan struct{}) bool {
+func drainServer(ctx context.Context, srv *http.Server, watchDone <-chan struct{}) bool {
 	err := srv.Shutdown(ctx)
 	if err == nil {
-		for _, done := range []<-chan struct{}{controlDone, watchDone} {
-			select {
-			case <-done:
-			case <-ctx.Done():
-				err = ctx.Err()
-			}
+		select {
+		case <-watchDone:
+		case <-ctx.Done():
+			err = ctx.Err()
 		}
 	}
 	if err != nil {
@@ -170,6 +113,8 @@ func (m *manager) handler() http.Handler {
 	mux.HandleFunc("PUT /api/settings", m.handlePutSettings)
 	mux.HandleFunc("GET /api/order", m.handleGetOrder)
 	mux.HandleFunc("PUT /api/order", m.handlePutOrder)
+	mux.HandleFunc("GET /api/templates", m.handleTemplates)
+	mux.HandleFunc("POST /api/term/{id}/seen", m.handleSeen)
 	mux.HandleFunc("POST /api/term", m.handleCreate)
 	mux.HandleFunc("POST /api/uploads", m.handleUpload)
 	mux.HandleFunc("GET /api/term", m.handleList)
@@ -203,4 +148,19 @@ func (m *manager) handler() http.Handler {
 	}
 
 	return http.NewCrossOriginProtection().Handler(mux)
+}
+
+func lockServer(base string) (func() error, error) {
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return nil, err
+	}
+	fd, err := syscall.Open(filepath.Join(base, "server.lock"), syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("无法独占 Limpet 数据目录 %s: %w", base, err)
+	}
+	return func() error { return syscall.Close(fd) }, nil
 }

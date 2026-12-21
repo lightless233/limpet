@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -10,7 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
+
 	"strings"
 	"syscall"
 	"time"
@@ -65,29 +64,12 @@ func (m *manager) projectRequest(w http.ResponseWriter, r *http.Request) (projec
 }
 
 func (m *manager) sessionProject(ctx context.Context, id string) (projectContext, error) {
-	m.mu.Lock()
-	reg, registered := m.registry[id]
-	h := m.sessions[id]
-	var pid int
-	if h != nil && reg.EndedAt == nil {
-		pid = h.pid
+	term, err := m.live(ctx, id)
+	if err != nil {
+		return projectContext{}, projectError{errorStatus(err), err}
 	}
-	m.mu.Unlock()
-	if h == nil && !registered {
-		return projectContext{}, projectError{http.StatusNotFound, errNotFound}
-	}
-
-	dir := reg.Cwd
-	if pid > 0 {
-		if cwd := ptyWorkingDir(ctx, pid); cwd != "" {
-			dir = cwd
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return projectContext{}, err
-	}
+	dir := term.cwd()
 	var realDir string
-	var err error
 	if filepath.IsAbs(dir) {
 		realDir, err = filepath.EvalSymlinks(dir)
 		if err == nil {
@@ -260,83 +242,4 @@ func (m *manager) handleProject(w http.ResponseWriter, r *http.Request) {
 		RootName: filepath.Base(p.root), RootDisplay: displayCwd(p.root, home),
 		CwdDisplay: displayCwd(p.cwd, home), InitialDir: p.initialDir, projectHead: head,
 	})
-}
-
-func ptyWorkingDir(ctx context.Context, workerPID int) string {
-	proc := "/proc/" + strconv.Itoa(workerPID)
-	tasks, err := os.ReadDir(proc + "/task")
-	var children []string
-	complete := err == nil
-	for _, task := range tasks {
-		data, err := os.ReadFile(proc + "/task/" + task.Name() + "/children")
-		if err != nil {
-			complete = false
-		} else {
-			children = append(children, strings.Fields(string(data))...)
-		}
-	}
-	pid, start := findPTYRoot(ctx, children, workerPID)
-	if !complete || pid == "" {
-		entries, err := os.ReadDir("/proc")
-		if err != nil {
-			return ""
-		}
-		children = children[:0]
-		for _, entry := range entries {
-			if entry.IsDir() {
-				children = append(children, entry.Name())
-			}
-		}
-		pid, start = findPTYRoot(ctx, children, workerPID)
-	}
-	if pid == "" {
-		return ""
-	}
-	cwd, err := os.Readlink("/proc/" + pid + "/cwd")
-	if err != nil || !filepath.IsAbs(cwd) || strings.HasSuffix(cwd, " (deleted)") {
-		return ""
-	}
-	if current := ptyRootStart(pid, workerPID); current != start {
-		return ""
-	}
-	if info, err := os.Stat(cwd); err == nil && info.IsDir() {
-		return cwd
-	}
-	return ""
-}
-
-func findPTYRoot(ctx context.Context, children []string, workerPID int) (string, uint64) {
-	var first string
-	var earliest uint64
-	for _, pid := range children {
-		if ctx.Err() != nil {
-			return "", 0
-		}
-		if start := ptyRootStart(pid, workerPID); start != 0 && (earliest == 0 || start < earliest) {
-			first, earliest = pid, start
-		}
-	}
-	return first, earliest
-}
-
-func ptyRootStart(pid string, workerPID int) uint64 {
-	if n, err := strconv.Atoi(pid); err != nil || n <= 0 {
-		return 0
-	}
-	stat, err := os.ReadFile("/proc/" + pid + "/stat")
-	if err != nil {
-		return 0
-	}
-	// comm 可包含空格与括号，字段从最后一个右括号后开始。
-	end := bytes.LastIndexByte(stat, ')')
-	if end < 0 {
-		return 0
-	}
-	fields := strings.Fields(string(stat[end+1:]))
-	if len(fields) < 20 || fields[0] == "Z" || fields[1] != strconv.Itoa(workerPID) ||
-		fields[3] != pid || fields[4] == "0" {
-		return 0
-	}
-	start, _ := strconv.ParseUint(fields[19], 10, 64)
-	return start
 }

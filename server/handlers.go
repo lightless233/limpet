@@ -3,12 +3,16 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -42,67 +46,6 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	return io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 }
 
-// handleCreate POST /api/term。创建即启动 Shell（80×24）并开始录制，worker 就绪后
-// 才返回；失败 → 500，不留半死会话（spec 003）。非法名称 400；与活会话重名 409。
-func (m *manager) handleCreate(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Name   string `json:"name"`
-		Cwd    string `json:"cwd"`
-		Preset string `json:"preset"`
-	}
-	b, err := readBody(w, r)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "读取请求体失败"})
-		return
-	}
-	if len(b) > 0 {
-		if err := json.Unmarshal(b, &body); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
-			return
-		}
-	}
-	name := strings.TrimSpace(body.Name)
-	if name != "" && !nameValid(name) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "名称不合法：不能包含 : 或 .，长度不超过 100 字符"})
-		return
-	}
-
-	preset := strings.TrimSpace(body.Preset)
-	switch preset {
-	case "", "shell", "codex", "agy":
-	default:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "未知启动预设"})
-		return
-	}
-	cwd, err := workspaceDir(body.Cwd)
-	if err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, errHome) {
-			status = http.StatusInternalServerError
-		}
-		writeJSON(w, status, map[string]string{"error": err.Error()})
-		return
-	}
-	config, err := webPreset(preset, cwd)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	h, err := m.create(name, &config, preset != "" || strings.TrimSpace(body.Cwd) != "")
-	if err != nil {
-		if errors.Is(err, errDuplicate) {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	home, _ := os.UserHomeDir()
-	writeJSON(w, http.StatusOK, map[string]string{
-		"id": h.uuid, "name": config.Name, "cwd": displayCwd(config.Cwd, home), "cmd": config.Cmd,
-	})
-}
-
 var errHome = errors.New("无法获取用户主目录")
 
 func workspaceDir(cwd string) (string, error) {
@@ -129,10 +72,6 @@ func workspaceDir(cwd string) (string, error) {
 		return "", errors.New("工作目录不存在、不可访问或不是目录")
 	}
 	return cwd, nil
-}
-
-func (m *manager) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, m.workspaces())
 }
 
 type dirEntry struct {
@@ -273,60 +212,319 @@ func (m *manager) handleCreateDir(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleList GET /api/term。活会话实时查询。
-func (m *manager) handleList(w http.ResponseWriter, r *http.Request) {
-	items := m.listContext(r.Context())
-	if r.Context().Err() != nil {
-		return
+func errorStatus(err error) int {
+	switch {
+	case errors.Is(err, errOffline):
+		return 503
+	case errors.Is(err, errMissing):
+		return 404
+	case errors.Is(err, errDuplicate):
+		return 409
+	default:
+		return 500
 	}
-	writeJSON(w, http.StatusOK, items)
 }
 
-// handleClose POST /api/term/{id}/close。worker 回收整棵会话进程树
-// （前台任务 + 后台作业，验收 6），列表移除、endedAt 登记。
-func (m *manager) handleClose(w http.ResponseWriter, r *http.Request) {
-	if err := m.closeSession(r.PathValue("id")); err != nil {
-		status := http.StatusServiceUnavailable
-		if errors.Is(err, errNotFound) {
-			status = http.StatusNotFound
-		}
-		writeJSON(w, status, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"ok": "true"})
+func apiError(w http.ResponseWriter, err error) {
+	writeJSON(w, errorStatus(err), params{"error": err.Error()})
 }
 
-// handleRename POST /api/term/{id}/rename。只改显示名，id 与接入地址不变；
-// 重名 409 保留为产品选择。
-func (m *manager) handleRename(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	var body struct {
-		Name string `json:"name"`
-	}
-	b, err := readBody(w, r)
+func badRequest(w http.ResponseWriter, msg string) { writeJSON(w, 400, params{"error": msg}) }
+
+func (m *manager) handleTemplates(w http.ResponseWriter, r *http.Request) {
+	list, err := m.backend().templates(r.Context())
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "读取请求体失败"})
+		apiError(w, err)
 		return
 	}
-	if len(b) > 0 {
-		if err := json.Unmarshal(b, &body); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+	writeJSON(w, 200, list)
+}
+
+func (m *manager) handleList(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	client, version, removedVersion := m.client, m.version, m.removedVersion
+	m.mu.Unlock()
+	terms, err := client.list(r.Context(), false)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	items := make([]sessionView, 0, len(terms))
+	m.mu.Lock()
+	if m.client != client {
+		m.mu.Unlock()
+		apiError(w, errOffline)
+		return
+	}
+	removed := m.removedVersion != removedVersion
+	for _, t := range terms {
+		s := m.sessions[t.Address]
+		// 列表在途时，不能用旧结果复活已结束的会话。
+		if removed && s == nil {
+			continue
+		}
+		if s != nil && s.view.StatusSeq > version {
+			// 增量事件可能没有 cwd，仍需合并本次静默 cd 刷新。
+			if t.Foreground.PID == s.term.Foreground.PID && t.Foreground.Cwd != "" {
+				fresh := s.term
+				fresh.Foreground.Cwd = t.Foreground.Cwd
+				s = m.updateLocked(fresh, true)
+			}
+		} else {
+			s = m.updateLocked(t, true)
+		}
+		items = append(items, s.view)
+	}
+	m.mu.Unlock()
+	writeJSON(w, 200, items)
+}
+
+func (m *manager) handleCreate(w http.ResponseWriter, r *http.Request) {
+	c := m.backend()
+	if c == nil {
+		apiError(w, errOffline)
+		return
+	}
+	var body struct{ Name, Cwd, Preset, Template, Task string }
+	b, err := readBody(w, r)
+	if err != nil || len(b) > 0 && json.Unmarshal(b, &body) != nil {
+		badRequest(w, "请求体不是合法 JSON")
+		return
+	}
+	name, preset, template := strings.TrimSpace(body.Name), strings.TrimSpace(body.Preset), strings.TrimSpace(body.Template)
+	if name != "" && !nameValid(name) {
+		badRequest(w, "名称不合法：不能包含 : 或 .，长度不超过 100 字符")
+		return
+	}
+	if template != "" && preset != "" || template == "" && body.Task != "" {
+		badRequest(w, "预设与模板互斥，只有模板支持首条任务")
+		return
+	}
+	cwd, err := workspaceDir(body.Cwd)
+	if err != nil {
+		if errors.Is(err, errHome) {
+			apiError(w, err)
+		} else {
+			badRequest(w, err.Error())
+		}
+		return
+	}
+	home, _ := os.UserHomeDir()
+	key, err := normalizeWorkspaceKey(cwd, home)
+	if err != nil {
+		badRequest(w, err.Error())
+		return
+	}
+	p := params{"cwd": cwd, "no_parent": true, "size": params{"cols": 120, "rows": 40}}
+	if template != "" {
+		list, err := c.templates(r.Context())
+		if err != nil {
+			apiError(w, err)
+			return
+		}
+		if !slices.ContainsFunc(list, func(t coreTemplate) bool { return t.Name == template }) {
+			badRequest(w, "未知模板")
+			return
+		}
+		argv := []string{template}
+		if body.Task != "" {
+			argv = append(argv, body.Task)
+		}
+		p["argv"] = argv
+	} else {
+		p["keep"] = true
+		switch preset {
+		case "", "shell":
+		case "agy", "codex":
+			command := "exec agy --dangerously-skip-permissions"
+			if preset == "codex" {
+				command = "exec codex --no-daemon --yolo"
+			}
+			shell := os.Getenv("SHELL")
+			if !filepath.IsAbs(shell) {
+				shell = "/bin/sh"
+			}
+			p["argv"] = []string{shell, "-lc", command}
+		default:
+			badRequest(w, "未知启动预设")
 			return
 		}
 	}
+	m.mu.Lock()
+	if m.nameTakenLocked(name, "") {
+		m.mu.Unlock()
+		apiError(w, errDuplicate)
+		return
+	}
+	if name != "" {
+		m.pendingNames[name] = true
+	}
+	m.pendingWorkspaces[key]++
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.pendingNames, name)
+		m.pendingWorkspaces[key]--
+		if m.pendingWorkspaces[key] == 0 {
+			delete(m.pendingWorkspaces, key)
+		}
+		m.mu.Unlock()
+	}()
+	var t coreTerminal
+	if err = c.call(r.Context(), "terminal.run", p, &t); err != nil {
+		apiError(w, err)
+		return
+	}
+	if !localID.MatchString(t.Address) || t.Template != template {
+		writeJSON(w, 502, params{"error": "herdr-core 返回的终端地址或模板不匹配", "id": t.Address})
+		return
+	}
+	firstMessage := t.FirstMessage
+	updated := time.Now().UTC()
+	if key == tempWorkspaceKey {
+		updated = time.Time{}
+	}
+	savedName := name
+	if !t.localLive() {
+		savedName = ""
+	}
+	m.mu.Lock()
+	err = m.store.saveSession(t.Address, savedName, key, updated)
+	if err == nil {
+		if savedName != "" {
+			m.names[t.Address] = savedName
+		}
+		if !updated.IsZero() {
+			m.openWorkspaces[key] = updated
+		}
+		if s := m.sessions[t.Address]; t.localLive() && s != nil {
+			t = s.term
+		}
+	}
+	var v sessionView
+	if err == nil && t.localLive() && m.client == c {
+		v = m.updateLocked(t, true).view
+	} else {
+		v = projectTerminal(t, name)
+	}
+	m.mu.Unlock()
+	if err != nil {
+		apiError(w, fmt.Errorf("终端 %s 已创建，保存本地信息失败: %w", t.Address, err))
+		return
+	}
+	result := params{"id": t.Address, "name": v.Name, "cmd": v.Cmd, "cwd": v.Cwd}
+	if firstMessage != nil {
+		result["firstMessage"] = firstMessage
+	}
+	writeJSON(w, 200, result)
+}
+
+func (m *manager) handleRename(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	t, err := m.live(r.Context(), id)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	var body struct{ Name string }
+	b, err := readBody(w, r)
+	if err != nil || json.Unmarshal(b, &body) != nil {
+		badRequest(w, "请求体不是合法 JSON")
+		return
+	}
 	name := strings.TrimSpace(body.Name)
 	if !nameValid(name) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "名称不合法：不能包含 : 或 .，长度不超过 100 字符"})
+		badRequest(w, "名称不合法：不能包含 : 或 .，长度不超过 100 字符")
 		return
 	}
-
-	if err := m.renameSession(id, name); err != nil {
-		status := http.StatusConflict
-		if errors.Is(err, errNotFound) {
-			status = http.StatusNotFound
+	m.mu.Lock()
+	switch {
+	case m.client == nil:
+		err = errOffline
+	case m.nameTakenLocked(name, id):
+		err = errDuplicate
+	default:
+		err = m.store.saveSession(id, name, "", time.Time{})
+		if err == nil {
+			m.names[id] = name
+			if s := m.sessions[id]; s != nil {
+				t = s.term
+			}
+			m.updateLocked(t, true)
 		}
-		writeJSON(w, status, map[string]string{"error": err.Error()})
+	}
+	m.mu.Unlock()
+	if err != nil {
+		apiError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"id": id})
+	writeJSON(w, 200, params{"id": id})
+}
+
+func (m *manager) handleClose(w http.ResponseWriter, r *http.Request) {
+	if err := m.backend().kill(r.Context(), r.PathValue("id")); err != nil {
+		apiError(w, err)
+		return
+	}
+	writeJSON(w, 200, params{"ok": "true"})
+}
+
+func (m *manager) handleSeen(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	m.mu.Lock()
+	c, s := m.client, m.sessions[id]
+	m.mu.Unlock()
+	if c == nil {
+		apiError(w, errOffline)
+		return
+	}
+	if s == nil {
+		apiError(w, errMissing)
+		return
+	}
+	var body struct{ Turn uint64 }
+	b, err := readBody(w, r)
+	if err != nil || len(b) > 0 && json.Unmarshal(b, &body) != nil {
+		badRequest(w, "请求体不是合法 JSON")
+		return
+	}
+	s.seenMu.Lock()
+	defer s.seenMu.Unlock()
+	t, err := c.get(r.Context(), id)
+	if err == nil && !t.localLive() {
+		err = errMissing
+	}
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	target := t.Turn
+	if body.Turn != 0 {
+		target = min(body.Turn, t.Turn)
+	}
+	if target > seenSeq(t) {
+		labels := map[string]string{"herdr.seen": strconv.FormatUint(target, 10)}
+		var updated coreTerminal
+		if err = c.call(r.Context(), "terminal.label", params{"terminal": id, "labels": labels}, &updated); err != nil {
+			apiError(w, err)
+			return
+		}
+		if updated.Address != id {
+			apiError(w, errMissing)
+			return
+		}
+		t = updated
+	}
+	m.mu.Lock()
+	if m.client == c && m.sessions[id] == s && seenSeq(t) > s.view.SeenSeq {
+		term := s.term
+		term.Labels = maps.Clone(s.term.Labels)
+		if term.Labels == nil {
+			term.Labels = make(map[string]string)
+		}
+		term.Labels["herdr.seen"] = t.Labels["herdr.seen"]
+		m.updateLocked(term, true)
+	}
+	m.mu.Unlock()
+	writeJSON(w, 200, params{"id": id, "seenSeq": seenSeq(t)})
 }

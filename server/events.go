@@ -12,11 +12,12 @@ import (
 )
 
 const (
-	eventQueueSize    = 64
-	reconcileInterval = 15 * time.Second
+	eventQueueSize = 64
 )
 
 type eventStatus struct {
+	SeenSeq      uint64         `json:"seenSeq"`
+	Parent       string         `json:"parent,omitempty"`
 	Harness      string         `json:"harness"`
 	Status       *harnessStatus `json:"status"`
 	StatusSeq    uint64         `json:"statusSeq"`
@@ -40,26 +41,37 @@ type eventsSnapshot struct {
 }
 
 type eventSubscriber struct {
-	queue   chan sessionEvent
+	queue   chan any
 	dropped chan struct{}
 }
 
-// subscribeEvents and broadcastEvent share m.mu with session changes, so a
-// subscriber sees each change either in its snapshot or in its queue.
-func (m *manager) subscribeEvents() (*eventSubscriber, eventsSnapshot) {
-	sub := &eventSubscriber{queue: make(chan sessionEvent, eventQueueSize), dropped: make(chan struct{})}
+func backendMessage(available bool) params {
+	msg := params{"type": "backend", "available": available}
+	if !available {
+		msg["error"] = errOffline.Error()
+	}
+	return msg
+}
+
+func (m *manager) snapshotLocked() eventsSnapshot {
+	snapshot := eventsSnapshot{Type: "snapshot", Items: make([]eventItem, 0, len(m.sessions))}
+	for id, s := range m.sessions {
+		snapshot.Items = append(snapshot.Items, eventItem{id, s.view.eventStatus})
+	}
+	return snapshot
+}
+
+// 同一把锁覆盖首帧和增量入队。
+func (m *manager) subscribeEvents() *eventSubscriber {
+	sub := &eventSubscriber{queue: make(chan any, eventQueueSize), dropped: make(chan struct{})}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	snapshot := eventsSnapshot{Type: "snapshot", Items: make([]eventItem, 0, len(m.sessions))}
-	for id, h := range m.sessions {
-		snapshot.Items = append(snapshot.Items, eventItem{ID: id, eventStatus: eventStatus(h.statusSnapshot)})
-	}
-	if m.eventSubscribers == nil {
-		m.eventSubscribers = make(map[*eventSubscriber]struct{})
-	}
 	m.eventSubscribers[sub] = struct{}{}
-	m.wakeReconcile()
-	return sub, snapshot
+	sub.queue <- backendMessage(m.client != nil)
+	if m.client != nil {
+		sub.queue <- m.snapshotLocked()
+	}
+	return sub
 }
 
 func (m *manager) unsubscribeEvents(sub *eventSubscriber) {
@@ -68,7 +80,7 @@ func (m *manager) unsubscribeEvents(sub *eventSubscriber) {
 	m.mu.Unlock()
 }
 
-func (m *manager) broadcastEvent(event sessionEvent) {
+func (m *manager) broadcastEvent(event any) {
 	for sub := range m.eventSubscribers {
 		select {
 		case sub.queue <- event:
@@ -86,7 +98,7 @@ func (m *manager) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(1024)
-	sub, snapshot := m.subscribeEvents()
+	sub := m.subscribeEvents()
 	defer m.unsubscribeEvents(sub)
 
 	ctx, cancel := context.WithCancel(r.Context())
@@ -116,9 +128,7 @@ func (m *manager) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		return true
 	}
-	if !write(snapshot) {
-		return
-	}
+
 	ping := time.NewTicker(pingInterval)
 	defer ping.Stop()
 	watchdog := time.NewTimer(pingTimeout)
@@ -153,65 +163,6 @@ func (m *manager) handleEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			watchdog.Reset(remaining)
-		}
-	}
-}
-
-func (m *manager) wakeReconcile() {
-	select {
-	case m.reconcileWake <- struct{}{}:
-	default:
-	}
-}
-
-func (m *manager) needsReconcile() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.eventSubscribers) > 0 || len(m.drainingSockets) > 0 || len(m.pendingRegistrySync) > 0 {
-		return true
-	}
-	for _, h := range m.sessions {
-		if h.AttentionSeq != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func (m *manager) watchWorkers(ctx context.Context, interval time.Duration) {
-	timer := time.NewTimer(time.Hour)
-	timer.Stop()
-	defer timer.Stop()
-	for {
-		if !m.needsReconcile() {
-			select {
-			case <-ctx.Done():
-				return
-			case <-m.reconcileWake:
-				continue
-			}
-		}
-		timer.Reset(interval)
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-		}
-		if !m.needsReconcile() {
-			continue
-		}
-		m.reconcileWorkersContext(ctx)
-		m.mu.Lock()
-		draining := make(map[string]string, len(m.drainingSockets))
-		for id, path := range m.drainingSockets {
-			draining[id] = path
-		}
-		m.mu.Unlock()
-		for id, path := range draining {
-			if ctx.Err() != nil {
-				return
-			}
-			m.reconcileDrainingContext(ctx, id, path)
 		}
 	}
 }
