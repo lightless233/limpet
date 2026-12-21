@@ -9,27 +9,21 @@ import (
 	"slices"
 )
 
-// tempWorkspaceKey 与前端 TEMP_WORKSPACE_KEY 对齐：/tmp 下的会话统一归入
-// 「临时工作区」，永远沉底，因此不参与 Workspaces 的组间手动排序。
-const tempWorkspaceKey = "/tmp"
-
 // maxOrderBody 限制 PUT /api/order 的请求体大小（排序数据只有 ID 列表，64KiB 绰绰有余）。
 const maxOrderBody = 64 * 1024
 
-// sessionOrder 是手动排序的唯一持久形态。Workspaces 是手动排好的普通工作区 key 列表
-// （不含 "/tmp"；空切片＝组间走默认时间倒序）；Sessions 按工作区 key（含 "" 主目录与
-// "/tmp" 临时工作区）记录组内手动排好的会话 ID 列表（无条目＝该组走默认时间倒序）。
+// 空手动列表按活动时间倒序。主目录的工作区 key 为空串。
 type sessionOrder struct {
 	Workspaces []string            `json:"workspaces"`
 	Sessions   map[string][]string `json:"sessions"`
 }
 
-// normalizeSessionOrder 过滤非法数据：Workspaces 去掉 "/tmp" 与重复项，Sessions 去掉
+// normalizeSessionOrder 过滤非法数据：Workspaces 去掉重复项，Sessions 去掉
 // 空串与重复项并清掉空数组 key。GET/PUT 返回的都是规范化后的形态。
 func normalizeSessionOrder(order sessionOrder) sessionOrder {
 	workspaces := make([]string, 0, len(order.Workspaces))
 	for _, key := range order.Workspaces {
-		if key == tempWorkspaceKey || slices.Contains(workspaces, key) {
+		if slices.Contains(workspaces, key) {
 			continue
 		}
 		workspaces = append(workspaces, key)

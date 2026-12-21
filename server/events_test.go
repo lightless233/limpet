@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,4 +64,47 @@ func TestBackendRecovery(t *testing.T) {
 	notifyCore(t, c, `{"method":"event","params":{"type":"finished","seq":1,"terminal":"t9"}}
 `)
 	wsRead(t, ws, 1, `"type":"session_ended"`, `"id":"t9"`)
+}
+
+func TestWorkspaceProjectionOnWire(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(home+"/repo/.git", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(home+"/repo/src", 0700); err != nil {
+		t.Fatal(err)
+	}
+	m, _, c := startMock(t, terminal("t1", home))
+	srv := httptest.NewServer(m.handler())
+	defer srv.Close()
+	var dir atomic.Value
+	respond(t, c, func(req mockRequest) any {
+		return params{"terminals": []params{terminal("t1", dir.Load().(string))}}
+	})
+	for _, tc := range []struct{ path, cwd, key string }{{"/repo/src", "~/repo/src", "~/repo"}, {"", "~", ""}} {
+		ws, _, err := websocket.Dial(t.Context(), srv.URL+"/api/ws/events", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ws.CloseNow()
+		wsRead(t, ws, 1, `"available":true`)
+		wsRead(t, ws, 1, `"type":"snapshot"`)
+		dir.Store(home + tc.path)
+		fields := []string{`"cwd":"` + tc.cwd + `"`, `"workspace":"` + tc.key + `"`, `"cmd":"sh"`}
+		requireHTTP(t, request(m, "GET", "term", ""), 200, fields...)
+		wsRead(t, ws, 1, append(fields, `"type":"status"`)...)
+		ws.CloseNow()
+		m.mu.Lock()
+		snapshot, err := json.Marshal(m.snapshotLocked())
+		m.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range fields {
+			if !strings.Contains(string(snapshot), field) {
+				t.Fatal(string(snapshot))
+			}
+		}
+	}
 }

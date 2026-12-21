@@ -113,15 +113,18 @@ function startCore() {
   mkdirSync(LIMPET_HOME, { mode: 0o700 })
   homeCreated = true
   writeFileSync(join(root, '.zshrc'), '')
-  const templates = join(env.XDG_CONFIG_HOME, 'herdr-core', 'templates')
-  mkdirSync(templates, { recursive: true })
-  writeFileSync(join(templates, 'e2e-shell.md'), '---\ndescription: E2E shell\ncommand: /bin/sh\n---\n')
   const started = invoke('server', 'start')
   const state = JSON.parse(readFileSync(join(env.XDG_STATE_HOME, 'herdr-core', session, 'core.json'), 'utf8'))
   coreId = state.id
   assert.equal(started.core.id, coreId)
   verifyCore()
   console.log('隔离实例', coreId, socket, LIMPET_HOME)
+}
+
+function seedCore() {
+  const templates = join(env.XDG_CONFIG_HOME, 'herdr-core', 'templates')
+  mkdirSync(templates, { recursive: true })
+  writeFileSync(join(templates, 'e2e-shell.md'), '---\ndescription: E2E shell\ncommand: /bin/sh\n---\n')
   control = hc('run', '--bg', '--name', 'control', '/bin/cat').address
   assert.match(control, /^t[0-9a-z]+$/)
 }
@@ -354,6 +357,9 @@ try {
   } catch {
     browser = await chromium.launch({ env, headless: true, args: ['--no-sandbox'] })
   }
+  await quickCreateScenarios(browser)
+  seedCore()
+  await workspaceScenarios(browser)
   await sidebarScenarios(browser)
   const desktop = await (await browser.newContext({ viewport: { width: 1100, height: 700 } })).newPage()
   page = desktop
@@ -1439,8 +1445,10 @@ try {
   const menu = sidebar.locator('.action-popover:popover-open')
   const more = (name) => row.getByRole('button', { name: `会话操作：${name}`, exact: true })
   await row.waitFor({ state: 'visible' })
-  await sidebar.getByRole('button', { name: '新建会话', exact: true }).click()
-  has('创建输入框提示留空自动生成', await page.getByPlaceholder('会话名（留空自动生成）').isVisible())
+  await sidebar.getByRole('button', { name: '更多新建选项' }).click()
+  await menu.getByText('指定目录新建…').click()
+  has('精简弹窗保留工作目录并移除会话名', await page.getByLabel('工作目录', { exact: true }).isVisible() &&
+    !await page.getByLabel('会话名', { exact: true }).count())
   await page.getByRole('button', { name: '取消' }).click()
   await row.hover()
   await more(testName('关闭中会话')).click()
@@ -1744,11 +1752,13 @@ async function coreScenarios(browser) {
   await page.close()
 
   console.log('HC 模板')
+  runTerminal('--cwd', '/tmp', '/bin/sh', '-i')
   const templates = await (await fetch(BASE + '/api/templates')).json()
   has('API 返回临时模板', templates.some(entry => entry.name === 'e2e-shell' && entry.description === 'E2E shell'))
   page = await browser.newPage()
   await page.goto(ORIGIN)
-  await page.locator('aside').getByRole('button', { name: '新建会话', exact: true }).click()
+  await page.getByRole('button', { name: '更多新建选项' }).click()
+  await page.locator('.action-popover:popover-open').getByText('e2e-shell').click()
   const dialog = page.getByRole('dialog', { name: '新建会话' })
   await dialog.getByRole('combobox', { name: 'hc 模板' }).selectOption('e2e-shell')
   has('模板支持初始任务', await dialog.getByLabel('初始任务').isVisible())
@@ -1765,7 +1775,18 @@ async function coreScenarios(browser) {
 
   const workspace = page.locator('section[data-workspace-key="/tmp"]')
   await workspace.locator('.workspace-heading').hover()
-  await workspace.getByRole('button', { name: '在此工作区新建：临时工作区' }).click()
+  const delayed = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  await page.route(ORIGIN + '/api/term', async route => {
+    if (route.request().method() !== 'POST') return route.fallback()
+    started.resolve()
+    await delayed.promise
+    await route.fulfill({ json: result })
+  })
+  await page.locator('aside .sidebar-create button').first().click()
+  await started.promise
+  await workspace.locator('.workspace-heading').hover()
+  await workspace.getByRole('button', { name: '在此工作区新建：tmp' }).click()
   await page.locator('.action-popover:popover-open').getByRole('button', { name: 'e2e-shell' }).click()
   const task = 'echo manual-task'
   await dialog.getByLabel('初始任务').fill(task)
@@ -1776,12 +1797,17 @@ async function coreScenarios(browser) {
   await page.route(ORIGIN + '/api/term', async route => {
     if (route.request().method() !== 'POST') return route.continue()
     posts++
-    assert.deepEqual(route.request().postDataJSON(), { name: '', cwd: '/tmp', template: 'e2e-shell', task })
+    assert.deepEqual(route.request().postDataJSON(), { cwd: '/tmp', template: 'e2e-shell', task })
     await route.fulfill({ json: { ...result, firstMessage: { sent: false, reason: 'busy' } } })
   })
   await dialog.getByRole('button', { name: '确定' }).click()
   const notice = page.getByRole('dialog', { name: '初始任务未送达' })
   await notice.waitFor({ timeout: 4000 })
+  const late = page.waitForResponse(r => r.request().method() === 'POST' && r.url() === ORIGIN + '/api/term')
+  delayed.resolve()
+  await (await late).finished()
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  has('并发快建返回后未送达弹窗仍打开', await notice.isVisible())
   has('模拟未送达后展示原因并保留原文和复制入口，仅创建一次', posts === 1 &&
     await notice.getByRole('alert').textContent() === 'busy' &&
     await notice.getByRole('textbox').inputValue() === task && await notice.getByRole('button', { name: '复制' }).isVisible())
@@ -1834,7 +1860,7 @@ async function sidebarScenarios(browser) {
   await page.close()
 
   const blocked = agent(tools, 'approval', 'omp', 'blocked')
-  agent(root, 'failed-check', 'claude', 'error')
+  agent('/tmp', 'failed-check', 'claude', 'error')
   const parent = agent(project, 'check-current-service-status', 'agy', 'working')
   const done = agent(project, 'review-route2', 'codex', 'done', parent)
   const child = runTerminal('--cwd', project, '--name', 'demo-child', '--parent', parent, '--no-notify', '/bin/sh', '-i')
@@ -1894,10 +1920,18 @@ async function sidebarScenarios(browser) {
   await row(parent).locator('.session-entry').click()
   await waitBadge('已连接')
   await page.mouse.move(600, 400)
+  await checkWorkspaceGeometry(page, '220px fine')
+  await capture('038-desktop-220-dark')
+  await button('切换浅色模式').click()
+  await capture('038-desktop-220-light')
+  await button('切换深色模式').click()
+  await button('更多新建选项').click()
+  await page.locator('.action-popover:popover-open').getByText('e2e-shell').waitFor()
+  await capture('038-header-menu', page)
+  await page.keyboard.press('Escape')
   await capture('desktop-narrow-220')
   const key = await group(parent).getAttribute('data-workspace-key')
-  const opened = await (await fetch(BASE + '/api/workspaces/open')).json()
-  assert.ok(key && key !== '/tmp' && !opened.some(item => item.key === key))
+  assert.ok(key && key !== '/tmp')
   await button('收起全部工作区').click()
   await page.mouse.move(600, 400)
   const allClosed = async () => await button('展开全部工作区').isVisible() &&
@@ -1907,22 +1941,9 @@ async function sidebarScenarios(browser) {
     await group(parent).locator('.workspace-dot[data-session-status=working]').isVisible() &&
     await group(blocked).locator('.workspace-dot[data-session-status=blocked]').isVisible())
   await capture('desktop-narrow-220-collapsed')
-  const release = Promise.withResolvers()
-  const openResponse = page.waitForResponse(ORIGIN + '/api/workspaces/open')
-  await page.route(ORIGIN + '/api/term', async route => {
-    await release.promise
-    await route.continue()
-  })
-  try {
-    await page.reload({ waitUntil: 'domcontentloaded' })
-    await (await openResponse).finished()
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
-  } finally {
-    release.resolve()
-  }
+  await page.reload()
   await row(parent).waitFor({ state: 'attached' })
-  await page.unroute(ORIGIN + '/api/term')
-  has('open 先到时未登记目录仍保持折叠', await allClosed() &&
+  has('刷新后动态工作区仍保持折叠', await allClosed() &&
     await page.evaluate(key => JSON.parse(localStorage.getItem('limpet.collapsed-workspaces')).includes(key), key))
   await button('展开全部工作区').click()
   has('展开全部恢复会话', await button('收起全部工作区').isVisible() && await row(parent).isVisible() &&
@@ -1952,17 +1973,22 @@ async function sidebarScenarios(browser) {
   page = await mobile()
   await page.goto(ORIGIN)
   await row(child).waitFor()
+  await checkWorkspaceGeometry(page, '375px coarse')
+  await capture('038-mobile-375')
+  await page.setViewportSize({ width: 360, height: 800 })
+  await checkWorkspaceGeometry(page, '360px coarse')
+  await page.setViewportSize({ width: 375, height: 812 })
   await capture('mobile-375')
   const handle = row(parent).locator('.drag-handle')
   const grip = await handle.boundingBox()
   const menu = row(parent).locator('.session-menu-trigger')
   const wsGrip = await group(parent).locator('.workspace-heading .drag-handle').boundingBox()
   const ringX = async id => (await row(id).locator('.status-ring').boundingBox()).x
-  has('375px 手柄热区和顺序正确，活跃子项状态对齐，空闲子项空白，临时工作区不可拖', grip.width >= 32 && grip.height >= 40 &&
+  has('375px 手柄热区和顺序正确，活跃子项状态对齐，空闲子项空白，tmp 工作区可拖', grip.width >= 32 && grip.height >= 40 &&
     wsGrip.width >= 32 && wsGrip.height >= 38 && grip.x + grip.width <= (await menu.boundingBox()).x &&
     await ringX(parent) === await ringX(done) && await row(child).locator('.status-ring').count() === 0 &&
     !await row(child).locator('.drag-handle').count() &&
-    !await page.locator('section[data-workspace-key="/tmp"] .workspace-heading .drag-handle').count())
+    await page.locator('section[data-workspace-key="/tmp"] .workspace-heading .drag-handle').isVisible())
   await menu.tap()
   has('触屏菜单不打开会话', await aside().locator('.action-popover:popover-open').isVisible() && await row(child).isVisible())
   await page.keyboard.press('Escape')
@@ -2002,4 +2028,248 @@ async function sidebarScenarios(browser) {
   assert.ok((await restored).ok())
   await page.close()
   for (const id of [...ids].reverse()) if (hc('get', id).state === 'live') hc('kill', id)
+}
+
+async function checkWorkspaceGeometry(pg, label) {
+  const metrics = await pg.locator('aside.session-list').evaluate(async aside => {
+    await document.fonts.ready
+    const header = aside.querySelector('.sidebar-header')
+    const coarse = matchMedia('(pointer: coarse)').matches
+    const fits = node => node.scrollWidth <= node.clientWidth
+    const aligned = (parent, controls) => {
+      const outer = parent.getBoundingClientRect()
+      let edge = outer.left
+      for (const control of controls) {
+        const box = control.getBoundingClientRect()
+        if (!box.width) continue
+        if (box.left < edge - 0.5 || box.right > outer.right + 0.5 ||
+            Math.abs(box.top + box.height / 2 - outer.top - outer.height / 2) > 1) return false
+        edge = box.right
+      }
+      return true
+    }
+    const buttons = [...header.querySelectorAll('button')].filter(node => node.offsetWidth)
+    const rows = [...aside.querySelectorAll('.workspace-heading')]
+    return {
+      coarse, width: aside.offsetWidth, rows: rows.length,
+      fits: [aside, header, header.querySelector('h1'), ...buttons, ...rows].every(fits),
+      header: aligned(header, header.querySelectorAll('h1,.session-count,button')),
+      targets: !coarse || buttons.every(button => button.offsetWidth >= 32 && button.offsetHeight >= 32),
+      groups: rows.every(row => aligned(row, row.querySelectorAll(coarse
+        ? 'h2,.workspace-actions > *' : '.workspace-actions > button'))),
+    }
+  })
+  has(label + ' 顶栏和工作区行单行居中、无重叠、无溢出且热区足够',
+    metrics.coarse === label.includes('coarse') && metrics.width === parseInt(label) &&
+    metrics.rows > 0 && metrics.fits && metrics.header && metrics.targets && metrics.groups, JSON.stringify(metrics))
+}
+
+async function quickCreateScenarios(browser) {
+  console.log('038 空列表、快建和实时目录迁移')
+  page = await browser.newPage({ viewport: { width: 1100, height: 720 } })
+  page.setDefaultTimeout(6000)
+  const sidebar = page.locator('aside.session-list')
+  const button = name => sidebar.getByRole('button', { name, exact: true })
+  const more = button('更多新建选项')
+  const menu = sidebar.locator('.action-popover:popover-open')
+  const listURL = ORIGIN + '/api/term'
+  const events = []
+  page.on('websocket', socket => {
+    if (socket.url().endsWith('/api/ws/events')) socket.on('framereceived', ({ payload }) => {
+      const message = JSON.parse(payload)
+      if (message.type === 'status') events.push(message)
+    })
+  })
+  await page.goto(ORIGIN)
+  await sidebar.getByText('还没有会话').waitFor()
+  has('无活终端时无常驻组', !await sidebar.locator('.workspace-group').count())
+  for (const failure of [false, true]) {
+    if (failure) {
+      for (const endpoint of ['templates', 'workspaces']) {
+        await page.route(ORIGIN + '/api/' + endpoint, route => route.fulfill({ status: 503 }), { times: 1 })
+      }
+    }
+    const loaded = page.waitForResponse(ORIGIN + '/api/templates')
+    await more.press('Enter')
+    const response = await loaded
+    await menu.getByText('指定目录新建…').waitFor()
+    has((failure ? '加载失败' : '无模板') + ' 时顶栏菜单保留预设与指定目录',
+      (failure ? response.status() === 503 : (await response.json()).length === 0) &&
+      !await menu.getByText('hc 模板').count() &&
+      (await menu.locator('.harness-icon').evaluateAll(nodes => nodes.map(node => node.dataset.icon))).join() === 'shell,codex,antigravity')
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '更多新建选项')
+    has('Escape 返回顶栏触发器', true)
+  }
+  const repo = join(root, 'checkout')
+  const sub = join(repo, 'src')
+  mkdirSync(sub, { recursive: true })
+  execFileSync('git', ['init', '-q', repo], { env, stdio: 'ignore' })
+  const create = async (trigger, label, cwd = '~') => {
+    verifyCore()
+    const pending = page.waitForResponse(r => r.url() === listURL && r.request().method() === 'POST')
+    await trigger.click()
+    const response = await pending
+    assert.ok(response.ok())
+    const id = remember((await response.json()).id)
+    await page.locator(`main[data-session-id="${id}"][data-terminal-active=true] [data-status=connected]`).waitFor()
+    has(label + ' 零弹窗直开 Shell 并接入', !await page.locator('dialog[open]').count() &&
+      hc('get', id).cwd === (cwd === '~' ? homedir() : cwd) &&
+      JSON.stringify(response.request().postDataJSON()) === JSON.stringify({ cwd, preset: 'shell' }))
+    return id
+  }
+  const primary = button('新建会话')
+  const first = await create(primary, '顶栏')
+  const group = key => sidebar.locator(`section[data-workspace-key="${key}"]`)
+  await group('').waitFor()
+  const gate = Promise.withResolvers()
+  await page.route(listURL, async route => {
+    if (route.request().method() === 'GET') await gate.promise
+    await route.continue()
+  })
+  try {
+    await page.locator('main[data-terminal-active=true] .xterm-helper-textarea').focus()
+    await typeLine('cd ' + shq(sub))
+    await group(repo).locator(`li[data-session-id="${first}"]`).waitFor()
+    has('暂停列表轮询后 WS 推送 Git 根并迁出主目录',
+      events.some(event => event.id === first && event.workspace === repo && event.cwd === sub && event.cmd) &&
+      !await group('').count())
+  } finally {
+    gate.resolve()
+    await page.unroute(listURL)
+  }
+  await typeLine('exit')
+  await waitBadge('会话已结束')
+  await group(repo).waitFor({ state: 'detached' })
+  has('最后一个终端退出后分组消失', true)
+  await page.locator('.terminal-ended-banner button').click()
+  await create(page.locator('main').getByRole('button', { name: '新建会话', exact: true }), '桌面空态')
+  await group('').locator('.workspace-heading').hover()
+  const homeCreate = group('').locator('.workspace-menu-trigger')
+  let posts = 0
+  const hold = Promise.withResolvers()
+  const received = page.waitForRequest(r => r.url() === listURL && r.method() === 'POST')
+  await page.route(listURL, async route => {
+    if (route.request().method() === 'POST') {
+      posts++
+      await hold.promise
+    }
+    await route.continue()
+  })
+  await homeCreate.click()
+  const created = create(menu.getByText('Shell', { exact: true }), '主目录行')
+  try {
+    await received
+    await primary.evaluate(button => button.click())
+    has('主目录行和顶栏共享在途防重', await primary.isDisabled() && await homeCreate.isDisabled() && posts === 1)
+  } finally {
+    hold.resolve()
+  }
+  await created
+  assert.equal(posts, 1)
+  await page.unroute(listURL)
+  await button('收起侧边栏').click()
+  await create(primary, 'Rail')
+  await button('展开侧边栏').click()
+  runTerminal('--cwd', sub, '/bin/sh', '-i')
+  await more.click()
+  await create(menu.getByText(repo, { exact: true }), '最近目录', repo)
+  await group(repo).locator('.workspace-heading').hover()
+  await group(repo).locator('.workspace-menu-trigger').click()
+  has('工作区预设含图标且不显示冗余表单入口',
+    await menu.locator('.harness-icon').count() === 3 && !await menu.getByText('自定义新建…').count())
+  await create(menu.getByText('Shell', { exact: true }), '仓库行', repo)
+  await page.close()
+  for (const id of ids) if (hc('get', id).state === 'live') hc('kill', id)
+}
+
+async function workspaceScenarios(browser) {
+  console.log('038 跨组目标、确认冻结和 tmp 排序')
+  const parent = runTerminal('--cwd', root, '--name', 'external-parent', '/bin/sh', '-i')
+  const child = runTerminal('--cwd', '/tmp', '--name', 'linked-child', '--parent', parent, '--no-notify', '/bin/sh', '-i')
+  const independent = runTerminal('--cwd', '/tmp', '--name', 'standalone', '/bin/sh', '-i')
+  const section = key => page.locator(`section[data-workspace-key="${key}"]`)
+  const confirm = () => page.getByRole('dialog', { name: '关闭全部会话' })
+  async function closeMenu(group) {
+    await group.locator('.workspace-heading').hover()
+    await group.locator('.workspace-actions-trigger').click()
+    await page.locator('.action-popover:popover-open').getByText('关闭全部会话').click()
+    await confirm().waitFor()
+  }
+  page = await browser.newPage({ viewport: { width: 1100, height: 720 }, hasTouch: true })
+  await page.addInitScript(() => localStorage.setItem('limpet.sidebar-layout', JSON.stringify({ width: 220, collapsed: false })))
+  await page.goto(ORIGIN)
+  await section(root).locator(`li[data-session-id="${child}"]`).waitFor()
+  await checkWorkspaceGeometry(page, '220px coarse')
+  await closeMenu(section(root))
+  has('异组子终端随父展示但确认明确排除', (await confirm().innerText()).includes('不在关闭范围内'))
+  await confirm().getByText('取消').click()
+  await closeMenu(section('/tmp'))
+  has('按自身工作区冻结并列出在别组展示的目标', (await confirm().innerText()).includes('全部 2 个') &&
+    (await confirm().innerText()).includes('linked-child'))
+  hc('kill', child)
+  await confirm().getByText('刷新会话').waitFor()
+  const replacement = runTerminal('--cwd', '/tmp', '--name', 'replacement', '/bin/sh', '-i')
+  await section('/tmp').locator(`li[data-session-id="${replacement}"]`).waitFor()
+  has('同数换人仍禁止确认', await confirm().getByText('确认关闭').isDisabled() &&
+    hc('get', independent).state === 'live' && hc('get', replacement).state === 'live')
+  await confirm().getByText('刷新会话').click()
+  has('刷新目标集后可重新确认', await confirm().getByText('确认关闭').isEnabled())
+  hc('kill', replacement)
+  hc('kill', independent)
+  await confirm().getByText(/工作区已消失/).waitFor()
+  has('组消失后仅可取消', await confirm().getByText('确认关闭').isDisabled() &&
+    !await confirm().getByText('刷新会话').count())
+  await page.close()
+
+  for (const touch of [false, true]) {
+    const id = runTerminal('--cwd', '/tmp', '/bin/sh', '-i')
+    page = await browser.newPage(touch
+      ? { viewport: { width: 375, height: 812 }, isMobile: true, hasTouch: true }
+      : { viewport: { width: 1100, height: 720 } })
+    page.setDefaultTimeout(6000)
+    await page.goto(ORIGIN)
+    const group = section('/tmp')
+    await group.locator(`li[data-session-id="${id}"]`).waitFor()
+    const label = touch ? '触屏' : '桌面'
+    has(label + ' tmp 标题和红色色块', await group.locator('h2 bdi').innerText() === 'tmp' &&
+      await group.locator('.ws-swatch').evaluate(el => getComputedStyle(el).backgroundColor === 'rgb(220, 38, 38)'))
+    const before = await page.locator('section[data-workspace-key]').evaluateAll(nodes => nodes.map(el => el.dataset.workspaceKey))
+    const index = before.indexOf('/tmp')
+    const from = await group.locator(touch ? '.workspace-heading .drag-handle' : '.workspace-heading').boundingBox()
+    const target = await section(before[index === 0 ? 1 : 0]).boundingBox()
+    const x = from.x + from.width / 2
+    const y = from.y + from.height / 2
+    const end = index === 0 ? target.y + target.height - 1 : target.y + 1
+    const saved = page.waitForResponse(r => r.url() === ORIGIN + '/api/order' && r.request().method() === 'PUT')
+    if (touch) {
+      const cdp = await page.context().newCDPSession(page)
+      for (const [type, point] of [['touchStart', y], ['touchMove', (y + end) / 2], ['touchMove', end], ['touchEnd']]) {
+        await cdp.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [{ x, y: point }] : [] })
+      }
+    } else {
+      await page.mouse.move(x, y)
+      await page.mouse.down()
+      await page.mouse.move(x, end, { steps: 6 })
+      await page.mouse.up()
+    }
+    const order = await (await saved).json()
+    has(label + ' tmp 拖拽写入目标位置', order.workspaces.indexOf('/tmp') === (index === 0 ? 1 : 0))
+    await group.locator('.workspace-toggle').click()
+    await closeMenu(group)
+    const closed = page.waitForResponse(ORIGIN + '/api/workspaces/close')
+    await confirm().getByText('确认关闭').click()
+    const response = await closed
+    const body = await response.json()
+    await confirm().waitFor({ state: 'hidden' })
+    await group.waitFor({ state: 'detached' })
+    const persisted = await (await fetch(BASE + '/api/order')).json()
+    has(label + ' 关闭 tmp 后组、排序及折叠记录消失', response.ok() && body.removed &&
+      body.closedIds.join() === id && !('workspaces' in body) && !persisted.workspaces.includes('/tmp') &&
+      await page.evaluate(() => !JSON.parse(localStorage.getItem('limpet.collapsed-workspaces') || '[]').includes('/tmp')))
+    await page.close()
+  }
+  hc('kill', parent)
+  const reset = await fetch(BASE + '/api/order', { method: 'PUT', body: JSON.stringify({ workspaces: [], sessions: {} }) })
+  assert.ok(reset.ok)
 }

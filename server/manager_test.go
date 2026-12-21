@@ -308,7 +308,7 @@ func TestFreshForegroundAndHistory(t *testing.T) {
 	stale := projectHTTP(t, h, "t1", "files", map[string][]string{"root": {before["projectKey"].(string)}}, 409)
 	requireHTTP(t, stale, 409, "project_changed")
 	requireHTTP(t, request(m, "GET", "workspaces", ""), 200, past, next)
-	requireHTTP(t, request(m, "GET", "workspaces/open", ""), 200, "[]")
+	requireHTTP(t, request(m, "GET", "workspaces/open", ""), 404)
 }
 
 func TestLocalAddressesAndTerminalCleanup(t *testing.T) {

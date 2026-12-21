@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -51,7 +50,7 @@ CREATE TABLE session_names (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   updated_at TEXT NOT NULL
-);`}
+);`, `DROP TABLE IF EXISTS open_workspaces;`}
 
 const currentSchemaVersion = len(schemaMigrations)
 
@@ -143,10 +142,10 @@ func openStore(path string) (_ *store, err error) {
 	}
 	var tables int
 	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
-		('session_names','settings','workspace_order','session_order','store_meta','open_workspaces')`).Scan(&tables); err != nil {
+		('session_names','settings','workspace_order','session_order','store_meta')`).Scan(&tables); err != nil {
 		return nil, fmt.Errorf("检查存储表: %w", err)
 	}
-	if tables != 6 {
+	if tables != 5 {
 		return nil, errors.New("数据库缺少核心存储表")
 	}
 	if err := migrateLegacy(ctx, conn, filepath.Dir(path)); err != nil {
@@ -303,13 +302,6 @@ type sqlExecer interface {
 	Exec(string, ...any) (sql.Result, error)
 }
 
-func timeNanos(t time.Time) (sql.NullInt64, error) {
-	if t.Before(time.Unix(0, math.MinInt64)) || t.After(time.Unix(0, math.MaxInt64)) {
-		return sql.NullInt64{}, fmt.Errorf("时间 %s 超出 int64 纳秒范围", t.Format(time.RFC3339Nano))
-	}
-	return sql.NullInt64{Int64: t.UnixNano(), Valid: true}, nil
-}
-
 func writeScrollback(exec sqlExecer, lines int) error {
 	_, err := exec.Exec(`INSERT INTO settings(key,value) VALUES ('scrollback',?)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, strconv.Itoa(lines))
@@ -415,46 +407,10 @@ func (s *store) loadOrder() (sessionOrder, error) {
 	return order, sessions.Err()
 }
 
-func (s *store) loadOpenWorkspaces() (map[string]time.Time, error) {
-	rows, err := s.db.Query("SELECT workspace_key,updated_at FROM open_workspaces")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	workspaces := make(map[string]time.Time)
-	for rows.Next() {
-		var key string
-		var updated int64
-		if err := rows.Scan(&key, &updated); err != nil {
-			return nil, err
-		}
-		workspaces[key] = time.Unix(0, updated).UTC()
-	}
-	return workspaces, rows.Err()
-}
-
-func (s *store) saveSession(id, name, key string, updated time.Time) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if name != "" {
-		if _, err = tx.Exec("INSERT INTO session_names(id,name,updated_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,updated_at=excluded.updated_at", id, name, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-			return err
-		}
-	}
-	if !updated.IsZero() {
-		nanos, err := timeNanos(updated)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT INTO open_workspaces(workspace_key,updated_at) VALUES (?,?)
-			ON CONFLICT(workspace_key) DO UPDATE SET updated_at=max(updated_at,excluded.updated_at)`, key, nanos); err != nil {
-			return fmt.Errorf("登记工作区 %q: %w", key, err)
-		}
-	}
-	return tx.Commit()
+func (s *store) saveName(id, name string) error {
+	_, err := s.db.Exec(`INSERT INTO session_names(id,name,updated_at) VALUES(?,?,?)
+ ON CONFLICT(id) DO UPDATE SET name=excluded.name,updated_at=excluded.updated_at`, id, name, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
 }
 
 func (s *store) removeWorkspace(key string) error {
@@ -463,13 +419,8 @@ func (s *store) removeWorkspace(key string) error {
 		return err
 	}
 	defer tx.Rollback()
-	if key != tempWorkspaceKey {
-		if _, err := tx.Exec("DELETE FROM open_workspaces WHERE workspace_key=?", key); err != nil {
-			return err
-		}
-		if _, err := tx.Exec("DELETE FROM workspace_order WHERE workspace_key=?", key); err != nil {
-			return err
-		}
+	if _, err := tx.Exec("DELETE FROM workspace_order WHERE workspace_key=?", key); err != nil {
+		return err
 	}
 	if _, err := tx.Exec("DELETE FROM session_order WHERE workspace_key=?", key); err != nil {
 		return err

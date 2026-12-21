@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"time"
 )
 
 var errDuplicate = errors.New("同名会话已存在")
@@ -18,6 +17,7 @@ type liveSession struct {
 	term   coreTerminal
 	view   sessionView
 	seenMu sync.Mutex
+	fgObs  uint64
 }
 
 type manager struct {
@@ -28,7 +28,7 @@ type manager struct {
 	names             map[string]string
 	pendingNames      map[string]bool
 	pendingWorkspaces map[string]int
-	openWorkspaces    map[string]time.Time
+	obsSeq            uint64
 	version           uint64
 	removedVersion    uint64
 	eventSubscribers  map[*eventSubscriber]struct{}
@@ -84,10 +84,6 @@ func newManager() (_ *manager, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取会话排序 %s: %w", m.store.path, err)
 	}
-	m.openWorkspaces, err = m.store.loadOpenWorkspaces()
-	if err != nil {
-		return nil, fmt.Errorf("读取常驻工作区 %s: %w", m.store.path, err)
-	}
 	return m, nil
 }
 
@@ -118,13 +114,14 @@ func (m *manager) snapshot(client *coreClient, snap coreSnapshot) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.client = client
+	m.obsSeq++
 	active := make(map[string]bool)
 	for _, t := range snap.Terminals {
 		if !t.localLive() {
 			continue
 		}
 		active[t.Address] = true
-		m.updateLocked(t, false)
+		m.updateLocked(t, false).fgObs = m.obsSeq
 	}
 	for id := range m.sessions {
 		if !active[id] {
@@ -218,7 +215,12 @@ func (m *manager) change(e coreEvent) {
 			}
 		}
 	}
-	m.updateLocked(term, true)
+	s = m.updateLocked(term, true)
+	switch e.Type {
+	case "created", "restarted", "foreground":
+		m.obsSeq++
+		s.fgObs = m.obsSeq
+	}
 }
 
 func (m *manager) nameTakenLocked(name, except string) bool {

@@ -1,7 +1,7 @@
 # Spec 038：动态 Git 工作区与极速新建会话
 
 - 日期：2026-12-21
-- 状态：已审待实施
+- 状态：已实现（已验收提交，未执行生产上线）
 - 关联与范围：
   - **前后端联动**（`server/` + `web/`），承接 [Spec 034](034-2026-12-21-herdr-core-backend-migration.md) 与 [Spec 037](037-2026-12-21-herdr-style-sidebar-and-activity-denoising.md)，正式替代 [Spec 021](021-2026-12-02-persistent-workspaces-and-close.md) 的常驻空工作区与 `/tmp` 固定临时工作区模型；
   - 继承既有壳层、树状侧边栏、官方 Herdr Harness 图标、右侧 4 类活跃状态指示、移动端右侧拖拽手柄（2A）、无父终端折叠（3B）、后端 `LastActive` 降噪（1A）与终态只读提示条契约，不触碰 `herdr-core` RPC 协议与终端重连/输入状态机。

@@ -10,6 +10,9 @@ export interface HarnessStatus {
 }
 
 export interface SessionStatus {
+  cwd?: string
+  workspace?: string
+  cmd?: string
   parent?: string
   template?: string
   seenSeq?: number

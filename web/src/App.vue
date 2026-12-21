@@ -460,7 +460,6 @@ onBeforeUnmount(() => {
         :project-panel-open="slot.id === activeId && projectOpen"
         :project-request="store.request"
         :order="store.order.value"
-        :open-workspaces="store.openWorkspaces.value"
         :load-scrollback="store.loadScrollback"
         :save-scrollback="store.saveScrollback"
         @refresh-sessions="store.refresh"
@@ -478,7 +477,7 @@ onBeforeUnmount(() => {
             <AppIcon name="terminal" :size="20" />
           </span>
           <p>选择一个会话开始</p>
-          <button v-if="!store.authExpired.value" type="button" class="btn-surface" @click="list?.openCreate()">
+          <button v-if="!store.authExpired.value" type="button" class="btn-surface" :disabled="list?.homeBusy" @click="list?.quickCreate()">
             <AppIcon name="add" /> 新建会话
           </button>
         </div>

@@ -94,7 +94,7 @@ const HARNESS_ALIASES: Record<string, HarnessIconId> = {
 }
 
 const SHELL_COMMANDS = new Set([
-  'zsh', 'bash', 'fish', 'sh', 'dash', 'ash', 'nu', 'pwsh', 'powershell',
+  'shell', 'zsh', 'bash', 'fish', 'sh', 'dash', 'ash', 'nu', 'pwsh', 'powershell',
   'cmd', 'elvish', 'xonsh', 'tcsh', 'csh', 'ksh', 'ion',
 ])
 

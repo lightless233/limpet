@@ -7,17 +7,10 @@ export interface SessionItem extends SessionStatus {
   created: string
   lastActive?: string
   attached: boolean
-  cwd?: string
-  cmd?: string
 }
 
-// 「临时工作区」：所有 /tmp 下的会话统一归入的常驻分组，永远沉底。
-export const TEMP_WORKSPACE_KEY = '/tmp'
-export const TEMP_WORKSPACE_TITLE = '临时工作区'
-
-export function workspaceKey(cwd?: string): string {
-  if (cwd === TEMP_WORKSPACE_KEY || cwd?.startsWith(TEMP_WORKSPACE_KEY + '/')) return TEMP_WORKSPACE_KEY
-  return cwd && cwd !== '~' ? cwd : ''
+function workspaceKey(session: SessionItem) {
+  return session.workspace ?? (session.cwd && session.cwd !== '~' ? session.cwd : '')
 }
 
 export interface SessionOrder {
@@ -36,18 +29,10 @@ export interface WorkspaceGroup {
   parts: string[]
 }
 
-export interface OpenWorkspace {
-  key: string
-  updatedAt: string
-}
-
 const EMPTY_ORDER: SessionOrder = { workspaces: [], sessions: {} }
 
 export interface GroupOptions {
   frozen?: SessionOrder
-  includeEmptyTemp?: boolean
-  includeEmptyWorkspaces?: boolean
-  openWorkspaces?: OpenWorkspace[]
 }
 
 export function parseValidTime(iso?: string): number | undefined {
@@ -106,12 +91,7 @@ function sortGroupItems(items: TreeItem[], manual?: string[]) {
   items.sort(byActivityDesc)
 }
 
-// sortGroups 组间排序：「临时工作区」永远沉底；其余工作区默认按活动时间倒序。
-// 有手动列表时未记录的新工作区置顶（按时间倒序）、
-// 已记录的按手动顺序排在下面。
 function sortGroups(groups: WorkspaceGroup[], manual?: string[]) {
-  const tempIndex = groups.findIndex((group) => group.key === TEMP_WORKSPACE_KEY)
-  const temp = tempIndex >= 0 ? groups.splice(tempIndex, 1)[0] : undefined
   if (manual?.length) {
     const rank = new Map(manual.map((key, i) => [key, i]))
     const head = groups.filter((group) => !rank.has(group.key)).sort(byLatestDesc)
@@ -121,11 +101,10 @@ function sortGroups(groups: WorkspaceGroup[], manual?: string[]) {
   } else {
     groups.sort(byLatestDesc)
   }
-  if (temp) groups.push(temp)
 }
 
 export function workspaceSessionIds(sessions: SessionItem[], key: string) {
-  return sessions.filter((s) => workspaceKey(s.cwd) === key).map((s) => s.id)
+  return sessions.filter((s) => workspaceKey(s) === key).map((s) => s.id)
 }
 
 export interface CreatedSession {
@@ -168,10 +147,10 @@ export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMP
   const byLeaf = new Map<string, string[][]>()
   function addGroup(key: string, latest: number): WorkspaceGroup {
     const parts = key.split('/').filter(Boolean)
-    const title = key === TEMP_WORKSPACE_KEY ? TEMP_WORKSPACE_TITLE : key ? parts.at(-1) ?? key : '主目录'
+    const title = parts.at(-1) ?? (key || '~')
     const group = { key, title, items: [], latest, parts }
     groups.set(key, group)
-    if (key && key !== TEMP_WORKSPACE_KEY) {
+    if (key) {
       const siblings = byLeaf.get(title)
       if (siblings) siblings.push(parts)
       else byLeaf.set(title, [parts])
@@ -194,7 +173,7 @@ export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMP
   const subtrees = new Map<string, TreeItem[]>()
   function addTree(root: SessionItem) {
     if (visited.has(root.id)) return
-    const key = workspaceKey(root.cwd)
+    const key = workspaceKey(root)
     const group = groups.get(key) ?? addGroup(key, 0)
     const subtree: TreeItem[] = []
     subtrees.set(root.id, subtree)
@@ -214,17 +193,9 @@ export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMP
   roots.forEach(addTree)
   // 缺少根的循环引用同样只展示每个终端一次。
   for (const session of sessions) if (!visited.has(session.id)) addTree(session)
-  for (const workspace of opts.openWorkspaces ?? []) {
-    if (workspace.key === TEMP_WORKSPACE_KEY) continue
-    const updated = parseValidTime(workspace.updatedAt) ?? 0
-    const group = groups.get(workspace.key) ??
-      (opts.includeEmptyWorkspaces ? addGroup(workspace.key, updated) : undefined)
-    if (group) group.latest = Math.max(group.latest, updated)
-  }
   for (const group of groups.values()) {
-    if (group.key === TEMP_WORKSPACE_KEY) continue
     const siblings = byLeaf.get(group.title)
-    if (!group.key || !siblings || siblings.length === 1) continue
+    if (!group.key || !siblings || (siblings.length === 1 && group.title !== '~')) continue
     group.title = group.key
     for (let depth = 2; depth <= group.parts.length; depth++) {
       const suffix = group.parts.slice(-depth).join('/')
@@ -242,15 +213,8 @@ export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMP
     const branches = treeBranches(group.items)
     group.items.forEach((item, index) => { item.branches = branches[index]! })
   }
-  if (opts.includeEmptyTemp && !groups.has(TEMP_WORKSPACE_KEY)) {
-    list.push({ key: TEMP_WORKSPACE_KEY, title: TEMP_WORKSPACE_TITLE, items: [], latest: 0, parts: ['tmp'] })
-  }
   sortGroups(list, order.workspaces)
-  if (opts.frozen) {
-    const temp = list.at(-1)?.key === TEMP_WORKSPACE_KEY ? list.pop() : undefined
-    freezeOrder(list, opts.frozen.workspaces, group => group.key)
-    if (temp) list.push(temp)
-  }
+  if (opts.frozen) freezeOrder(list, opts.frozen.workspaces, group => group.key)
   return list
 }
 
@@ -285,8 +249,6 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
   const authExpired = ref(false)
   const scrollback = ref(10_000)
   const order = ref<SessionOrder>({ workspaces: [], sessions: {} })
-  const openWorkspaces = ref<OpenWorkspace[]>([])
-  const workspaceActivityFloors = new Map<string, number>()
   let settingsVersion = 0
   let appliedSettingsVersion = 0
   let refreshVersion = 0
@@ -298,9 +260,6 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
   let orderVersion = 0
   let appliedOrderVersion = 0
   let savingOrder = false
-  let workspacesVersion = 0
-  let appliedWorkspacesVersion = 0
-  let closingWorkspaceCount = 0
   let scheduleNextPoll: (() => void) | undefined
 
   async function request(url: string, init?: RequestInit) {
@@ -348,12 +307,12 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
     return result
   }
 
-  // normalizeOrder 只保留合法的手动排序：过滤 workspaces 里的「临时工作区」与重复项，
+  // normalizeOrder 只保留合法的手动排序：过滤 workspaces 里的重复项，
   // 过滤每组会话 ID 的空串与重复项，清掉空数组 key（与服务端 order.json 的规范一致）。
   function normalizeOrder(data: SessionOrder): SessionOrder {
     const workspaces: string[] = []
     for (const key of Array.isArray(data?.workspaces) ? data.workspaces : []) {
-      if (typeof key === 'string' && key !== TEMP_WORKSPACE_KEY && !workspaces.includes(key)) {
+      if (typeof key === 'string' && !workspaces.includes(key)) {
         workspaces.push(key)
       }
     }
@@ -387,34 +346,7 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
     }
   }
 
-  async function loadOpenWorkspaces() {
-    if (authExpired.value || closingWorkspaceCount) return
-    const version = ++workspacesVersion
-    try {
-      const res = await request('/api/workspaces/open', { signal: AbortSignal.timeout(2000) })
-      if (!res?.ok) return
-      const data: OpenWorkspace[] = await res.json()
-      if (Array.isArray(data) && !authExpired.value && !closingWorkspaceCount && version > appliedWorkspacesVersion) {
-        const pendingFloors = new Set<string>()
-        openWorkspaces.value = data.map((workspace) => {
-          const floor = workspaceActivityFloors.get(workspace.key)
-          if (floor === undefined || (parseValidTime(workspace.updatedAt) ?? 0) >= floor) return workspace
-          pendingFloors.add(workspace.key)
-          return { ...workspace, updatedAt: new Date(floor).toISOString() }
-        })
-        for (const key of workspaceActivityFloors.keys()) {
-          if (!pendingFloors.has(key)) workspaceActivityFloors.delete(key)
-        }
-        appliedWorkspacesVersion = version
-      }
-    } catch {
-      // Keep the last successful snapshot until the next refresh.
-    }
-  }
-
   async function closeWorkspace(key: string, expectedSessionIds: string[]) {
-    closingWorkspaceCount++
-    appliedWorkspacesVersion = ++workspacesVersion
     try {
       const res = await request('/api/workspaces/close', {
         method: 'POST',
@@ -422,21 +354,18 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
         body: JSON.stringify({ key, expectedSessionIds }),
       })
       if (!res) return false
-      const data: { closedIds?: string[]; removed?: boolean; error?: string } =
+      const data: { closedIds?: string[]; error?: string } =
         await res.json().catch((error) => {
           if (res.ok) throw error
           return {}
         })
       for (const id of data.closedIds ?? []) endSession(id)
       if (!res.ok) throw new Error(data.error ?? 'HTTP ' + res.status)
-      if (data.removed === true) {
-        workspaceActivityFloors.delete(key)
-        openWorkspaces.value = openWorkspaces.value.filter((workspace) => workspace.key !== key)
-        appliedWorkspacesVersion = ++workspacesVersion
-      }
+      appliedOrderVersion = ++orderVersion
+      order.value.workspaces = order.value.workspaces.filter(item => item !== key)
+      delete order.value.sessions[key]
       return true
     } finally {
-      closingWorkspaceCount--
       refetchMissingMetadata()
     }
   }
@@ -481,6 +410,10 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
       seenSeq: Math.max(statuses.get(item.id)?.seenSeq ?? 0, item.seenSeq ?? 0),
       statusSeq: item.statusSeq, attentionSeq: item.attentionSeq,
     }
+    for (const field of ['cwd', 'workspace', 'cmd'] as const) {
+      const value = item[field] ?? statuses.get(item.id)?.[field]
+      if (value !== undefined) status[field] = value
+    }
     statuses.set(item.id, status)
     attention.observe(item.id, status)
   }
@@ -494,17 +427,6 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
 
   function endSession(id: string) {
     endedVersion.set(id, refreshVersion)
-    const row = rows.value.find((item) => item.id === id)
-    if (row) {
-      const key = workspaceKey(row.cwd)
-      const workspace = openWorkspaces.value.find((entry) => entry.key === key)
-      const activity = sessionActivityTime(row)
-      if (key !== TEMP_WORKSPACE_KEY && workspace && activity > (parseValidTime(workspace.updatedAt) ?? 0)) {
-        workspaceActivityFloors.set(key, activity)
-        openWorkspaces.value = openWorkspaces.value.map((entry) =>
-          entry.key === key ? { ...entry, updatedAt: new Date(activity).toISOString() } : entry)
-      }
-    }
     rows.value = rows.value.filter((row) => row.id !== id)
     statuses.delete(id)
     attention.remove(id)
@@ -528,7 +450,6 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
       refreshing.value = true
     }
     void loadOrder()
-    void loadOpenWorkspaces()
     if (!rows.value.length) loading.value = true
     try {
       const res = await request('/api/term')
@@ -665,6 +586,8 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
             for (const id of firstSnapshot ? knownAtConnect : [...statuses.keys()]) {
               if (!present.has(id)) endSession(id)
             }
+            const regressed = firstSnapshot && event.items.some(item =>
+              (item.statusSeq ?? 0) < (statuses.get(item.id)?.statusSeq ?? 0))
             for (const item of event.items) {
               if (!endedVersion.has(item.id)) applyStatus(item, firstSnapshot)
             }
@@ -672,7 +595,7 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
             const metadata = new Set(rows.value.map((row) => row.id))
             attention.pruneSeen(new Set([...metadata, ...statuses.keys()]))
             if (firstSnapshot && inFlight.has(refreshVersion)) void refresh({ silent: true, replace: true })
-            else if (event.items.some((item) => !metadata.has(item.id))) refetchMissingMetadata()
+            else if (regressed || event.items.some((item) => !metadata.has(item.id))) refetchMissingMetadata()
             firstSnapshot = false
             break
           }
@@ -764,6 +687,6 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
     sessions, loading, refreshing, loadError, authExpired, request, refresh, startAutoRefresh,
     endSession, syncFocus, markSeen: attention.markSeen, unread: attention.unread, completions: attention.completions,
     harnessFor: (id: string | undefined) => id ? statuses.get(id)?.harness : undefined,
-    scrollback, loadScrollback, saveScrollback, order, saveOrder, resetOrder, openWorkspaces, closeWorkspace,
+    scrollback, loadScrollback, saveScrollback, order, saveOrder, resetOrder, closeWorkspace,
   }
 }

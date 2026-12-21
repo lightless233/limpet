@@ -33,44 +33,58 @@ func normalizeWorkspaceKey(cwd, home string) (string, error) {
 		return "", errors.New("工作区路径必须是绝对路径或以 ~/ 开头")
 	}
 	key := displayCwd(filepath.Clean(cwd), home)
-	switch {
-	case key == "~":
+	if key == "~" {
 		return "", nil
-	case key == tempWorkspaceKey || strings.HasPrefix(key, tempWorkspaceKey+"/"):
-		return tempWorkspaceKey, nil
-	default:
-		return key, nil
 	}
+	return key, nil
 }
 
-type openWorkspace struct {
-	Key       string    `json:"key"`
-	UpdatedAt time.Time `json:"updatedAt"`
-}
-
-func (m *manager) openWorkspaceSnapshotLocked() []openWorkspace {
-	result := make([]openWorkspace, 0, len(m.openWorkspaces))
-	for key, updated := range m.openWorkspaces {
-		result = append(result, openWorkspace{Key: key, UpdatedAt: updated})
+func resolveWorkspaceKey(raw, home string) (string, error) {
+	fallback, err := normalizeWorkspaceKey(raw, home)
+	if err != nil || fallback == "" {
+		return fallback, err
 	}
-	slices.SortFunc(result, func(a, b openWorkspace) int { return cmp.Compare(a.Key, b.Key) })
-	return result
-}
-
-func (m *manager) handleOpenWorkspaces(w http.ResponseWriter, r *http.Request) {
-	m.mu.Lock()
-	result := m.openWorkspaceSnapshotLocked()
-	m.mu.Unlock()
-	writeJSON(w, http.StatusOK, result)
+	dir := fallback
+	if suffix, ok := strings.CutPrefix(dir, "~/"); ok {
+		dir = filepath.Join(home, suffix)
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return fallback, nil
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return fallback, nil
+	}
+	if resolved, err := filepath.EvalSymlinks(home); home != "" && err == nil {
+		home = resolved
+	}
+	if real == home {
+		return "", nil
+	}
+	if !slices.Contains(strings.Split(real, "/"), ".git") {
+		for current := real; current != home; current = filepath.Dir(current) {
+			marker, err := os.Stat(filepath.Join(current, ".git"))
+			if err == nil && (marker.IsDir() || marker.Mode().IsRegular()) {
+				return displayCwd(current, home), nil
+			}
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fallback, nil
+			}
+			if current == filepath.Dir(current) {
+				break
+			}
+		}
+	}
+	return displayCwd(real, home), nil
 }
 
 type workspaceCloseResult struct {
-	Key        string          `json:"key"`
-	ClosedIDs  []string        `json:"closedIds"`
-	FailedIDs  []string        `json:"failedIds,omitempty"`
-	Removed    bool            `json:"removed"`
-	Workspaces []openWorkspace `json:"workspaces"`
-	Error      string          `json:"error,omitempty"`
+	Key       string   `json:"key"`
+	ClosedIDs []string `json:"closedIds"`
+	FailedIDs []string `json:"failedIds,omitempty"`
+	Removed   bool     `json:"removed"`
+	Error     string   `json:"error,omitempty"`
 }
 
 func (m *manager) handleCloseWorkspace(w http.ResponseWriter, r *http.Request) {
@@ -108,32 +122,33 @@ func (m *manager) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	home, _ := os.UserHomeDir()
-	m.mu.Lock()
-	recent := maps.Clone(m.openWorkspaces)
-	delete(recent, "")
+	recent := make(map[string]time.Time)
 	for _, t := range terms {
-		if !filepath.IsAbs(t.cwd()) {
+		dir := t.Cwd
+		if t.localLive() {
+			dir = t.cwd()
+		}
+		if !filepath.IsAbs(dir) {
 			continue
 		}
-		key := displayCwd(filepath.Clean(t.cwd()), home)
-		if key == "~" {
+		if _, err := workspaceDir(dir); err != nil {
+			continue
+		}
+		key, err := resolveWorkspaceKey(dir, home)
+		if err != nil || key == "" {
 			continue
 		}
 		when := time.UnixMilli(max(t.CreatedMS, t.StatusMS, t.FinishedMS))
+		m.mu.Lock()
 		if s := m.sessions[t.Address]; s != nil && s.view.LastActive.After(when) {
 			when = s.view.LastActive
 		}
+		m.mu.Unlock()
 		if when.After(recent[key]) {
 			recent[key] = when
 		}
 	}
-	m.mu.Unlock()
-	out := make([]string, 0, len(recent))
-	for key := range recent {
-		if _, err := workspaceDir(key); err == nil {
-			out = append(out, key)
-		}
-	}
+	out := slices.AppendSeq(make([]string, 0, len(recent)), maps.Keys(recent))
 	slices.SortFunc(out, func(a, b string) int { return cmp.Or(recent[b].Compare(recent[a]), strings.Compare(a, b)) })
 	writeJSON(w, 200, out)
 }
@@ -142,7 +157,7 @@ func (m *manager) closeWorkspace(ctx context.Context, key, home string, expected
 	result := workspaceCloseResult{Key: key, ClosedIDs: []string{}}
 	reply := func(status int, message string) (int, workspaceCloseResult) {
 		result.Error = message
-		result.Workspaces = m.openWorkspaceSnapshotLocked()
+
 		return status, result
 	}
 	c := m.backend()
@@ -159,7 +174,7 @@ func (m *manager) closeWorkspace(ctx context.Context, key, home string, expected
 	live := map[string]coreTerminal{}
 	for _, t := range terms {
 		live[t.Address] = t
-		k, err := normalizeWorkspaceKey(t.cwd(), home)
+		k, err := resolveWorkspaceKey(t.cwd(), home)
 		if err != nil || t.cwd() == "" {
 			return reply(503, "无法确认会话 "+t.Address+" 的工作目录")
 		}
@@ -227,7 +242,7 @@ func (m *manager) closeWorkspace(ctx context.Context, key, home string, expected
 		return reply(409, conflict)
 	}
 	for _, t := range remaining {
-		k, err := normalizeWorkspaceKey(t.cwd(), home)
+		k, err := resolveWorkspaceKey(t.cwd(), home)
 		if err != nil || t.cwd() == "" {
 			return reply(503, "无法确认会话 "+t.Address+" 的工作目录")
 		}
@@ -239,10 +254,7 @@ func (m *manager) closeWorkspace(ctx context.Context, key, home string, expected
 		return reply(http.StatusInternalServerError, fmt.Sprintf("清理工作区 %q (%s): %v", key, m.store.path, err))
 	}
 
-	result.Removed = key != tempWorkspaceKey
-	if result.Removed {
-		delete(m.openWorkspaces, key)
-	}
+	result.Removed = true
 	workspaces := slices.DeleteFunc(slices.Clone(m.order.Workspaces), func(item string) bool { return item == key })
 	sessions := maps.Clone(m.order.Sessions)
 	delete(sessions, key)

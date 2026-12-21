@@ -16,6 +16,9 @@ const (
 )
 
 type eventStatus struct {
+	Cwd          string         `json:"cwd"`
+	Cmd          string         `json:"cmd"`
+	Workspace    string         `json:"workspace"`
 	SeenSeq      uint64         `json:"seenSeq"`
 	Parent       string         `json:"parent,omitempty"`
 	Harness      string         `json:"harness"`

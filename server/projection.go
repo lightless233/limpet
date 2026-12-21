@@ -113,8 +113,6 @@ type sessionView struct {
 	ID         string    `json:"id"`
 	Name       string    `json:"name"`
 	Template   string    `json:"template,omitempty"`
-	Cwd        string    `json:"cwd"`
-	Cmd        string    `json:"cmd"`
 	Created    time.Time `json:"created"`
 	LastActive time.Time `json:"lastActive"`
 	Attached   bool      `json:"attached"`
@@ -131,7 +129,7 @@ func seenSeq(t coreTerminal) uint64 {
 
 func projectTerminal(t coreTerminal, custom string) sessionView {
 	home, _ := os.UserHomeDir()
-	v := sessionView{ID: t.Address, Cwd: displayCwd(t.cwd(), home), Template: t.Template, Created: time.UnixMilli(t.CreatedMS).UTC()}
+	v := sessionView{ID: t.Address, eventStatus: eventStatus{Cwd: displayCwd(t.cwd(), home)}, Template: t.Template, Created: time.UnixMilli(t.CreatedMS).UTC()}
 	v.LastActive = v.Created
 	v.Parent = t.Parent
 	v.SeenSeq = seenSeq(t)
@@ -181,6 +179,15 @@ func projectTerminal(t coreTerminal, custom string) sessionView {
 }
 
 func (m *manager) updateLocked(t coreTerminal, broadcast bool) *liveSession {
+	if s := m.sessions[t.Address]; s != nil && s.term.cwd() == t.cwd() {
+		return m.updateWorkspaceLocked(t, s.view.Workspace, broadcast)
+	}
+	home, _ := os.UserHomeDir()
+	key, _ := resolveWorkspaceKey(t.cwd(), home)
+	return m.updateWorkspaceLocked(t, key, broadcast)
+}
+
+func (m *manager) updateWorkspaceLocked(t coreTerminal, key string, broadcast bool) *liveSession {
 	id := t.Address
 	s := m.sessions[id]
 	first := s == nil
@@ -189,6 +196,7 @@ func (m *manager) updateLocked(t coreTerminal, broadcast bool) *liveSession {
 		m.sessions[id] = s
 	}
 	v := projectTerminal(t, m.names[id])
+	v.Workspace = key
 	v.StatusSeq = s.view.StatusSeq
 	v.Attached = s.view.Attached
 	if !first {

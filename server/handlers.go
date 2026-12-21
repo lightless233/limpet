@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 )
 
@@ -242,12 +241,19 @@ func (m *manager) handleTemplates(w http.ResponseWriter, r *http.Request) {
 
 func (m *manager) handleList(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
-	client, version, removedVersion := m.client, m.version, m.removedVersion
+	m.obsSeq++
+	reqObs := m.obsSeq
+	client, listVersion, removedVersion := m.client, m.version, m.removedVersion
 	m.mu.Unlock()
 	terms, err := client.list(r.Context(), false)
 	if err != nil {
 		apiError(w, err)
 		return
+	}
+	home, _ := os.UserHomeDir()
+	keys := make([]string, len(terms))
+	for i, t := range terms {
+		keys[i], _ = resolveWorkspaceKey(t.cwd(), home)
 	}
 	items := make([]sessionView, 0, len(terms))
 	m.mu.Lock()
@@ -257,22 +263,28 @@ func (m *manager) handleList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	removed := m.removedVersion != removedVersion
-	for _, t := range terms {
+	for i, t := range terms {
 		s := m.sessions[t.Address]
 		// 列表在途时，不能用旧结果复活已结束的会话。
 		if removed && s == nil {
 			continue
 		}
-		if s != nil && s.view.StatusSeq > version {
+		// 等值快照也会淘汰旧列表，不依赖展示版本是否变化。
+		if s != nil && reqObs < s.fgObs {
+			items = append(items, s.view)
+			continue
+		}
+		if s != nil && s.view.StatusSeq > listVersion {
 			// 增量事件可能没有 cwd，仍需合并本次静默 cd 刷新。
 			if t.Foreground.PID == s.term.Foreground.PID && t.Foreground.Cwd != "" {
 				fresh := s.term
 				fresh.Foreground.Cwd = t.Foreground.Cwd
-				s = m.updateLocked(fresh, true)
+				s = m.updateWorkspaceLocked(fresh, keys[i], true)
 			}
 		} else {
-			s = m.updateLocked(t, true)
+			s = m.updateWorkspaceLocked(t, keys[i], true)
 		}
+		s.fgObs = reqObs
 		items = append(items, s.view)
 	}
 	m.mu.Unlock()
@@ -310,7 +322,7 @@ func (m *manager) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	home, _ := os.UserHomeDir()
-	key, err := normalizeWorkspaceKey(cwd, home)
+	key, err := resolveWorkspaceKey(cwd, home)
 	if err != nil {
 		badRequest(w, err.Error())
 		return
@@ -380,24 +392,15 @@ func (m *manager) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	firstMessage := t.FirstMessage
-	updated := time.Now().UTC()
-	if key == tempWorkspaceKey {
-		updated = time.Time{}
-	}
-	savedName := name
-	if !t.localLive() {
-		savedName = ""
-	}
 	m.mu.Lock()
-	err = m.store.saveSession(t.Address, savedName, key, updated)
-	if err == nil {
-		if savedName != "" {
-			m.names[t.Address] = savedName
+	if t.localLive() {
+		if name != "" {
+			err = m.store.saveName(t.Address, name)
+			if err == nil {
+				m.names[t.Address] = name
+			}
 		}
-		if !updated.IsZero() {
-			m.openWorkspaces[key] = updated
-		}
-		if s := m.sessions[t.Address]; t.localLive() && s != nil {
+		if s := m.sessions[t.Address]; s != nil {
 			t = s.term
 		}
 	}
@@ -444,7 +447,7 @@ func (m *manager) handleRename(w http.ResponseWriter, r *http.Request) {
 	case m.nameTakenLocked(name, id):
 		err = errDuplicate
 	default:
-		err = m.store.saveSession(id, name, "", time.Time{})
+		err = m.store.saveName(id, name)
 		if err == nil {
 			m.names[id] = name
 			if s := m.sessions[id]; s != nil {

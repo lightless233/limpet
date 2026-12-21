@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, toRaw, useId, useTemplateRef, watch } from 'vue'
-import { formatCompactTime, formatRelativeTime, groupSessions, parseValidTime, workspaceSessionIds, undeliveredTask, type CreatedSession, TEMP_WORKSPACE_KEY, workspaceKey, type SessionItem, type SessionOrder, type WorkspaceGroup, type useSessions } from '../sessions'
+import { formatCompactTime, formatRelativeTime, groupSessions, parseValidTime, workspaceSessionIds, undeliveredTask, type CreatedSession, type SessionItem, type SessionOrder, type WorkspaceGroup, type useSessions } from '../sessions'
 import { visibleStatus } from '../attention'
 import { aggregateSidebarStatus, toggleWorkspaces, workspaceColor } from '../sidebar-layout'
 import { resolvedTheme, toggleTheme } from '../theme'
@@ -14,18 +14,16 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ open: [id: string, name: string]; toggleSidebar: [] }>()
 const { sessions, loading, refreshing, loadError, authExpired, request, refresh, order, saveOrder, resetOrder,
-  endSession, unread, completions, openWorkspaces, closeWorkspace } = props.store
+  endSession, unread, completions, closeWorkspace } = props.store
 const busy = ref(false)
 const closing = ref(new Set<string>())
 const closingWorkspaces = ref(new Set<string>())
 const closeError = ref('')
 const createError = ref('')
 const creating = ref(new Set<string>())
+const homeBusy = computed(() => createBlocked(''))
 const dragOrder = shallowRef<SessionOrder>()
-const workspaces = computed(() => groupSessions(sessions.value, order.value, {
-  includeEmptyTemp: true, includeEmptyWorkspaces: true, openWorkspaces: openWorkspaces.value, frozen: dragOrder.value,
-}))
-const railWorkspaces = computed(() => groupSessions(sessions.value, order.value, { openWorkspaces: openWorkspaces.value }))
+const workspaces = computed(() => groupSessions(sessions.value, order.value, { frozen: dragOrder.value }))
 const sidebar = useTemplateRef<HTMLElement>('sidebar')
 const createButton = useTemplateRef<HTMLButtonElement>('createButton')
 const expandSidebar = useTemplateRef<HTMLButtonElement>('expandSidebar')
@@ -91,7 +89,7 @@ async function resetToTimeOrder() {
   }
 }
 
-// 细指针直拖行，粗指针仅在手柄上起拖。临时工作区永远沉底，组内会话可以排序。
+// 细指针直拖行，粗指针仅在手柄上起拖。
 interface DragVisual {
   kind: 'session' | 'workspace'
   groupKey: string // 会话拖拽：所属工作区 key；工作区拖拽：''
@@ -207,8 +205,7 @@ watch(() => drag.value && !dragSourceValid(drag.value), (invalid) => { if (inval
 function computeInsertIndex(listEl: HTMLElement | null, y: number, kind: 'session' | 'workspace'): number {
   if (!listEl) return -1
   const selector = kind === 'session' ? ':scope > li[data-session-id]' : ':scope > section[data-workspace-key]'
-  const rows = [...listEl.querySelectorAll(selector)].filter((el) =>
-    kind === 'session' || (el as HTMLElement).dataset.workspaceKey !== TEMP_WORKSPACE_KEY)
+  const rows = [...listEl.querySelectorAll(selector)]
   let index = rows.length
   for (let i = 0; i < rows.length; i++) {
     const rect = rows[i].getBoundingClientRect()
@@ -246,7 +243,7 @@ function commitDrag(visual: DragVisual, index: number) {
     void saveOrderSafe({ workspaces: [...order.value.workspaces], sessions: { ...order.value.sessions, [visual.groupKey]: ids } })
     return
   }
-  const keys = workspaces.value.filter((g) => g.key !== TEMP_WORKSPACE_KEY).map((g) => g.key)
+  const keys = workspaces.value.map((g) => g.key)
   const from = keys.indexOf(visual.id)
   if (from < 0) return
   let to = index <= from ? index : index - 1
@@ -272,15 +269,14 @@ function isDraggingSession(groupKey: string, id: string): boolean {
   return !!d?.active && d.kind === 'session' && d.groupKey === groupKey && d.id === id
 }
 
-function workspaceBefore(groupKey: string, i: number): boolean {
+function workspaceBefore(i: number): boolean {
   const d = drag.value
-  return d?.kind === 'workspace' && groupKey !== TEMP_WORKSPACE_KEY && d.index === i
+  return d?.kind === 'workspace' && d.index === i
 }
 
-// 工作区拖拽的「插到最后」指示：普通组数量（渲染列表去掉沉底的临时工作区）。
-function workspaceAfter(groupKey: string, i: number, total: number): boolean {
+function workspaceAfter(i: number, total: number): boolean {
   const d = drag.value
-  return d?.kind === 'workspace' && groupKey !== TEMP_WORKSPACE_KEY && d.index >= total - 1 && i === total - 2
+  return d?.kind === 'workspace' && d.index >= total && i === total - 1
 }
 
 function isDraggingWorkspace(key: string): boolean {
@@ -328,7 +324,7 @@ watch([() => props.activeId, () => activeWorkspace.value?.key], ([id, key]) => {
 const presets = [
   { id: 'shell', label: 'Shell', flag: '' },
   { id: 'codex', label: 'Codex', flag: '--no-daemon --yolo' },
-  { id: 'agy', label: 'Agy', flag: '--dangerously-skip-permissions' },
+  { id: 'agy', label: 'agy', flag: '--dangerously-skip-permissions' },
 ] as const
 type Preset = typeof presets[number]['id']
 const templates = ref<{ name: string; description: string }[]>([])
@@ -336,21 +332,35 @@ const delivery = ref<ReturnType<typeof undeliveredTask>>()
 const deliveryDialog = useTemplateRef<HTMLDialogElement>('deliveryDialog')
 const copyTaskButton = useTemplateRef<HTMLButtonElement>('copyTaskButton')
 
-async function loadTemplates() {
-  templates.value = []
+async function loadOptions(target: MenuTarget | Action, kind: 'templates' | 'workspaces') {
   try {
-    const response = await request('/api/templates', { signal: AbortSignal.timeout(3000) })
-    templates.value = response?.ok ? await response.json() : []
+    const response = await request('/api/' + kind, { signal: AbortSignal.timeout(3000) })
+    if (!response?.ok) return
+    const options = await response.json()
+    if (authExpired.value) return
+    if ('trigger' in target) {
+      if (menuTarget.value !== target || !actionMenu.value?.matches(':popover-open')) return
+    } else if (toRaw(action.value) !== target || !dialog.value?.open) return
+    if (kind === 'templates') templates.value = options
+    else workspaceHistory.value = options
   } catch {
-    templates.value = []
+    // 可选项加载失败时仍可使用预设和手动目录。
+    return
+  }
+  await nextTick()
+  if ('trigger' in target && menuTarget.value === target && actionMenu.value?.matches(':popover-open')) {
+    positionActionMenu(actionMenu.value, target.trigger)
   }
 }
 const workspaceHistory = ref<string[]>([])
 const workspaceListId = useId()
 const actionMenuId = useId()
 const actionMenu = useTemplateRef<HTMLDivElement>('actionMenu')
-type MenuTarget = { groupKey: string; trigger: HTMLButtonElement } &
-  ({ kind: 'session'; sessionId: string } | { kind: 'workspace-create' | 'workspace-actions' })
+type MenuTarget = { trigger: HTMLButtonElement } & (
+  { kind: 'header-create'; groupKey?: never } |
+  { kind: 'session'; sessionId: string; groupKey: string } |
+  { kind: 'workspace-create' | 'workspace-actions'; groupKey: string }
+)
 const menuTarget = shallowRef<MenuTarget>()
 const menuGroup = computed(() => workspaces.value.find((group) => group.key === menuTarget.value?.groupKey))
 const menuSession = computed(() => {
@@ -359,8 +369,8 @@ const menuSession = computed(() => {
 })
 let returnMenuFocus = false
 
-function restoreActionFocus(trigger: HTMLButtonElement, fallback?: HTMLButtonElement | null) {
-  const destination = [trigger, fallback, createButton.value, collapseSidebar.value, expandSidebar.value]
+function restoreActionFocus(trigger: HTMLButtonElement) {
+  const destination = [trigger, createButton.value, collapseSidebar.value, expandSidebar.value]
     .find((button) => button?.isConnected && !button.disabled && button.getClientRects().length)
   destination?.focus({ preventScroll: true })
 }
@@ -409,12 +419,18 @@ async function toggleActionMenu(event: MouseEvent, target: MenuTarget, point?: {
   }
   const focusItem = (!point && event.detail === 0) || el.contains(document.activeElement)
   returnMenuFocus = false
+  if (target.kind === 'header-create' || target.kind === 'workspace-create') {
+    templates.value = []
+    workspaceHistory.value = []
+  }
   menuTarget.value = target
   hideTip()
   await nextTick()
   if (menuTarget.value !== target) return
   if (!el.matches(':popover-open')) el.showPopover({ source: trigger })
   positionActionMenu(el, trigger, point)
+  if (target.kind === 'header-create' || target.kind === 'workspace-create') void loadOptions(target, 'templates')
+  if (target.kind === 'header-create') void loadOptions(target, 'workspaces')
   if (focusItem) el.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true })
 }
 
@@ -438,14 +454,6 @@ function positionActionMenu(el: HTMLElement, trigger: HTMLElement, point?: { x: 
 }
 
 function toggleWorkspaceMenu(event: MouseEvent, groupKey: string, kind: 'workspace-create' | 'workspace-actions') {
-  if (kind === 'workspace-create') {
-    void loadTemplates().then(async () => {
-      await nextTick()
-      const menu = actionMenu.value
-      const target = menuTarget.value
-      if (menu?.matches(':popover-open') && target?.kind === 'workspace-create') positionActionMenu(menu, target.trigger)
-    })
-  }
   return toggleActionMenu(event, { kind, groupKey, trigger: event.currentTarget as HTMLButtonElement })
 }
 
@@ -457,12 +465,13 @@ watch(() => {
   const target = menuTarget.value
   const group = menuGroup.value
   if (!target) return false
-  if (props.isRail || authExpired.value || !group || closingWorkspaces.value.has(target.groupKey)) return true
+  if (props.isRail || authExpired.value) return true
+  if (target.kind === 'header-create') return false
+  if (!group || closingWorkspaces.value.has(target.groupKey)) return true
   if (target.kind === 'session') {
     return !menuSession.value || closing.value.has(target.sessionId) || collapsed.value.has(target.groupKey)
   }
-  return target.kind === 'workspace-create' ? creating.value.has(target.groupKey)
-    : target.groupKey === TEMP_WORKSPACE_KEY && !hasTempSessions.value
+  return target.kind === 'workspace-create' && creating.value.has(target.groupKey)
 }, (invalid) => { if (invalid) closeActionMenu() })
 
 let sidebarObserver: ResizeObserver
@@ -491,40 +500,54 @@ onBeforeUnmount(() => {
   window.removeEventListener('click', suppressDragClick, true)
 })
 
-async function requestCreate(name: string, cwd: string, preset: Preset, template = '', task = ''): Promise<CreatedSession | undefined> {
-  const res = await request('/api/term', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: name.trim(), cwd, ...(template ? { template, task } : { preset }) }),
-  })
-  if (!res) return
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}))
-    throw new Error(data.error ?? 'HTTP ' + res.status)
+function createKey(cwd: string) {
+  return cwd === '~' || !cwd.trim() ? '' : cwd
+}
+
+function createBlocked(cwd: string) {
+  const key = createKey(cwd)
+  return creating.value.has(key) || closingWorkspaces.value.has(key)
+}
+
+async function requestCreate(cwd: string, preset: Preset, template = '', task = ''): Promise<CreatedSession | undefined> {
+  if (authExpired.value || createBlocked(cwd)) return
+  const key = createKey(cwd)
+  creating.value.add(key)
+  createError.value = ''
+  try {
+    const res = await request('/api/term', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cwd: key || '~', ...(template ? { template, task } : { preset }) }),
+    })
+    if (!res || authExpired.value) return
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}))
+      throw new Error(data.error ?? 'HTTP ' + res.status)
+    }
+    return await res.json()
+  } finally {
+    creating.value.delete(key)
   }
-  return res.json()
 }
 
 function openCreated(created: CreatedSession, task = '') {
-  setCollapsed(workspaceKey(created.cwd), false)
   emit('open', created.id, created.name)
-  delivery.value = undeliveredTask(created, task)
-  if (delivery.value) void nextTick(() => deliveryDialog.value?.showModal())
+  const failed = undeliveredTask(created, task)
+  if (failed) {
+    delivery.value = failed
+    void nextTick(() => deliveryDialog.value?.showModal())
+  }
   void refresh({ silent: true })
 }
 
-async function selectPreset(preset: Preset, cwd: string) {
-  closeActionMenu()
-  if (creating.value.has(cwd) || closingWorkspaces.value.has(cwd) || authExpired.value) return
-  creating.value.add(cwd)
-  createError.value = ''
+async function quickCreate(preset: Preset = 'shell', cwd = '~') {
+  closeActionMenu(false)
   try {
-    const created = await requestCreate('', cwd, preset)
+    const created = await requestCreate(cwd, preset)
     if (created) openCreated(created)
   } catch (error) {
     createError.value = '新建失败：' + (error instanceof Error ? error.message : String(error))
-  } finally {
-    creating.value.delete(cwd)
   }
 }
 
@@ -617,9 +640,9 @@ onBeforeUnmount(() => {
   hideTip()
 })
 
-type Action = { mode: 'create'; name: string; cwd: string; preset: Preset; template: string; task: string } |
+type Action = { mode: 'create'; cwd: string; preset: Preset; template: string; task: string } |
   { mode: 'rename' | 'close'; id: string; name: string } |
-  { mode: 'close-workspace'; key: string; title: string } |
+  { mode: 'close-workspace'; key: string; title: string; expectedIds: string[]; stale: boolean } |
   { mode: 'details'; id: string; snapshot: SessionItem }
 const action = ref<Action | null>(null)
 const actionError = ref('')
@@ -630,30 +653,53 @@ const actionTitle = computed(() => {
     case 'create': return '新建会话'
     case 'rename': return '重命名会话'
     case 'close': return '关闭会话'
-    case 'close-workspace': return action.value.key === TEMP_WORKSPACE_KEY ? '关闭全部临时会话' : '关闭工作区'
+    case 'close-workspace': return '关闭全部会话'
     case 'details': return '会话详情'
     default: return ''
   }
 })
-const hasTempSessions = computed(() => workspaceSessionIds(sessions.value, TEMP_WORKSPACE_KEY).length > 0)
 const workspaceToClose = computed(() => {
   const current = action.value
   if (current?.mode === 'close-workspace') return workspaces.value.find((group) => group.key === current.key)
 })
 const confirmingClose = computed(() => action.value?.mode === 'close' || action.value?.mode === 'close-workspace')
 const workspaceCloseBusy = computed(() => action.value?.mode === 'close-workspace' && closingWorkspaces.value.has(action.value.key))
+const targetsToClose = computed(() => {
+  const current = action.value
+  if (current?.mode !== 'close-workspace') return []
+  return workspaceSessionIds(sessions.value, current.key)
+})
+
+watch([targetsToClose, workspaceToClose], ([ids, group]) => {
+  const current = action.value
+  if (current?.mode !== 'close-workspace') return
+  if (!group || ids.length !== current.expectedIds.length || ids.some(id => !current.expectedIds.includes(id))) {
+    current.stale = true
+  }
+}, { flush: 'sync' })
+
+function refreshTargets() {
+  const current = action.value
+  if (current?.mode !== 'close-workspace' || !workspaceToClose.value) return
+  current.expectedIds = targetsToClose.value
+  current.title = workspaceToClose.value.title
+  current.stale = false
+  actionError.value = ''
+}
+
 const workspaceCloseMessage = computed(() => {
   const current = action.value
   if (current?.mode !== 'close-workspace') return ''
-  const group = workspaceToClose.value
-  const count = workspaceSessionIds(sessions.value, current.key).length
-  if (current.key === TEMP_WORKSPACE_KEY) {
-    return count ? `关闭临时工作区中的全部 ${count} 个会话会终止其进程，临时工作区本身仍会保留。`
-      : '临时工作区当前没有会话，临时工作区本身仍会保留。'
-  }
-  const title = group?.title ?? current.title
-  return count ? `关闭工作区「${title}」会同时关闭其中的 ${count} 个会话并终止其进程，并从侧边栏移除该工作区。`
-    : `将工作区「${title}」从侧边栏移除？之后在该目录新建会话时会重新显示。`
+  const visible = workspaceToClose.value?.items ?? []
+  const elsewhere = current.expectedIds.filter(id => !visible.some(item => item.id === id))
+  const names = elsewhere.map(id => {
+    const name = sessions.value.find(item => item.id === id)?.name
+    return name ? `${name} (${id})` : id
+  })
+  let text = `关闭工作区「${current.title}」的全部 ${current.expectedIds.length} 个会话将终止其进程。`
+  if (names.length) text += '包括在其他工作区展示的子会话：' + names.join('、') + '。'
+  if (visible.some(item => !current.expectedIds.includes(item.id))) text += '随父会话显示在本组的其他工作区子会话不在关闭范围内。'
+  return text
 })
 const liveDetails = computed(() => {
   const current = action.value
@@ -683,7 +729,10 @@ function selectWorkspaceClose() {
   const target = menuTarget.value
   if (!group || target?.kind !== 'workspace-actions' || closingWorkspaces.value.has(group.key)) return
   closeActionMenu(true)
-  void openAction({ mode: 'close-workspace', key: group.key, title: group.title }, target.trigger)
+  void openAction({
+    mode: 'close-workspace', key: group.key, title: group.title,
+    expectedIds: workspaceSessionIds(sessions.value, group.key), stale: false,
+  }, target.trigger)
 }
 
 const copyFeedback = shallowRef<{ button: HTMLButtonElement; text: string }>()
@@ -919,45 +968,31 @@ async function openAction(next: Action, trigger?: HTMLButtonElement) {
   if (toRaw(action.value) === next && !dialog.value?.open) dialog.value?.showModal()
 }
 
-function openWorkspaceCreate(template = '') {
+async function openCreate(template = '') {
   const target = menuTarget.value
-  if (target?.kind !== 'workspace-create' || closingWorkspaces.value.has(target.groupKey)) return
-  closeActionMenu()
-  void openCreate('shell', target.groupKey, target.trigger, template)
-}
-
-async function openCreate(preset: Preset = 'shell', cwd = '', trigger?: HTMLButtonElement, template = '') {
-  const next: Action = { mode: 'create', name: '', cwd, preset, template, task: '' }
-  if (!template) void loadTemplates()
-  workspaceHistory.value = []
-  await openAction(next, trigger)
+  if (target?.kind !== 'workspace-create' && target?.kind !== 'header-create') return
+  closeActionMenu(false)
+  const next: Action = { mode: 'create', cwd: target.groupKey || '~', preset: 'shell', template, task: '' }
+  await openAction(next, target.trigger)
   if (toRaw(action.value) !== next) return
-  try {
-    const res = await request('/api/workspaces')
-    if (!res?.ok) return
-    const paths: string[] = await res.json()
-    if (toRaw(action.value) === next) workspaceHistory.value = paths
-  } catch { /* Workspace history is optional. */ }
+  if (!template) void loadOptions(next, 'templates')
+  void loadOptions(next, 'workspaces')
 }
 
-defineExpose({ openCreate })
+defineExpose({ quickCreate, homeBusy })
 
 function onDialogClose() {
   const el = dialog.value
   if (!el || el.open) return
   el.returnValue = ''
   const trigger = dialogTrigger
-  const fromTemp = action.value?.mode === 'close-workspace' && action.value.key === TEMP_WORKSPACE_KEY
   resetDirBrowser()
   action.value = null
   dialogTrigger = undefined
   if (trigger) void nextTick(() => {
     if (authExpired.value || action.value || menuTarget.value ||
         document.querySelector('dialog[open], [popover]:not([role="tooltip"]):popover-open')) return
-    const tempCreate = fromTemp
-      ? sidebar.value?.querySelector<HTMLButtonElement>('.workspace-group-temporary .workspace-menu-trigger')
-      : undefined
-    restoreActionFocus(trigger, tempCreate)
+    restoreActionFocus(trigger)
   })
 }
 
@@ -981,15 +1016,14 @@ async function submitAction() {
     return
   }
   if (current.mode === 'close-workspace') {
-    const { key } = current
-    if (closingWorkspaces.value.has(key)) return
-    const expectedIds = workspaceSessionIds(sessions.value, key)
+    const { key, expectedIds } = current
+    if (current.stale || closingWorkspaces.value.has(key)) return
     closingWorkspaces.value.add(key)
     actionError.value = ''
     closeError.value = ''
     try {
       if (await closeWorkspace(key, expectedIds)) {
-        if (key !== TEMP_WORKSPACE_KEY) setCollapsed(key, false)
+        setCollapsed(key, false)
         if (action.value === current) dialog.value?.close()
       }
     } catch (error) {
@@ -1006,8 +1040,8 @@ async function submitAction() {
   actionError.value = ''
   try {
     if (current.mode === 'create') {
-      const { name, cwd, preset, template, task } = current
-      const created = await requestCreate(name, cwd, preset, template, task)
+      const { cwd, preset, template, task } = current
+      const created = await requestCreate(cwd, preset, template, task)
       if (created) {
         if (action.value === current) dialog.value?.close()
         openCreated(created, task)
@@ -1073,8 +1107,9 @@ function fmtTime(iso: string) {
         <button ref="expandSidebar" class="icon-btn rail-tool" aria-label="展开侧边栏" title="展开侧边栏" @click="toggleSidebar">
           <AppIcon name="panelOpen" :size="18" />
         </button>
-        <button v-if="!authExpired" class="icon-btn rail-tool" aria-label="新建会话" title="新建会话" @click="openCreate()">
-          <AppIcon name="add" :size="18" />
+        <button v-if="!authExpired" class="icon-btn rail-tool" aria-label="新建会话" title="新建会话"
+          :disabled="homeBusy" :aria-busy="creating.has('')" @click="quickCreate()">
+          <AppIcon :name="creating.has('') ? 'activity' : 'add'" :size="18" />
         </button>
       </header>
       <div class="rail-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain py-2" @scroll.passive="hideTip">
@@ -1087,7 +1122,7 @@ function fmtTime(iso: string) {
             :title="railError" @click="toggleSidebar">
             <AppIcon name="alert" :size="18" />
           </button>
-          <section v-for="group in railWorkspaces" :key="group.key" :aria-label="group.title" class="rail-group">
+          <section v-for="group in workspaces" :key="group.key" :aria-label="group.title" class="rail-group">
             <button v-if="collapsed.has(group.key)" type="button" class="rail-folder"
               :aria-label="`${group.title}，${group.items.length} 个会话`"
               :aria-describedby="tip?.kind === 'workspace' && tip.group.key === group.key ? railTipId : undefined"
@@ -1136,10 +1171,18 @@ function fmtTime(iso: string) {
           :aria-label="bulkLabel" :title="bulkLabel" @click="toggleAll">
           <AppIcon :name="bulk.collapse ? 'collapseAll' : 'expandAll'" :size="14" />
         </button>
-        <button v-if="!authExpired" ref="createButton" type="button" aria-label="新建会话"
-          class="sidebar-create" @click="openCreate()">
-          <AppIcon name="add" :size="12" /> 新建
-        </button>
+        <div v-if="!authExpired" class="sidebar-create">
+          <button ref="createButton" type="button" aria-label="新建会话" :disabled="homeBusy"
+            :aria-busy="creating.has('')" @click="quickCreate()">
+            <AppIcon v-if="creating.has('')" name="activity" :size="12" class="motion-safe:animate-spin" />
+            <AppIcon v-else name="add" :size="12" /> 新建
+          </button>
+          <button type="button" aria-label="更多新建选项" :popovertarget="actionMenuId"
+            :aria-expanded="menuTarget?.kind === 'header-create'"
+            @click="toggleActionMenu($event, { kind: 'header-create', trigger: $event.currentTarget as HTMLButtonElement })">
+            <AppIcon name="down" :size="14" />
+          </button>
+        </div>
         <button ref="collapseSidebar" type="button" class="icon-btn hidden lg:inline-flex"
           aria-label="收起侧边栏" title="收起侧边栏" @click="toggleSidebar">
           <AppIcon name="panelClose" :size="14" />
@@ -1174,13 +1217,12 @@ function fmtTime(iso: string) {
       <section v-for="(group, index) in workspaces" :key="group.key" :data-workspace-key="group.key"
         class="workspace-group min-w-0"
         :class="{
-          'workspace-group-temporary': group.key === TEMP_WORKSPACE_KEY,
           'drag-dragging': isDraggingWorkspace(group.key),
-          'drag-target-before': workspaceBefore(group.key, index),
-          'drag-target-after': workspaceAfter(group.key, index, workspaces.length),
+          'drag-target-before': workspaceBefore(index),
+          'drag-target-after': workspaceAfter(index, workspaces.length),
         }">
         <div class="workspace-heading relative flex min-w-0 items-center"
-          @pointerdown="group.key !== TEMP_WORKSPACE_KEY && startDrag($event, { kind: 'workspace', key: group.key })">
+          @pointerdown="startDrag($event, { kind: 'workspace', key: group.key })">
           <h2 class="min-w-0 flex-1">
             <button type="button" class="workspace-toggle flex w-full min-w-0 items-center text-left"
               :aria-expanded="!collapsed.has(group.key)" :aria-controls="workspaceListId + '-' + index"
@@ -1202,10 +1244,10 @@ function fmtTime(iso: string) {
               <AppIcon v-if="creating.has(group.key)" name="activity" :size="14" class="motion-safe:animate-spin" />
               <AppIcon v-else name="add" :size="14" />
             </button>
-            <span v-if="group.key !== TEMP_WORKSPACE_KEY" class="drag-handle" aria-hidden="true">
+            <span class="drag-handle" aria-hidden="true">
               <AppIcon name="grip" :size="14" />
             </span>
-            <button v-if="group.key !== TEMP_WORKSPACE_KEY || hasTempSessions" type="button"
+            <button type="button"
               class="icon-btn-inline row-action-trigger workspace-actions-trigger"
               :aria-label="`工作区操作：${group.title}`" :popovertarget="actionMenuId"
               :aria-expanded="menuTarget?.groupKey === group.key && menuTarget.kind === 'workspace-actions'"
@@ -1280,28 +1322,40 @@ function fmtTime(iso: string) {
           <AppIcon name="close" :size="14" /> 关闭会话
         </button>
       </div>
-      <div v-else-if="menuGroup && menuTarget?.kind === 'workspace-create'" :key="menuGroup.key" class="grid">
-        <button v-for="preset in presets" :key="preset.id" type="button"
-          class="action-item min-w-0" @click="selectPreset(preset.id, menuGroup.key)">
-          <span class="shrink-0">{{ preset.label }}</span>
+      <div v-else-if="menuTarget?.kind === 'header-create' || menuTarget?.kind === 'workspace-create'" class="grid min-w-0">
+        <span v-if="menuTarget.kind === 'header-create'" class="menu-caption">在 ~ 启动</span>
+        <button v-for="preset in presets" :key="preset.id" type="button" class="action-item"
+          :disabled="createBlocked(menuTarget.groupKey ?? '')"
+          @click="quickCreate(preset.id, menuTarget.groupKey)">
+          <HarnessIcon :command="preset.id" /> {{ preset.label }}
           <span v-if="preset.flag" class="min-w-0 wrap-anywhere text-[length:var(--limpet-size-meta)] text-[var(--limpet-subtle)] [font-family:var(--limpet-mono)]">{{ preset.flag }}</span>
         </button>
-        <template v-if="templates.length">
+        <template v-if="menuTarget.kind === 'header-create' && workspaceHistory.length">
           <hr class="action-divider" />
-          <span class="px-2 py-1 text-xs text-[var(--limpet-muted)]">hc 模板</span>
-          <button v-for="entry in templates" :key="entry.name" type="button" class="action-item min-w-0"
-            @click="openWorkspaceCreate(entry.name)">
-            <span class="truncate">{{ entry.name }}</span>
+          <span class="menu-caption">最近目录</span>
+          <button v-for="path in workspaceHistory.slice(0, 5)" :key="path" type="button"
+            class="action-item min-w-0" :disabled="createBlocked(path)" @click="quickCreate('shell', path)">
+            <AppIcon name="folder" :size="14" /><bdi class="truncate" :title="path">{{ path }}</bdi>
           </button>
         </template>
-        <hr class="action-divider" />
-        <button type="button" class="action-item" @click="openWorkspaceCreate()">
-          <AppIcon name="add" :size="14" /> 自定义新建…
-        </button>
+        <template v-if="templates.length">
+          <hr class="action-divider" />
+          <span class="menu-caption">hc 模板</span>
+          <button v-for="entry in templates" :key="entry.name" type="button" class="action-item min-w-0"
+            @click="openCreate(entry.name)">
+            <HarnessIcon :command="entry.name" /><span class="truncate">{{ entry.name }}</span>
+          </button>
+        </template>
+        <template v-if="menuTarget.kind === 'header-create'">
+          <hr class="action-divider" />
+          <button type="button" class="action-item" @click="openCreate()">
+            <AppIcon name="folderPlus" :size="14" /> 指定目录新建…
+          </button>
+        </template>
       </div>
       <div v-else-if="menuGroup && menuTarget?.kind === 'workspace-actions'" class="grid">
         <button type="button" class="action-item action-danger" @click="selectWorkspaceClose">
-          <AppIcon name="close" :size="14" /> {{ menuGroup.key === TEMP_WORKSPACE_KEY ? '关闭全部临时会话' : '关闭工作区' }}
+          <AppIcon name="close" :size="14" /> 关闭全部会话
         </button>
       </div>
     </div>
@@ -1499,15 +1553,22 @@ function fmtTime(iso: string) {
             </button>
           </div>
         </template>
-        <input v-if="action.mode === 'create' || action.mode === 'rename'" v-model="action.name" autofocus autocomplete="off" spellcheck="false" enterkeyhint="done"
+        <input v-if="action.mode === 'rename'" v-model="action.name" autofocus autocomplete="off" spellcheck="false" enterkeyhint="done"
           class="min-w-0 rounded-md border border-[var(--limpet-line)] bg-[var(--limpet-canvas)] px-3 py-2 focus-visible:outline-[var(--limpet-accent)]"
-          aria-label="会话名" :placeholder="action.mode === 'create' ? '会话名（留空自动生成）' : '输入新的会话名'"
+          aria-label="会话名" placeholder="输入新的会话名"
           @keydown.enter="preventComposingSubmit" />
+        <p v-if="action.mode === 'close-workspace' && action.stale && !workspaceCloseBusy" role="alert" class="text-[var(--limpet-danger)]">
+          {{ workspaceToClose ? '会话已变动，请刷新后重新确认。' : '工作区已消失，请关闭窗口。' }}
+        </p>
         <p v-if="actionError" role="alert" class="wrap-anywhere text-[length:var(--limpet-size-ui)] text-[var(--limpet-danger)]">{{ actionError }}</p>
         <div class="flex justify-end gap-2 text-[length:var(--limpet-size-ui)]">
           <button v-if="confirmingClose" type="button" class="control" autofocus @click="dialog?.close()">取消</button>
           <button v-else type="button" class="control" @click="dialog?.close()">取消</button>
-          <button type="submit" class="control" :class="confirmingClose ? 'control-danger' : 'control-primary'" :disabled="busy || workspaceCloseBusy">
+          <button v-if="action.mode === 'close-workspace' && action.stale && workspaceToClose && !workspaceCloseBusy"
+            type="button" class="control" @click="refreshTargets">刷新会话</button>
+          <button type="submit" class="control" :class="confirmingClose ? 'control-danger' : 'control-primary'" :disabled="busy || workspaceCloseBusy ||
+            (action.mode === 'close-workspace' && action.stale) ||
+            (action.mode === 'create' && createBlocked(action.cwd))">
             {{ workspaceCloseBusy ? '关闭中…' : confirmingClose ? '确认关闭' : '确定' }}
           </button>
         </div>
@@ -1582,10 +1643,6 @@ function fmtTime(iso: string) {
 .header-actions .icon-btn { min-inline-size: 24px; min-block-size: 24px; padding: 0; }
 .sidebar-create {
   display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  height: 24px;
-  padding: 0 8px;
   border-radius: 6px;
   font-size: 12px;
   font-weight: 500;
@@ -1593,7 +1650,23 @@ function fmtTime(iso: string) {
   white-space: nowrap;
   transition: background-color 110ms ease;
 }
-.sidebar-create:hover { background: var(--limpet-pressed); }
+.sidebar-create button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  gap: 3px;
+  padding-inline: 7px;
+  border-radius: 6px 0 0 6px;
+}
+.sidebar-create button + button {
+  padding-inline: 4px;
+  border-left: 1px solid var(--limpet-line);
+  border-radius: 0 6px 6px 0;
+}
+.sidebar-create button:hover { background: var(--limpet-pressed); }
+.menu-caption { padding: 4px 8px; font-size: 12px; color: var(--limpet-muted); }
+.action-item:disabled, .sidebar-create button:disabled { opacity: .55; }
 
 .rail-tools {
   display: grid;
@@ -1687,16 +1760,22 @@ function fmtTime(iso: string) {
 .drag-handle { touch-action: none; color: var(--limpet-muted); }
 .drag-handle[data-disabled] { opacity: 0.5; }
 
+@container sidebar (width <= 264px) {
+  .session-count { display: none; }
+}
+
 @container sidebar (width <= 236px) {
-  .sidebar-header { padding-inline: 10px 8px; }
-  .session-count, .session-row[data-child] time { display: none; }
+  .sidebar-header { padding-inline: 6px 4px; gap: 3px; }
+  .header-actions { gap: 2px; }
+  .sidebar-create button { padding-inline: 3px; gap: 2px; }
+  .session-row[data-child] time { display: none; }
   .workspace-heading { padding-inline: 4px; }
   .session-entry { --indent: 16px; --tree-gap: 5px; --entry-pad-end: 5px; padding-inline: 18px var(--entry-pad-end); }
 }
 
 @media (pointer: coarse) {
   .header-actions .icon-btn { min-inline-size: 32px; min-block-size: 32px; }
-  .sidebar-create { height: 28px; padding-inline: 10px; }
+  .sidebar-create button { min-height: 36px; min-width: 32px; }
   .workspace-toggle { min-height: 38px; }
   .workspace-count { display: none; }
   .session-row { height: 40px; }
@@ -1775,7 +1854,7 @@ function fmtTime(iso: string) {
   margin: 0;
   width: max-content;
   min-width: 10.5rem;
-  max-width: calc(100vw - 1rem);
+  max-width: min(24rem, calc(100vw - 1rem));
   max-height: calc(100dvh - 16px);
   overflow: auto;
   overscroll-behavior: contain;
@@ -1796,6 +1875,7 @@ function fmtTime(iso: string) {
   transition: background-color 110ms ease, color 110ms ease;
 }
 
+.action-item .harness-icon { width: 16px; height: 16px; }
 .action-item:hover { background: var(--limpet-hover); color: var(--limpet-text); }
 .action-item:active { background: var(--limpet-pressed); }
 

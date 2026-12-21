@@ -82,7 +82,7 @@ test('harness aliases, status.app fallback, and shell commands map to Herdr icon
     crush: ['crush'],
     qoder: ['qoder', 'qodercli'],
     ollama: ['ollama'],
-    shell: ['zsh', '-zsh', 'bash', 'sh', 'fish', 'dash', 'ash', 'nu', 'pwsh.exe'],
+    shell: ['shell', 'zsh', '-zsh', 'bash', 'sh', 'fish', 'dash', 'ash', 'nu', 'pwsh.exe'],
     program: [undefined, '', 'something'],
   })) for (const cmd of commands) assert.equal(harnessIcon(cmd), icon, String(cmd))
   assert.equal(harnessIcon('2.1.288', 'claude'), 'claude')

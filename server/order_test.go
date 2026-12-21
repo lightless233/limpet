@@ -60,7 +60,7 @@ func TestSessionOrderPersistence(t *testing.T) {
 	if err := json.Unmarshal(put.Body.Bytes(), &saved); err != nil {
 		t.Fatal(err)
 	}
-	if len(saved.Workspaces) != 2 || saved.Workspaces[0] != "/home/u/a" || saved.Workspaces[1] != "" {
+	if !reflect.DeepEqual(saved.Workspaces, []string{"/tmp", "/home/u/a", ""}) {
 		t.Fatalf("PUT reply kept junk workspaces: %+v", saved.Workspaces)
 	}
 	if len(saved.Sessions) != 2 {

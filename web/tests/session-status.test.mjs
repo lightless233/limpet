@@ -26,7 +26,7 @@ function browser(t) {
   const lists = []
   const writes = []
   const auth = []
-  const workspaceReads = []
+  const orderReads = []
   const workspaceCloses = []
   const requests = []
   const storage = new Map()
@@ -50,11 +50,13 @@ function browser(t) {
     fetch: (path, init) => {
       assert.equal(init.redirect, 'manual')
       requests.push(path)
-      if (path === '/api/order') return Promise.resolve(Response.json({ workspaces: [], sessions: {} }))
+      if (path === '/api/order') {
+        if (init.method === 'PUT') return Promise.resolve(Response.json(JSON.parse(init.body)))
+        return orderReads.shift() ?? Promise.resolve(Response.json({ workspaces: [], sessions: {} }))
+      }
       const response = Promise.withResolvers()
       if (path === '/api/settings') auth.push({ ...response, signal: init.signal })
       else if (path.endsWith('/seen')) writes.push({ ...response, path, body: JSON.parse(init.body) })
-      else if (path === '/api/workspaces/open') workspaceReads.push(response)
       else if (path === '/api/workspaces/close') workspaceCloses.push({ ...response, body: JSON.parse(init.body) })
       else {
         assert.equal(path, '/api/term')
@@ -77,7 +79,7 @@ function browser(t) {
   })
 
   return {
-    sockets, lists, writes, auth, requests, storage, workspaceReads, workspaceCloses,
+    sockets, lists, writes, auth, requests, storage, orderReads, workspaceCloses,
     connect(store) {
       stop?.()
       stop = store.startAutoRefresh(() => active)
@@ -267,7 +269,7 @@ test('adjacent visibility and focus coalesce while an unknown WS ID still queues
   assert.equal(env.lists.length, 1)
   env.lists[0].reply([])
   await setImmediate()
-  assert.deepEqual(env.requests, ['/api/order', '/api/workspaces/open', '/api/term'])
+  assert.deepEqual(env.requests, ['/api/order', '/api/term'])
 
   returnToPage()
   ws.message({ type: 'status', ...status('new', 1, 'idle') })
@@ -457,89 +459,88 @@ test('activity sorting handles legacy rows and uses created and id to break ties
   assert.deepEqual(ids(ordered), ['a', 'c', 'b', 'legacy'])
 })
 
-test('empty workspaces share naming and order without entering the live-only group list', () => {
-  const a = row('a', { cwd: '~/work/api', created: '2026-12-02T00:00:01Z' })
-  const b = row('b', { cwd: '~/personal/api', created: '2026-12-02T00:00:02Z' })
-  const openWorkspaces = [
-    { key: a.cwd, updatedAt: '2026-12-02T00:00:03Z' },
-    { key: b.cwd, updatedAt: b.created },
-    { key: '/tmp', updatedAt: b.created },
+test('dynamic groups use checkout keys and sort tmp like every other directory', () => {
+  assert.deepEqual(groupSessions([]), [])
+  const sessions = [
+    row('a', { cwd: '~/work/api/src', workspace: '~/work/api' }),
+    row('b', { cwd: '~/personal/api' }),
+    row('c', { cwd: '/tmp', created: '2026-12-02T00:00:00Z' }),
+    row('d', { cwd: '/tmp/sub' }),
+    row('e', { cwd: '~/foo/tmp' }),
+    row('f', { cwd: '~/foo/~' }),
+    row('g', { cwd: '/previous', workspace: '' }),
   ]
-  const opts = { openWorkspaces, includeEmptyTemp: true, includeEmptyWorkspaces: true }
-  assert.deepEqual(groupSessions([a, b], undefined, opts).map(({ key }) => key), [a.cwd, b.cwd, '/tmp'])
-  assert.deepEqual(groupSessions([b], undefined, opts).map(({ key, title, items }) => [key, title, items.length]),
-    [[a.cwd, 'work/api', 0], [b.cwd, 'personal/api', 1], ['/tmp', '临时工作区', 0]])
-  assert.deepEqual(groupSessions([b], { workspaces: [b.cwd, a.cwd], sessions: {} }, opts).map(({ key }) => key),
-    [b.cwd, a.cwd, '/tmp'])
-  assert.deepEqual(groupSessions([a, b], undefined, { openWorkspaces }).map(({ key }) => key), [a.cwd, b.cwd])
-  assert.deepEqual(groupSessions([b], undefined, { openWorkspaces }).map(({ key, title }) => [key, title]), [[b.cwd, 'api']])
+  const groups = groupSessions(sessions)
+  assert.equal(groups[0].key, '/tmp')
+  assert.deepEqual(Object.fromEntries(groups.map(group => [group.key, group.title])), {
+    '~/work/api': 'work/api', '~/personal/api': 'personal/api', '/tmp': '/tmp',
+    '/tmp/sub': 'sub', '~/foo/tmp': 'foo/tmp', '~/foo/~': 'foo/~', '': '~',
+  })
+  const manual = { workspaces: ['', '/tmp', '/tmp/sub'], sessions: {} }
+  const list = sessions.slice(2, 4).concat(sessions[6])
+  assert.deepEqual(groupSessions(list, manual).map(g => g.key), manual.workspaces)
+  assert.deepEqual(groupSessions(list, undefined, { frozen: manual }).map(g => g.key), manual.workspaces)
+  assert.equal(groupSessions([sessions[2]])[0].title, 'tmp')
+  assert.deepEqual(workspaceSessionIds(sessions, '~/work/api'), ['a'])
 })
 
-test('ending the last session preserves workspace order across a delayed workspace read', async (t) => {
+test('events move a session home and a lower first snapshot requests fresh metadata', async t => {
   const env = browser(t)
   const store = useSessions()
-  const wsA = { key: '~/a', updatedAt: '2026-12-02T00:00:01.000Z' }
-  const wsB = { key: '~/b', updatedAt: '2026-12-02T00:00:02.000Z' }
-  const a = row('a', { cwd: wsA.key, created: wsA.updatedAt, lastActive: '2026-12-02T00:00:03.125Z' })
-  const b = row('b', { cwd: wsB.key, created: wsB.updatedAt })
-  const keys = () => groupSessions(store.sessions.value, undefined, {
-    openWorkspaces: store.openWorkspaces.value, includeEmptyWorkspaces: true,
-  }).map(({ key }) => key)
-  async function refresh(sessions, workspaces, index) {
-    const request = store.refresh()
-    env.lists[index].reply(sessions)
-    if (workspaces) env.workspaceReads[index].resolve(Response.json(workspaces))
-    await request
-    await setImmediate()
-  }
-  await refresh([a, b], [wsA, wsB], 0)
-  assert.deepEqual(keys(), [wsA.key, wsB.key])
-  await refresh([b], undefined, 1)
-  assert.deepEqual(keys(), [wsA.key, wsB.key])
-  env.workspaceReads[1].resolve(Response.json([wsA, wsB]))
+  const ws = env.connect(store)
+  const initial = store.refresh()
+  const item = row('a', { statusSeq: 5, cwd: '/repo/src', workspace: '/repo', cmd: 'sh' })
+  env.lists[0].reply([item])
+  await initial
+  ws.message({ type: 'snapshot', items: [{ id: 'a', statusSeq: 2 }] })
+  assert.equal(env.lists.length, 2)
+  assert.equal(store.sessions.value[0].workspace, '/repo')
+  env.lists[1].reply([item])
   await setImmediate()
-  assert.deepEqual(keys(), [wsA.key, wsB.key])
-  await refresh([b], [{ ...wsA, updatedAt: a.lastActive }, wsB], 2)
-  assert.deepEqual(keys(), [wsA.key, wsB.key])
-  await refresh([b], [wsB], 3)
-  assert.deepEqual(keys(), [wsB.key])
-  await refresh([b], [wsA, wsB], 4)
-  assert.deepEqual(keys(), [wsB.key, wsA.key])
+  ws.message({ type: 'status', id: 'a', statusSeq: 6, workspace: '', cwd: '~', cmd: 'codex' })
+  ws.message({ type: 'status', id: 'a', statusSeq: 7 })
+  ws.message({ type: 'status', ...item })
+  assert.deepEqual(groupSessions(store.sessions.value).map(g => g.key), [''])
+  assert.equal(store.sessions.value[0].cwd, '~')
+  assert.equal(store.sessions.value[0].cmd, 'codex')
 })
 
-test('workspace close suppresses older reads and queues a refresh behind in-flight session metadata', async (t) => {
+test('workspace close suppresses stale order and session reads before another drag', async (t) => {
   const env = browser(t)
   const ended = []
-  const store = useSessions((id) => ended.push(id))
-  const workspace = { key: '~/project', updatedAt: '2026-12-02T00:00:00Z' }
+  const store = useSessions(id => ended.push(id))
+  const workspace = { key: '/tmp' }
+  const old = { workspaces: ['/tmp', '/other'], sessions: { '/tmp': ['a'], '/other': ['z'] } }
+  env.orderReads.push(Promise.resolve(Response.json(old)))
   const session = row('a', { cwd: workspace.key })
 
   const initial = store.refresh()
-  env.workspaceReads[0].resolve(Response.json([workspace]))
+
   env.lists[0].reply([session])
   await initial
   await setImmediate()
-  assert.deepEqual(store.openWorkspaces.value.map(({ key }) => key), [workspace.key])
+  assert.deepEqual(store.order.value, old)
+  const late = Promise.withResolvers()
+  env.orderReads.push(late.promise, late.promise)
 
   const stale = store.refresh()
   const closing = store.closeWorkspace(workspace.key, [session.id])
   assert.deepEqual(env.workspaceCloses[0].body, { key: workspace.key, expectedSessionIds: ['a'] })
   const duringClose = store.refresh()
-  assert.equal(env.workspaceReads.length, 2)
   env.workspaceCloses[0].resolve(Response.json({ closedIds: ['a'], removed: true }))
   assert.equal(await closing, true)
   assert.deepEqual(ended, ['a'])
   assert.deepEqual(store.sessions.value, [])
-  assert.deepEqual(store.openWorkspaces.value, [])
-  env.workspaceReads[1].resolve(Response.json([workspace]))
+  late.resolve(Response.json(old))
+  await setImmediate()
+  assert.deepEqual(store.order.value, { workspaces: ['/other'], sessions: { '/other': ['z'] } })
+  await store.saveOrder({ ...store.order.value, workspaces: ['/other', '/new'] })
+  assert.deepEqual(store.order.value.sessions, { '/other': ['z'] })
   env.lists[1].reply([session])
   env.lists[2].reply([session])
   await Promise.all([stale, duringClose])
-  assert.equal(env.workspaceReads.length, 3)
   assert.equal(env.lists.length, 4)
-  assert.deepEqual(store.openWorkspaces.value, [])
   assert.deepEqual(store.sessions.value, [])
-  env.workspaceReads[2].resolve(Response.json([]))
   env.lists[3].reply([])
   await setImmediate()
 })
@@ -552,7 +553,6 @@ test('workspace close reconciles confirmed IDs even on a failed final cleanup', 
   env.workspaceCloses[0].resolve(Response.json({ closedIds: ['a'], removed: false, error: '清理失败' }, { status: 500 }))
   await assert.rejects(closing, /清理失败/)
   assert.deepEqual(ended, ['a'])
-  env.workspaceReads[0].resolve(Response.json([]))
   env.lists[0].reply([])
   await setImmediate()
 })
