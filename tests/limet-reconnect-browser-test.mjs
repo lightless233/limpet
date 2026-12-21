@@ -1143,6 +1143,58 @@ try {
   }
 
   await action('收起草稿').click()
+  const touchSwipe = async (x1, y1, x2, y2, steps = 2) => {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x1, y: y1, id: 1 }] })
+    for (let i = 1; i <= steps; i++) {
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [{ x: Math.round(x1 + (x2 - x1) * i / steps), y: Math.round(y1 + (y2 - y1) * i / steps), id: 1 }],
+      })
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await sleep(80)
+  }
+  const swipeBlurs = async (x1, y1, x2, y2, steps) => {
+    const refocuses = await page.evaluate(() => {
+      window.__swipeFocuses = 0
+      const orig = HTMLElement.prototype.focus
+      window.__origFocus = orig
+      HTMLElement.prototype.focus = function (...args) {
+        window.__swipeFocuses++
+        return orig.apply(this, args)
+      }
+      return 0
+    })
+    try {
+      await touchSwipe(x1, y1, x2, y2, steps)
+      return {
+        focused: await focused(),
+        disabled: await realtime.isDisabled(),
+        refocuses: await page.evaluate(() => window.__swipeFocuses) - refocuses,
+      }
+    } finally {
+      await page.evaluate(() => {
+        if (window.__origFocus) {
+          HTMLElement.prototype.focus = window.__origFocus
+          delete window.__origFocus
+        }
+      })
+    }
+  }
+  const shortH = await swipeBlurs(180, 140, 190, 140, 2)
+  has('收起草稿后短横滑失焦并禁用实时输入，松手不重聚焦', !shortH.focused && shortH.disabled && shortH.refocuses === 0, JSON.stringify(shortH))
+  await focusInput()
+  const shortV = await swipeBlurs(180, 140, 180, 130, 2)
+  has('轻点终端后短纵滑失焦并禁用实时输入，松手不重聚焦', !shortV.focused && shortV.disabled && shortV.refocuses === 0, JSON.stringify(shortV))
+  await action('草稿').click()
+  await draft.fill('滑动保留')
+  await touchSwipe(180, 160, 180, 100, 4)
+  has('草稿聚焦时滑动终端失焦草稿且保稿', !await hasFocus() && await draft.inputValue() === '滑动保留')
+  await draft.fill('')
+  await action('收起草稿').click()
+  await focusInput()
+  has('滑动后再次轻点终端仍可聚焦实时输入', await focused() && !await realtime.isDisabled())
+
   await unfinished(realtime, '结束前')
   const composingBeforeEnd = await focused() && await preview.isVisible()
   events.send(JSON.stringify({ type: 'session_ended', id: s9 }))

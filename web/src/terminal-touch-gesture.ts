@@ -243,6 +243,7 @@ export function terminalTouchGesture(
     const id = point.identifier
     if (side && selection.active) {
       event.preventDefault()
+      options.interruptTap()
       gesture = { kind: 'handle', id, side, point: coordinates(point), scroll: scrollGeometry() }
       selection.drag(true)
       return
@@ -252,6 +253,7 @@ export function terminalTouchGesture(
     const timer = options.coarse.matches ? window.setTimeout(() => {
       if (gesture?.kind !== 'pending' || gesture.id !== id || !options.ready()) return
       if (selection.start(origin)) {
+        options.interruptTap()
         resetGesture({ kind: 'consumed', id })
         suppressUntil = Infinity
       }
@@ -325,12 +327,16 @@ export function terminalTouchGesture(
     const cancelled = event.type === 'touchcancel'
     if (ended.kind === 'pinch') {
       if (cancelled || ended.ids.some((id) => !touch(id, event.touches))) {
+        if (!cancelled && !event.touches.length) suppressUntil = performance.now() + 700
         resetGesture(event.touches.length ? { kind: 'blocked' } : undefined)
       }
       return
     }
     if (ended.kind === 'blocked') {
-      if (!event.touches.length) resetGesture()
+      if (!event.touches.length) {
+        if (!cancelled) suppressUntil = performance.now() + 700
+        resetGesture()
+      }
       return
     }
     const point = touch(ended.id, event.changedTouches)
@@ -342,16 +348,24 @@ export function terminalTouchGesture(
       return
     }
     if (ended.kind === 'consumed' || ended.kind === 'handle') consume(event)
-    if (ended.kind === 'pending' && Math.hypot(point.clientX - ended.origin.x, point.clientY - ended.origin.y) < TOUCH_DEAD_ZONE) {
-      if (ended.exit) {
+    if (ended.kind === 'pending') {
+      if (Math.hypot(point.clientX - ended.origin.x, point.clientY - ended.origin.y) < TOUCH_DEAD_ZONE) {
+        if (ended.exit) {
+          consume(event)
+          selection.clear()
+        } else if (options.coarse.matches && !event.touches.length && event.timeStamp - ended.time < LONG_PRESS_MS && options.ready()) {
+          options.tap(coordinates(point))
+        } else if (options.coarse.matches && !event.touches.length) {
+          options.interruptTap()
+          consume(event)
+        }
+      } else {
+        options.interruptTap()
         consume(event)
-        selection.clear()
-      } else if (options.coarse.matches && !event.touches.length && event.timeStamp - ended.time < LONG_PRESS_MS && options.ready()) {
-        options.tap(coordinates(point))
       }
     }
     if (ended.kind === 'scroll') {
-      event.preventDefault()
+      consume(event)
       releaseScroll(ended.scroll, event.timeStamp)
     }
   }

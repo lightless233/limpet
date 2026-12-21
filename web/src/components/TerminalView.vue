@@ -1392,6 +1392,15 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
   let followFrame = 0
   let lastHeight = -1
   let lastWidth = -1
+  function dismissTouchInput() {
+    if (!coarsePointer.matches) return
+    if (realtimeInput.value && (!realtimeInput.value.disabled || document.activeElement === realtimeInput.value)) {
+      resetRealtimeInput(true)
+    }
+    if (document.activeElement === composerInput.value) {
+      composerInput.value?.blur()
+    }
+  }
   const selection = current.canvas = terminalCanvasSelection(terminal, frame, screen, showCanvasOverlay)
   const touch = current.touch = terminalTouchGesture(terminal, frame, screen, canvasOverlay.value!, selection, {
     coarse: coarsePointer,
@@ -1412,10 +1421,15 @@ function observeLayout(current: Connection, terminal: Terminal, host: HTMLElemen
       clearProjectOffer()
       if (selection.active || pinching) return
       const target = hitPath(x, y)
-      if (target && !hitHoveredOsc(x, y)) void resolveProjectPath(current, target, true)
+      const hoveredOsc = hitHoveredOsc(x, y)
+      if (target && !hoveredOsc) void resolveProjectPath(current, target, true)
+      if (target || hoveredOsc) dismissTouchInput()
       current.cleanTap = { x, y, time: performance.now(), path: !!target }
     },
-    interruptTap: clearProjectOffer,
+    interruptTap() {
+      clearProjectOffer()
+      dismissTouchInput()
+    },
   })
   const { signal } = listeners
   const apple = /Mac/.test(navigator.platform)
