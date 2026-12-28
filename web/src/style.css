@@ -893,34 +893,59 @@ dialog.session-dialog[open]::backdrop {
 }
 .ws-swatch { width: 10px; height: 10px; border-radius: 3px; flex: none; }
 .tree-entry { display: flex; align-items: center; gap: 0; }
-.tree-line { position: relative; flex: 0 0 var(--indent); align-self: stretch; }
+.fork-icon { color: var(--limpet-accent); flex: none; }
+.tree-line {
+  --stroke: 1.5px;
+  --branch-color: var(--limpet-tree);
+  position: relative;
+  flex: 0 0 var(--indent);
+  align-self: stretch;
+}
+.tree-line[data-track="fork"] { --branch-color: color-mix(in srgb, var(--limpet-accent) 72%, transparent); }
+.tree-line[data-track="helper"] {
+  --stroke: 1px;
+  --branch-color: color-mix(in srgb, var(--limpet-tree) 75%, transparent);
+}
 .tree-line:not([data-branch="blank"])::before {
   content: "";
   position: absolute;
-  inset: 0 auto 0 calc(50% - .75px);
-  width: 1.5px;
-  background: var(--limpet-tree);
+  inset: 0 auto 0 calc(50% - var(--stroke) / 2);
+  width: var(--stroke);
+  background: var(--branch-color);
 }
 .tree-line[data-branch="tee"]::after {
   content: "";
   position: absolute;
-  left: calc(50% + .75px);
-  top: calc(50% - .75px);
+  left: calc(50% + var(--stroke) / 2);
+  top: calc(50% - var(--stroke) / 2);
   width: calc(50% - 2px);
-  height: 1.5px;
-  background: var(--limpet-tree);
+  height: var(--stroke);
+  background: var(--branch-color);
 }
 .tree-entry .tree-line[data-branch="elbow"]::before {
-  bottom: calc(50% - .75px);
+  bottom: calc(50% - var(--stroke) / 2);
   width: calc(50% - .5px);
   background: none;
-  border-left: 1.5px solid var(--limpet-tree);
-  border-bottom: 1.5px solid var(--limpet-tree);
+  border-left: var(--stroke) solid var(--branch-color);
+  border-bottom: var(--stroke) solid var(--branch-color);
   border-bottom-left-radius: 6px;
 }
+/* Chromium rounds a 1.5px border down. Draw fork elbows at double size. */
+.tree-entry .tree-line[data-track="fork"][data-branch="elbow"]::before {
+  bottom: auto;
+  width: calc(100% - 1px);
+  height: calc(100% + var(--stroke));
+  border-width: 0 0 3px 3px;
+  border-bottom-left-radius: 12px;
+  transform-origin: top left;
+  transform: scale(.5);
+}
+.tree-entry .tree-line.tree-start[data-track="fork"][data-branch="elbow"]::before {
+  height: calc(100% + var(--stroke) - 4px);
+}
 .tree-entry .tree-start::before { top: 2px; }
-.tree-entry .harness-icon { width: 15px; height: 15px; margin-left: calc((var(--indent) - 15px) / 2); }
-[data-child] .tree-entry .harness-icon, .tree-entry[data-child] .harness-icon {
+.tree-entry :is(.harness-icon, .fork-icon) { width: 15px; height: 15px; margin-left: calc((var(--indent) - 15px) / 2); }
+[data-child]:not([data-fork]) .tree-entry .harness-icon, .tree-entry[data-child]:not([data-fork]) .harness-icon {
   width: 14px; height: 14px; margin-left: calc((var(--indent) - 14px) / 2);
 }
 .tree-entry .session-name {
@@ -936,7 +961,8 @@ dialog.session-dialog[open]::backdrop {
   line-height: 1.25;
   transition: color 110ms ease;
 }
-[data-child] .tree-entry .session-name, .tree-entry[data-child] .session-name { font-size: 12.5px; color: var(--limpet-muted); }
+[data-child]:not([data-fork]) .tree-entry .session-name, .tree-entry[data-child]:not([data-fork]) .session-name { font-size: 12.5px; color: var(--limpet-muted); }
+.session-list .status-ring[data-session-status="working"] { overflow: clip; }
 .tree-entry .status-ring { margin-left: var(--tree-gap); }
 .session-row:hover .tree-entry .session-name,
 .tree-entry:hover .session-name { color: var(--limpet-text); }
@@ -950,7 +976,7 @@ dialog.session-dialog[open]::backdrop {
 @media (pointer: coarse) {
   .terminal-menu-row { min-block-size: 40px; }
   .tree-entry .session-name { font-size: 13.5px; }
-  [data-child] .tree-entry .session-name, .tree-entry[data-child] .session-name { font-size: 13px; }
+  [data-child]:not([data-fork]) .tree-entry .session-name, .tree-entry[data-child]:not([data-fork]) .session-name { font-size: 13px; }
   .terminal-scrollback input, .terminal-scroll-apply { height: 36px; }
 }
 

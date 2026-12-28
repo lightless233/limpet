@@ -63,9 +63,9 @@ func harnessName(name string) string {
 }
 
 // 只沿已知包装进程向下查找，不信任终端自己上报的 OSC app。
-func foregroundHarness(pid int) string {
+func foregroundHarness(pid int) (string, int) {
 	if pid <= 0 {
-		return ""
+		return "", 0
 	}
 	queue := []int{pid}
 	seen := map[int]bool{}
@@ -82,7 +82,10 @@ func foregroundHarness(pid int) string {
 		}
 		name := strings.TrimSpace(string(comm))
 		if h := harnessName(name); h != "" {
-			return h
+			if h == "agy" {
+				return h, pid
+			}
+			return h, 0
 		}
 		if !isShell(name) && name != "node" && name != "nodejs" && name != "limpet" && name != "limpet-server" {
 			continue
@@ -92,7 +95,10 @@ func foregroundHarness(pid int) string {
 			args := strings.Split(string(cmd), "\x00")
 			if len(args) > 1 {
 				if h := harnessName(strings.TrimSuffix(filepath.Base(args[1]), ".js")); h != "" {
-					return h
+					if h == "agy" {
+						return h, pid
+					}
+					return h, 0
 				}
 			}
 		}
@@ -106,7 +112,7 @@ func foregroundHarness(pid int) string {
 			}
 		}
 	}
-	return ""
+	return "", 0
 }
 
 type sessionView struct {
@@ -127,13 +133,15 @@ func seenSeq(t coreTerminal) uint64 {
 	return n
 }
 
-func projectTerminal(t coreTerminal, custom string) sessionView {
+func projectTerminal(t coreTerminal, custom string, identity terminalIdentity) sessionView {
 	home, _ := os.UserHomeDir()
 	v := sessionView{ID: t.Address, eventStatus: eventStatus{Cwd: displayCwd(t.cwd(), home)}, Template: t.Template, Created: time.UnixMilli(t.CreatedMS).UTC()}
 	v.LastActive = v.Created
 	v.Parent = t.Parent
 	v.SeenSeq = seenSeq(t)
-	v.Harness = foregroundHarness(t.Foreground.PID)
+	v.Harness = identity.harness
+	v.ConversationID = identity.conversationID
+	v.ForkAncestors = identity.ancestors
 	v.Cmd = v.Harness
 	if v.Cmd == "" {
 		name, args := t.Foreground.Name, t.Foreground.Argv
@@ -179,15 +187,25 @@ func projectTerminal(t coreTerminal, custom string) sessionView {
 }
 
 func (m *manager) updateLocked(t coreTerminal, broadcast bool) *liveSession {
+	harness, pid := m.forks.probe(t.Foreground.PID)
+	identity := terminalIdentity{harness: harness, agyPID: pid}
+	if s := m.sessions[t.Address]; s != nil && harness == "agy" && pid == s.agyPID {
+		identity.conversationID = s.view.ConversationID
+		identity.ancestors = s.view.ForkAncestors
+	}
+	return m.updateIdentityLocked(t, identity, broadcast)
+}
+
+func (m *manager) updateIdentityLocked(t coreTerminal, identity terminalIdentity, broadcast bool) *liveSession {
 	if s := m.sessions[t.Address]; s != nil && s.term.cwd() == t.cwd() {
-		return m.updateWorkspaceLocked(t, s.view.Workspace, broadcast)
+		return m.updateWorkspaceLocked(t, s.view.Workspace, identity, broadcast)
 	}
 	home, _ := os.UserHomeDir()
 	key, _ := resolveWorkspaceKey(t.cwd(), home)
-	return m.updateWorkspaceLocked(t, key, broadcast)
+	return m.updateWorkspaceLocked(t, key, identity, broadcast)
 }
 
-func (m *manager) updateWorkspaceLocked(t coreTerminal, key string, broadcast bool) *liveSession {
+func (m *manager) updateWorkspaceLocked(t coreTerminal, key string, identity terminalIdentity, broadcast bool) *liveSession {
 	id := t.Address
 	s := m.sessions[id]
 	first := s == nil
@@ -195,7 +213,8 @@ func (m *manager) updateWorkspaceLocked(t coreTerminal, key string, broadcast bo
 		s = &liveSession{}
 		m.sessions[id] = s
 	}
-	v := projectTerminal(t, m.names[id])
+	s.agyPID = identity.agyPID
+	v := projectTerminal(t, m.names[id], identity)
 	v.Workspace = key
 	v.StatusSeq = s.view.StatusSeq
 	v.Attached = s.view.Attached

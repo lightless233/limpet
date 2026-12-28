@@ -18,8 +18,15 @@ export interface SessionOrder {
   sessions: Record<string, string[]>
 }
 
-type Branch = 'pipe' | 'blank' | 'tee' | 'elbow'
-type TreeItem = SessionItem & { depth: number; child?: boolean; branches: Branch[] }
+type Track = 'workspace' | 'fork' | 'helper'
+type TreeBranch = { shape: 'pipe' | 'blank' | 'tee' | 'elbow'; track: Track }
+type TreeItem = SessionItem & {
+  depth: number
+  child?: boolean
+  fork?: boolean
+  track: Track
+  branches: TreeBranch[]
+}
 
 export interface WorkspaceGroup {
   key: string
@@ -66,8 +73,13 @@ function sessionActivityTime(session: SessionItem): number {
   return parseValidTime(session.lastActive) ?? parseValidTime(session.created) ?? 0
 }
 
-function byActivityDesc(a: SessionItem, b: SessionItem): number {
-  const diff = sessionActivityTime(b) - sessionActivityTime(a) ||
+function byCreatedAsc(a: SessionItem, b: SessionItem) {
+  return (parseValidTime(a.created) ?? 0) - (parseValidTime(b.created) ?? 0) ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+}
+
+function byActivityDesc(a: SessionItem, b: SessionItem, latest?: Map<string, number>): number {
+  const diff = (latest?.get(b.id) ?? sessionActivityTime(b)) - (latest?.get(a.id) ?? sessionActivityTime(a)) ||
     (parseValidTime(b.created) ?? 0) - (parseValidTime(a.created) ?? 0)
   if (diff) return diff
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
@@ -79,16 +91,17 @@ function byLatestDesc(a: WorkspaceGroup, b: WorkspaceGroup): number {
 
 // sortGroupItems 组内排序：有手动列表时，列表外的新会话按时间倒序置顶、列表内的按手动顺序
 // 排在下面；没有手动列表时整体按活动时间倒序。
-function sortGroupItems(items: TreeItem[], manual?: string[]) {
+function sortGroupItems(items: TreeItem[], latest: Map<string, number>, manual?: string[]) {
+  const compare = (a: TreeItem, b: TreeItem) => byActivityDesc(a, b, latest)
   if (manual?.length) {
     const rank = new Map(manual.map((id, i) => [id, i]))
-    const head = items.filter((item) => !rank.has(item.id)).sort(byActivityDesc)
+    const head = items.filter((item) => !rank.has(item.id)).sort(compare)
     const tail = items.filter((item) => rank.has(item.id)).sort((a, b) => rank.get(a.id)! - rank.get(b.id)!)
     items.length = 0
     items.push(...head, ...tail)
     return
   }
-  items.sort(byActivityDesc)
+  items.sort(compare)
 }
 
 function sortGroups(groups: WorkspaceGroup[], manual?: string[]) {
@@ -122,17 +135,21 @@ export function undeliveredTask(created: CreatedSession, task: string) {
 }
 
 // 从后往前记录下一个同级项；越过父项后，下一棵子树的记录不再适用。
-export function treeBranches(items: { depth: number }[]): Branch[][] {
-  const seen: boolean[] = []
-  const branches: Branch[][] = []
+export function treeBranches(items: Pick<TreeItem, 'depth' | 'track'>[]): TreeBranch[][] {
+  const nextTrack: Track[] = []
+  const branches: TreeBranch[][] = []
   for (let i = items.length - 1; i >= 0; i--) {
-    const depth = Math.min(items[i]!.depth, 3)
-    seen.length = depth + 1
-    const slots: Branch[] = []
-    for (let level = 0; level < depth; level++) slots.push(seen[level] ? 'pipe' : 'blank')
-    slots.push(seen[depth] ? 'tee' : 'elbow')
+    const item = items[i]!
+    const depth = Math.min(item.depth, 3)
+    nextTrack.length = depth + 1
+    const slots: TreeBranch[] = []
+    for (let level = 0; level < depth; level++) {
+      const track = nextTrack[level]
+      slots.push(track ? { shape: 'pipe', track } : { shape: 'blank', track: 'workspace' })
+    }
+    slots.push({ shape: nextTrack[depth] ? 'tee' : 'elbow', track: item.track })
     branches[i] = slots
-    seen[depth] = true
+    nextTrack[depth] = item.track
   }
   return branches
 }
@@ -169,28 +186,71 @@ export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMP
     siblings.push(session)
     children.set(session.parent, siblings)
   }
+  // 只有进程根能代表对话。同组代表优先，异组存活祖先阻止继续跳级。
+  const allLiveSids = new Set<string>()
+  const representatives = new Map<string, Map<string, SessionItem>>()
+  for (const root of roots) {
+    const sid = root.conversationId
+    if (!sid) continue
+    allLiveSids.add(sid)
+    const key = workspaceKey(root)
+    const bySid = representatives.get(key) ?? new Map<string, SessionItem>()
+    const previous = bySid.get(sid)
+    if (!previous || byCreatedAsc(root, previous) < 0) bySid.set(sid, root)
+    representatives.set(key, bySid)
+  }
+  const forks = new Map<string, SessionItem[]>()
+  const nestedForks = new Set<string>()
+  for (const bySid of representatives.values()) {
+    for (const [sid, item] of bySid) {
+      const ancestors = item.forkAncestors
+      if (!ancestors) continue
+      for (let index = ancestors.length - 1; index >= 0; index--) {
+        const ancestor = ancestors[index]!
+        if (ancestor === sid || !allLiveSids.has(ancestor)) continue
+        const parent = bySid.get(ancestor)
+        if (parent) {
+          const siblings = forks.get(parent.id) ?? []
+          siblings.push(item)
+          forks.set(parent.id, siblings)
+          nestedForks.add(item.id)
+        }
+        break
+      }
+    }
+  }
+
   const visited = new Set<string>()
   const subtrees = new Map<string, TreeItem[]>()
+  const familyLatest = new Map<string, number>()
   function addTree(root: SessionItem) {
     if (visited.has(root.id)) return
     const key = workspaceKey(root)
     const group = groups.get(key) ?? addGroup(key, 0)
     const subtree: TreeItem[] = []
     subtrees.set(root.id, subtree)
-    const stack = [{ item: root, depth: 0 }]
+    let latest = sessionActivityTime(root)
+    const stack: { item: SessionItem; depth: number; track: Track }[] = [{ item: root, depth: 0, track: 'workspace' }]
     while (stack.length) {
-      const { item, depth } = stack.pop()!
+      const { item, depth, track } = stack.pop()!
       if (visited.has(item.id)) continue
       visited.add(item.id)
-      group.latest = Math.max(group.latest, sessionActivityTime(item))
-      const row: TreeItem = { ...item, depth, child: depth > 0 || undefined, branches: [] }
+      latest = Math.max(latest, sessionActivityTime(item))
+      const row: TreeItem = { ...item, depth, track, child: depth > 0 || undefined, fork: track === 'fork' || undefined, branches: [] }
       if (depth) subtree.push(row)
       else group.items.push(row)
-      const nested = children.get(item.id)
-      if (nested) stack.push(...nested.sort(byActivityDesc).reverse().map(item => ({ item, depth: depth + 1 })))
+      // 后进先出，先展开 helper 子树。
+      for (const child of forks.get(item.id)?.sort(byCreatedAsc).reverse() ?? []) {
+        stack.push({ item: child, depth: depth + 1, track: 'fork' })
+      }
+      for (const child of children.get(item.id)?.sort(byActivityDesc).reverse() ?? []) {
+        stack.push({ item: child, depth: depth + 1, track: 'helper' })
+      }
     }
+    familyLatest.set(root.id, latest)
+    group.latest = Math.max(group.latest, latest)
   }
-  roots.forEach(addTree)
+  for (const root of roots) if (!nestedForks.has(root.id)) addTree(root)
   // 缺少根的循环引用同样只展示每个终端一次。
   for (const session of sessions) if (!visited.has(session.id)) addTree(session)
   for (const group of groups.values()) {
@@ -207,7 +267,7 @@ export function groupSessions(sessions: SessionItem[], order: SessionOrder = EMP
   }
   const list = [...groups.values()]
   for (const group of list) {
-    sortGroupItems(group.items, order.sessions?.[group.key])
+    sortGroupItems(group.items, familyLatest, order.sessions?.[group.key])
     if (opts.frozen) freezeOrder(group.items, opts.frozen.sessions[group.key] ?? [], item => item.id)
     group.items = group.items.flatMap(root => [root, ...subtrees.get(root.id)!])
     const branches = treeBranches(group.items)
@@ -407,6 +467,7 @@ export function useSessions(onSessionEnded?: (id: string) => void) {
     if (!reset && (item.statusSeq ?? 0) < (statuses.get(item.id)?.statusSeq ?? 0)) return
     const status: SessionStatus = {
       harness: item.harness, status: item.status, parent: item.parent,
+      conversationId: item.conversationId, forkAncestors: item.forkAncestors,
       seenSeq: Math.max(statuses.get(item.id)?.seenSeq ?? 0, item.seenSeq ?? 0),
       statusSeq: item.statusSeq, attentionSeq: item.attentionSeq,
     }

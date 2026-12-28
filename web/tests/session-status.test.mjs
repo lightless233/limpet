@@ -681,7 +681,7 @@ test('drag freezes roots while new descendants stay with their current parent', 
   const frozen = list => groupSessions(list, undefined, opts)[0].items
   assert.deepEqual(frozen(roots).map(item => item.id), ['a', 'b'])
   const list = [...roots, row('c', { parent: 'a' }), row('d', { parent: 'c' }), row('e', { parent: 'a' })]
-  assert.deepEqual(frozen(list).map(({ id, depth, branches }) => [id, depth, branches]), [
+  assert.deepEqual(frozen(list).map(({ id, depth, branches }) => [id, depth, branches.map(branch => branch.shape)]), [
     ['a', 0, ['tee']], ['c', 1, ['pipe', 'tee']], ['d', 2, ['pipe', 'pipe', 'elbow']],
     ['e', 1, ['pipe', 'elbow']], ['b', 0, ['elbow']],
   ])
@@ -692,7 +692,88 @@ test('visual depth caps without losing ancestry or continuing past the last sibl
   for (let i = 1; i <= 5; i++) list.push(row(String(i), { parent: String(i - 1) }))
   const items = groupSessions(list)[0].items
   assert.equal(items.at(-1).depth, 5)
-  assert.deepEqual(treeBranches(items).slice(-3), [
+  assert.deepEqual(treeBranches(items).slice(-3).map(slots => slots.map(branch => branch.shape)), [
     ['blank', 'blank', 'blank', 'tee'], ['blank', 'blank', 'blank', 'tee'], ['blank', 'blank', 'blank', 'elbow'],
   ])
+})
+
+test('fork identity clears over stale rows and converges after a lower reconnect snapshot', async t => {
+  const env = browser(t)
+  const store = useSessions()
+  const ws = env.connect(store)
+  const old = row('a', { statusSeq: 4, harness: 'agy', conversationId: 'C', forkAncestors: ['P'] })
+  const fresh = row('a', { statusSeq: 5, harness: '', cmd: 'zsh' })
+  const initial = store.refresh()
+  env.lists[0].reply([old])
+  await initial
+  ws.message({ type: 'snapshot', items: [old] })
+  assert.deepEqual(store.sessions.value[0].forkAncestors, ['P'])
+  const late = store.refresh()
+  ws.message({ type: 'status', ...fresh })
+  const cleared = () => {
+    assert.equal(store.sessions.value[0].conversationId, undefined)
+    assert.equal(store.sessions.value[0].forkAncestors, undefined)
+  }
+  cleared()
+  env.lists[1].reply([old])
+  await late
+  cleared()
+  ws.disconnect()
+  env.online()
+  env.sockets[1].message({ type: 'snapshot', items: [old] })
+  assert.equal(store.sessions.value[0].conversationId, 'C')
+  env.lists.at(-1).reply([fresh])
+  await setImmediate()
+  cleared()
+})
+
+test('forks stop at a remote parent, skip closed parents and prefer local representatives', () => {
+  const grand = row('g', { workspace: '/a', conversationId: 'G' })
+  const child = row('c', { workspace: '/a', conversationId: 'C', forkAncestors: ['G', 'P'] })
+  const parent = row('p', { workspace: '/a', conversationId: 'P', forkAncestors: ['G'] })
+  const remote = { ...parent, workspace: '/b', id: 'remote' }
+  const local = (...others) => groupSessions([child, grand, ...others]).find(group => group.key === '/a')
+    .items.map(item => [item.id, item.depth])
+  assert.deepEqual(local(remote), [['c', 0], ['g', 0]])
+  assert.deepEqual(local(), [['g', 0], ['c', 1]])
+  for (const extra of [[], [remote]]) {
+    assert.deepEqual(local(parent, ...extra), [['g', 0], ['p', 1], ['c', 2]])
+  }
+  const later = { ...parent, id: 'a', created: '2026-12-01' }
+  assert.deepEqual(local(later, { ...parent, id: 'z' }, parent),
+    [['a', 0], ['g', 0], ['p', 1], ['c', 2], ['z', 0]])
+  const cycle = groupSessions([child, { ...parent, forkAncestors: ['C'] }])[0].items
+  assert.deepEqual(cycle.map(item => item.id).sort(), ['c', 'p'])
+  assert.deepEqual(cycle.map(item => item.depth), [0, 1])
+})
+
+test('family activity includes helpers, fork siblings use creation order and drag freezes only roots', () => {
+  const root = row('r', { conversationId: 'R' })
+  const other = row('o', { lastActive: '2026-12-10' })
+  const first = row('f', { conversationId: 'F', forkAncestors: ['R'], created: '2026-12-01' })
+  const second = row('b', { conversationId: 'B', forkAncestors: ['R'], created: '2026-12-02', lastActive: '2026-12-04' })
+  const helper = row('h', { parent: 'r', workspace: '/else', conversationId: 'H', forkAncestors: ['F'] })
+  const nested = row('n', { parent: 'h' })
+  const active = row('x', { parent: 'f', lastActive: '2026-12-12' })
+  const list = [other, second, first, nested, root, helper, active]
+  const group = groupSessions(list)[0]
+  assert.equal(group.latest, Date.parse(active.lastActive))
+  assert.deepEqual(group.items.map(item => [item.id, item.track, !!item.fork]), [
+    ['r', 'workspace', false], ['h', 'helper', false], ['n', 'helper', false],
+    ['f', 'fork', true], ['x', 'helper', false], ['b', 'fork', true], ['o', 'workspace', false],
+  ])
+  assert.deepEqual(group.items[1].branches[1], { shape: 'tee', track: 'helper' })
+  assert.deepEqual(group.items[2].branches[1], { shape: 'pipe', track: 'fork' })
+  assert.deepEqual(group.items[5].branches[1], { shape: 'elbow', track: 'fork' })
+  const manual = { workspaces: [], sessions: { '': ['o', 'r'] } }
+  const ids = groups => groups[0].items.map(item => item.id)
+  assert.deepEqual(ids(groupSessions(list, manual)), ['o', 'r', 'h', 'n', 'f', 'x', 'b'])
+  assert.deepEqual(ids(groupSessions(list, undefined, { frozen: manual })), ['o', 'r', 'h', 'n', 'f', 'x', 'b'])
+  assert.deepEqual(ids(groupSessions([root, other, { ...first, lastActive: active.lastActive }])), ['r', 'f', 'o'])
+  const deep = [root]
+  for (const sid of ['A', 'B', 'C', 'D']) deep.push(row(sid, { conversationId: sid, forkAncestors: [deep.at(-1).conversationId] }))
+  const last = groupSessions(deep)[0].items.at(-1)
+  assert.equal(last.depth, 4)
+  assert.equal(last.branches.length, 4)
+  assert.deepEqual(last.branches.at(-1), { shape: 'elbow', track: 'fork' })
 })

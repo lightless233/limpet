@@ -16,15 +16,17 @@ const (
 )
 
 type eventStatus struct {
-	Cwd          string         `json:"cwd"`
-	Cmd          string         `json:"cmd"`
-	Workspace    string         `json:"workspace"`
-	SeenSeq      uint64         `json:"seenSeq"`
-	Parent       string         `json:"parent,omitempty"`
-	Harness      string         `json:"harness"`
-	Status       *harnessStatus `json:"status"`
-	StatusSeq    uint64         `json:"statusSeq"`
-	AttentionSeq uint64         `json:"attentionSeq"`
+	ConversationID string         `json:"conversationId,omitempty"`
+	ForkAncestors  []string       `json:"forkAncestors,omitempty"`
+	Cwd            string         `json:"cwd"`
+	Cmd            string         `json:"cmd"`
+	Workspace      string         `json:"workspace"`
+	SeenSeq        uint64         `json:"seenSeq"`
+	Parent         string         `json:"parent,omitempty"`
+	Harness        string         `json:"harness"`
+	Status         *harnessStatus `json:"status"`
+	StatusSeq      uint64         `json:"statusSeq"`
+	AttentionSeq   uint64         `json:"attentionSeq"`
 }
 
 type eventItem struct {

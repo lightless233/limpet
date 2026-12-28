@@ -192,7 +192,8 @@ func (m *manager) closeWorkspace(ctx context.Context, key, home string, expected
 		}
 		for child, depth := t, 0; child.DieWithParent && depth < len(live); depth++ {
 			if targets[child.Parent] {
-				affected = append(affected, fmt.Sprintf("%s (%s)", projectTerminal(t, m.names[id]).Name, id))
+				harness, _ := foregroundHarness(t.Foreground.PID)
+				affected = append(affected, fmt.Sprintf("%s (%s)", projectTerminal(t, m.names[id], terminalIdentity{harness: harness}).Name, id))
 				break
 			}
 			child = live[child.Parent]

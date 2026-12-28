@@ -779,6 +779,7 @@ function copyLabel(button: HTMLButtonElement | null) {
 }
 
 const copyDirButton = useTemplateRef<HTMLButtonElement>('copyDirButton')
+const copyConversationButton = useTemplateRef<HTMLButtonElement>('copyConversationButton')
 const copyIdButton = useTemplateRef<HTMLButtonElement>('copyIdButton')
 onBeforeUnmount(() => clearTimeout(copyTimer))
 
@@ -1139,12 +1140,13 @@ function fmtTime(iso: string) {
                 :aria-label="`${s.name}，${railSessionStatus(s)}`"
                 :aria-describedby="tip?.kind === 'session' && tip.session.id === s.id ? railTipId : undefined"
                 :aria-current="activeId === s.id ? 'true' : undefined" :disabled="sessionClosing(s.id, group.key)"
-                :data-session-id="s.id" :data-child="s.child" :data-unread="unread.has(s.id) || undefined" :data-session-status="rowStatus(s)"
+                :data-session-id="s.id" :data-child="s.child" :data-fork="s.fork" :data-unread="unread.has(s.id) || undefined" :data-session-status="rowStatus(s)"
                 @pointerenter="showTip($event, { kind: 'session', group, session: s })" @pointerleave="scheduleHideTip"
                 @focus="showTip($event, { kind: 'session', group, session: s })" @blur="scheduleHideTip"
                 @click="openRailSession(s)">
                 <span v-if="s.child" aria-hidden="true" class="rail-child"></span>
-                <HarnessIcon :command="s.harness || s.cmd" :app="s.status?.app" />
+                <AppIcon v-if="s.fork" name="branch" class="fork-icon" :size="18" />
+                <HarnessIcon v-else :command="s.harness || s.cmd" :app="s.status?.app" />
                 <SessionStatus v-if="rowStatus(s)" class="rail-indicator" ring
                   :status="s.status" :unread="unread.has(s.id)"
                   :new-completion="completions.get(s.id)" aria-hidden="true" />
@@ -1258,7 +1260,7 @@ function fmtTime(iso: string) {
           </div>
         </div>
         <ul v-show="!collapsed.has(group.key)" :id="workspaceListId + '-' + index" class="workspace-items min-w-0">
-          <li v-for="(s, si) in group.items" :key="s.id" :data-session-id="s.id" :data-child="s.child" :data-unread="unread.has(s.id) || undefined"
+          <li v-for="(s, si) in group.items" :key="s.id" :data-session-id="s.id" :data-child="s.child" :data-fork="s.fork" :data-unread="unread.has(s.id) || undefined"
             class="session-row flex min-w-0" :data-depth="s.depth"
             :data-session-status="rowStatus(s)"
             @pointerdown="!s.child && startDrag($event, { kind: 'session', groupKey: group.key, id: s.id })"
@@ -1277,11 +1279,12 @@ function fmtTime(iso: string) {
               :popovertarget="menuTarget ? actionMenuId : undefined"
               @click.prevent="closeActionMenu(false); emit('open', s.id, s.name)"
             >
-              <span v-for="(branch, level) in s.branches" :key="level" class="tree-line" :data-branch="branch"
+              <span v-for="(branch, level) in s.branches" :key="level" class="tree-line" :data-branch="branch.shape" :data-track="branch.track"
                 :class="{ 'tree-start': !si || level > group.items[si - 1]!.depth }" aria-hidden="true"></span>
-              <HarnessIcon :command="s.harness || s.cmd" :app="s.status?.app" />
+              <AppIcon v-if="s.fork" name="branch" class="fork-icon" :size="15" />
+              <HarnessIcon v-else :command="s.harness || s.cmd" :app="s.status?.app" />
               <span :title="s.name" class="session-name">{{ s.name }}</span>
-              <time v-if="!s.child || rowStatus(s)" :datetime="s.lastActive || s.created"
+              <time v-if="!s.child || s.fork || rowStatus(s)" :datetime="s.lastActive || s.created"
                 :title="`最近活动：${new Date(s.lastActive || s.created).toLocaleString()}`">{{ formatCompactTime(s.lastActive || s.created, nowMs) }}</time>
               <SessionStatus ring :status="s.status" :unread="unread.has(s.id)" :new-completion="completions.get(s.id)" />
             </button>
@@ -1498,6 +1501,17 @@ function fmtTime(iso: string) {
             </time>
             <template v-else>—</template>
           </dd>
+          <template v-if="action.snapshot.conversationId">
+            <dt>对话 ID</dt>
+            <dd class="flex min-w-0 items-center gap-1">
+              <bdi dir="ltr" class="min-w-0 flex-1 truncate [font-family:var(--limpet-mono)]"
+                :title="action.snapshot.conversationId">{{ action.snapshot.conversationId }}</bdi>
+              <button ref="copyConversationButton" type="button" class="icon-btn shrink-0 text-xs" aria-label="复制对话 ID"
+                @click="copyText($event, action.snapshot.conversationId)">
+                <AppIcon name="copy" class="size-4" /> <span aria-live="polite">{{ copyLabel(copyConversationButton) }}</span>
+              </button>
+            </dd>
+          </template>
           <dt>会话 ID</dt>
           <dd class="flex min-w-0 items-start gap-1">
             <bdi dir="ltr" class="min-w-0 flex-1 py-1.5 [font-family:var(--limpet-mono)]">{{ action.id }}</bdi>
@@ -1708,6 +1722,7 @@ function fmtTime(iso: string) {
   border-width: 0 0 1.5px 1.5px;
   border-bottom-left-radius: 6px;
 }
+.rail-session[data-fork] .rail-child { border-color: var(--limpet-accent); }
 .rail-session[data-child] { width: 34px; height: 34px; margin-right: 7px; }
 .rail-session:disabled { opacity: 0.5; }
 .rail-indicator, .rail-count { position: absolute; }
@@ -1738,7 +1753,7 @@ function fmtTime(iso: string) {
 }
 
 .session-row { position: relative; isolation: isolate; height: 30px; align-items: center; }
-.session-row[data-child] { height: 28px; }
+.session-row[data-child]:not([data-fork]) { height: 28px; }
 .session-row::before {
   content: "";
   position: absolute;
@@ -1779,7 +1794,7 @@ function fmtTime(iso: string) {
   .workspace-toggle { min-height: 38px; }
   .workspace-count { display: none; }
   .session-row { height: 40px; }
-  .session-row[data-child] { height: 38px; }
+  .session-row[data-child]:not([data-fork]) { height: 38px; }
   .drag-handle, .drag-placeholder {
     display: grid;
     min-inline-size: 32px;
@@ -1787,6 +1802,9 @@ function fmtTime(iso: string) {
     place-items: center;
   }
   .session-entry { padding-right: 0; }
+  @container sidebar (width <= 280px) {
+    .session-entry { --indent: 12px; --tree-gap: 3px; padding-left: 6px; }
+  }
 }
 
 @media (pointer: fine) {

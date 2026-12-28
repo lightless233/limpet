@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 var errDuplicate = errors.New("同名会话已存在")
 
 type liveSession struct {
+	agyPID int
 	term   coreTerminal
 	view   sessionView
 	seenMu sync.Mutex
@@ -21,6 +23,7 @@ type liveSession struct {
 }
 
 type manager struct {
+	forks             *forkSource
 	mu                sync.Mutex
 	socket            string
 	client            *coreClient
@@ -54,6 +57,7 @@ func newManager() (_ *manager, err error) {
 		return nil, err
 	}
 	m := &manager{
+		forks:             newForkSource(),
 		socket:            coreSocket(),
 		uploadDir:         dir,
 		sessions:          make(map[string]*liveSession),
@@ -111,6 +115,15 @@ func (m *manager) offline() {
 }
 
 func (m *manager) snapshot(client *coreClient, snap coreSnapshot) {
+	// Bound cold reads on the shared RPC/event consumer.
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	identities := make(map[string]terminalIdentity)
+	for _, t := range snap.Terminals {
+		if t.localLive() {
+			identities[t.Address] = m.forks.resolve(ctx, t)
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.client = client
@@ -121,7 +134,7 @@ func (m *manager) snapshot(client *coreClient, snap coreSnapshot) {
 			continue
 		}
 		active[t.Address] = true
-		m.updateLocked(t, false).fgObs = m.obsSeq
+		m.updateIdentityLocked(t, identities[t.Address], false).fgObs = m.obsSeq
 	}
 	for id := range m.sessions {
 		if !active[id] {
@@ -215,12 +228,31 @@ func (m *manager) change(e coreEvent) {
 			}
 		}
 	}
-	s = m.updateLocked(term, true)
-	switch e.Type {
-	case "created", "restarted", "foreground":
-		m.obsSeq++
-		s.fgObs = m.obsSeq
+	refresh := e.Type == "created" || e.Type == "restarted" || e.Type == "foreground" ||
+		e.Type == "labels" && (s.term.Labels["herdr.session_id"] != term.Labels["herdr.session_id"] || s.term.Labels["herdr.session_app"] != term.Labels["herdr.session_app"])
+	if !refresh {
+		m.updateLocked(term, true)
+		return
 	}
+	// Core events are serial. A concurrent HTTP update may have refreshed
+	// other fields while the identity was being read.
+	m.mu.Unlock()
+	identity := m.forks.resolve(context.Background(), term)
+	m.mu.Lock()
+	if current := m.sessions[id]; current != nil {
+		switch e.Type {
+		case "foreground":
+			fresh := current.term
+			fresh.Foreground = term.Foreground
+			term = fresh
+		case "labels":
+			fresh := current.term
+			fresh.Labels = term.Labels
+			term = fresh
+		}
+	}
+	m.obsSeq++
+	m.updateIdentityLocked(term, identity, true).fgObs = m.obsSeq
 }
 
 func (m *manager) nameTakenLocked(name, except string) bool {

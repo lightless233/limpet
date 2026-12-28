@@ -108,7 +108,7 @@ function startCore() {
   const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('HC_')))
   env = { ...cleanEnv, XDG_CACHE_HOME: join(root, 'cache'), HC_SESSION: session, XDG_RUNTIME_DIR: root, XDG_CONFIG_HOME: join(root, 'config'),
     XDG_DATA_HOME: join(root, 'data'), XDG_STATE_HOME: join(root, 'state'), ZDOTDIR: root,
-    LIMPET_HERDR_SOCKET: socket, LIMPET_HOME }
+    LIMPET_HERDR_SOCKET: socket, LIMPET_HOME, LIMPET_ANTIGRAVITY_DIR: join(LIMPET_HOME, 'antigravity') }
   mkdirSync(dirname(LIMPET_HOME), { recursive: true })
   mkdirSync(LIMPET_HOME, { mode: 0o700 })
   homeCreated = true
@@ -361,6 +361,7 @@ try {
   seedCore()
   await workspaceScenarios(browser)
   await sidebarScenarios(browser)
+  await forkScenarios(browser)
   const desktop = await (await browser.newContext({ viewport: { width: 1100, height: 700 } })).newPage()
   page = desktop
 
@@ -2272,4 +2273,239 @@ async function workspaceScenarios(browser) {
   hc('kill', parent)
   const reset = await fetch(BASE + '/api/order', { method: 'PUT', body: JSON.stringify({ workspaces: [], sessions: {} }) })
   assert.ok(reset.ok)
+}
+
+async function forkScenarios(browser) {
+  console.log('039 Fork 双轨树、详情、排序与关闭重挂')
+  const { DatabaseSync } = await import('node:sqlite')
+  const cwd = join(LIMPET_HOME, 'fork-project')
+  const conversations = join(env.LIMPET_ANTIGRAVITY_DIR, 'conversations')
+  mkdirSync(conversations, { recursive: true })
+  mkdirSync(cwd)
+  const script = join(root, 'agy.js')
+  writeFileSync(script, String.raw`
+    // Node 24 names the main thread MainThread. Preserve argv for the node + agy.js probe.
+    require("node:fs").writeFileSync("/proc/self/comm", "node")
+    if (process.argv.includes('--working')) process.stdout.write('\x1b]7501;state=working\x1b\\')
+    process.stdin.resume()
+  `)
+  const family = []
+  function conversation(name, ancestors = [], working = false) {
+    const sid = crypto.randomUUID()
+    const db = new DatabaseSync(join(conversations, sid + '.db'))
+    try {
+      db.exec('PRAGMA journal_mode=WAL; CREATE TABLE parent_references(idx INTEGER PRIMARY KEY, data BLOB)')
+      const insert = db.prepare('INSERT INTO parent_references VALUES(?, ?)')
+      ancestors.forEach((ancestor, index) => insert.run(index, Buffer.from('\x32\x24' + ancestor)))
+    } finally {
+      db.close()
+    }
+    const id = runTerminal('--cwd', cwd, '--name', name, '--', process.execPath, script,
+      '--conversation', sid, ...(working ? ['--working'] : []))
+    family.push({ id, sid, ancestors })
+    return sid
+  }
+
+  const other = runTerminal('--cwd', cwd, '--name', 'notes', '/bin/cat')
+  const rootSid = conversation('review')
+  const parent = family[0].id
+  const helper = runTerminal('--cwd', cwd, '--name', 'logs', '--parent', parent, '--no-notify', '/bin/cat')
+  const firstSid = conversation('api', [rootSid])
+  const grandSid = conversation('diff', [rootSid, firstSid])
+  conversation('fix', [rootSid, firstSid, grandSid], true)
+  conversation('layout', [rootSid])
+  const [, first, grand, deep, last] = family
+  const renamed = await fetch(BASE + '/api/term/' + last.id + '/rename', {
+    method: 'POST', body: JSON.stringify({ name: 'Review the sidebar layout across desktop and mobile displays' }),
+  })
+  assert.ok(renamed.ok)
+  const expected = [parent, helper, first.id, grand.id, deep.id, last.id, other]
+  const key = '~/' + cwd.slice(homedir().length + 1)
+  const terms = async () => (await fetch(BASE + '/api/term')).json()
+  const rows = await until(async () => {
+    const list = await terms()
+    return family.every(({ id }) => list.some(row => row.id === id && row.harness === 'agy')) &&
+      list.some(row => row.id === deep.id && row.status?.state === 'working') && list
+  }, '未识别隔离 agy 进程或工作状态')
+  for (const { id, sid, ancestors } of family) {
+    const item = rows.find(row => row.id === id)
+    assert.equal(item.workspace, key)
+    assert.equal(item.harness, 'agy')
+    assert.equal(item.conversationId, sid)
+    assert.deepEqual(item.forkAncestors ?? [], ancestors)
+    assert.equal(item.parent, undefined)
+  }
+  assert.equal(rows.find(row => row.id === helper).parent, parent)
+  has('039 真实 core 与隔离 SQLite 投影匹配', true)
+
+  const row = id => page.locator(`aside li[data-session-id="${id}"]`)
+  const group = () => page.locator(`aside section[data-workspace-key="${key}"]`)
+  const aside = () => page.locator('aside.session-list')
+  const desktop = async (width, hasTouch = false) => {
+    page = await browser.newPage({ viewport: { width: 1100, height: 680 }, hasTouch, deviceScaleFactor: 2 })
+    await page.addInitScript(width => localStorage.setItem('limpet.sidebar-layout', JSON.stringify({ width, collapsed: false })), width)
+    await page.goto(ORIGIN)
+    await row(deep.id).waitFor()
+    assert.equal(await aside().evaluate(el => el.offsetWidth), width)
+  }
+  async function capture(name) {
+    if (SHOTS) await aside().screenshot({ path: join(SHOTS, 'actual-039-' + name + '.png'), animations: 'disabled' })
+  }
+  async function checkTree(container, label, quick = false) {
+    const metrics = await container.evaluate(async (host, { expected, quick }) => {
+      await document.fonts.ready
+      const rows = expected.map(id => host.querySelector(`[data-session-id="${id}"]`))
+      const list = rows[0].closest('ul')
+      const order = [...list.querySelectorAll('[data-session-id]')].map(el => el.dataset.sessionId)
+      const fits = el => el.scrollWidth <= el.clientWidth
+      const center = el => {
+        const rect = el.getBoundingClientRect()
+        return rect.left + rect.width / 2
+      }
+      const coarse = matchMedia('(pointer: coarse)').matches
+      const narrow = !quick && host.clientWidth <= 236
+      const edge = el => [...el.querySelectorAll('.tree-line')].at(-1)
+      const helper = getComputedStyle(edge(rows[1]), '::before')
+      const fork = getComputedStyle(edge(rows[2]), '::before')
+      const elbow = getComputedStyle(edge(rows[5]), '::before')
+      const aligned = [[0, 1], [0, 2], [2, 3], [3, 4]].every(([parent, child]) =>
+        Math.abs(center(rows[parent].querySelector('.harness-icon,.fork-icon')) - center(edge(rows[child]))) < 1)
+      const geometry = rows.map((el, index) => {
+        const name = el.querySelector('.session-name')
+        const time = el.querySelector('time')
+        const controls = el.querySelectorAll('.session-name,time,.status-ring,.drag-placeholder,.drag-handle,.session-menu-trigger')
+        const rect = el.getBoundingClientRect()
+        let right = rect.left
+        const clear = [...controls].every(control => {
+          const box = control.getBoundingClientRect()
+          if (!box.width || getComputedStyle(control).opacity === '0') return true
+          const ok = box.left >= right - 0.5 && box.right <= rect.right + 0.5 &&
+            Math.abs(box.top + box.height / 2 - rect.top - rect.height / 2) < 1
+          right = box.right
+          return ok
+        })
+        const style = getComputedStyle(name)
+        const icon = el.querySelector('.fork-icon')
+        return {
+          depth: Number(el.dataset.depth), track: edge(el).dataset.track, child: el.dataset.child === 'true',
+          fork: el.dataset.fork === 'true', branch: !!icon && icon.getBoundingClientRect().width === 15,
+          clear, fits: fits(el) && fits(el.querySelector('.tree-entry') ?? el),
+          title: style.whiteSpace === 'nowrap' && name.clientWidth > 0 &&
+            (index === 5 ? !fits(name) && style.textOverflow === 'ellipsis' : fits(name)),
+          height: rect.height, font: parseFloat(style.fontSize), time: !!time?.offsetWidth,
+        }
+      })
+      return { order, geometry, aligned, coarse, narrow, fits: fits(host) && fits(list),
+        tracks: edge(rows[1]).dataset.branch === 'tee' && helper.width === '1px' && fork.width === '1.5px' &&
+          helper.backgroundColor !== fork.backgroundColor && elbow.borderLeftColor === fork.backgroundColor &&
+          elbow.borderBottomColor === fork.backgroundColor && parseFloat(elbow.borderLeftWidth) * new DOMMatrixReadOnly(elbow.transform).a === 1.5 }
+    }, { expected, quick })
+    assert.deepEqual(metrics.order, expected)
+    assert.deepEqual(metrics.geometry.map(item => item.depth), [0, 1, 1, 2, 3, 1, 0])
+    assert.deepEqual(metrics.geometry.map(item => item.track), ['workspace', 'helper', 'fork', 'fork', 'fork', 'fork', 'workspace'])
+    assert.ok(metrics.aligned && metrics.tracks && metrics.fits, label + JSON.stringify(metrics))
+    for (const item of metrics.geometry) {
+      const fork = item.track === 'fork'
+      const helper = item.track === 'helper'
+      assert.ok(item.clear && item.fits && item.title, label + JSON.stringify(item))
+      assert.equal(item.child, item.depth > 0)
+      assert.equal(item.fork, fork)
+      assert.equal(item.branch, fork)
+      assert.equal(item.font, (metrics.coarse ? 13.5 : 13) - (helper ? 0.5 : 0))
+      if (!quick) {
+        assert.equal(item.height, (metrics.coarse ? 40 : 30) - (helper ? 2 : 0))
+        assert.equal(item.time, !helper && !(item.child && metrics.narrow))
+      }
+    }
+    has('039 ' + label + ' 双轨顺序、颜色线宽、图标对齐与单行布局', true)
+  }
+
+  await desktop(260)
+  await checkTree(aside(), '260px 深色')
+  await capture('desktop-260-dark')
+  await page.getByRole('button', { name: '切换浅色模式' }).click()
+  await checkTree(aside(), '260px 浅色')
+  await capture('desktop-260-light')
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: ORIGIN })
+  await row(first.id).hover()
+  await row(first.id).locator('.session-menu-trigger').click()
+  await page.getByRole('button', { name: '会话详情', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '会话详情' })
+  await dialog.getByText(firstSid, { exact: true }).waitFor()
+  await dialog.getByRole('button', { name: '复制对话 ID' }).click()
+  await dialog.getByText('已复制').waitFor()
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), firstSid)
+  has('039 会话详情复制完整对话 ID', true)
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: '收起侧边栏' }).click()
+  await page.mouse.move(600, 400)
+  const rail = aside().locator(`[data-session-id="${deep.id}"][data-fork=true]`)
+  await rail.waitFor()
+  assert.ok(await rail.evaluate(el => {
+    const icon = el.querySelector('.fork-icon')
+    const mark = el.querySelector('.rail-child')
+    const sidebar = el.closest('aside')
+    return sidebar.offsetWidth === 56 && [sidebar, el, el.parentElement].every(node => node.scrollWidth <= node.clientWidth) &&
+      icon.getBoundingClientRect().width === 18 && mark.offsetWidth > 0 &&
+      getComputedStyle(mark).borderLeftColor === getComputedStyle(icon).color
+  }))
+  has('039 Rail 56px 强调色分支与折线', true)
+  await capture('rail-56')
+  await page.close()
+
+  for (const touch of [false, true]) {
+    await desktop(220, touch)
+    assert.equal(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), touch)
+    await checkTree(aside(), touch ? '220px coarse' : '220px fine')
+    if (!touch) await capture('desktop-220-dark')
+    await page.close()
+  }
+
+  page = await browser.newPage({ viewport: { width: 375, height: 812 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 })
+  await page.goto(ORIGIN)
+  await row(deep.id).waitFor()
+  await checkTree(aside(), '375px 列表')
+  await capture('mobile-375')
+  await page.setViewportSize({ width: 360, height: 800 })
+  await checkTree(aside(), '360px 列表')
+  await row(parent).locator('.session-entry').tap()
+  await waitBadge('已连接')
+  await page.getByRole('button', { name: '切换会话' }).tap()
+  const menu = page.locator('[id$="-quick-switch"]:popover-open')
+  await menu.waitFor()
+  await menu.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
+  await checkTree(menu, '360px 快速切换', true)
+  await page.setViewportSize({ width: 375, height: 812 })
+  await checkTree(menu, '375px 快速切换', true)
+  await menu.getByText('返回会话列表').tap()
+  await row(parent).waitFor()
+  assert.equal(await group().locator('[data-child] .drag-handle').count(), 0)
+  assert.equal(await group().locator('.drag-placeholder').count(), 5)
+  const grip = await row(parent).locator('.drag-handle').boundingBox()
+  const target = await row(other).boundingBox()
+  const cdp = await page.context().newCDPSession(page)
+  const saved = page.waitForResponse(r => r.url() === ORIGIN + '/api/order' && r.request().method() === 'PUT')
+  for (const [type, y] of [['touchStart', grip.y + 12], ['touchMove', grip.y + 28], ['touchMove', target.y + target.height - 2], ['touchEnd']]) {
+    await cdp.send('Input.dispatchTouchEvent', { type, touchPoints: y ? [{ x: grip.x + 12, y }] : [] })
+  }
+  assert.deepEqual((await (await saved).json()).sessions[key], [other, parent])
+  const order = () => group().locator('li').evaluateAll(nodes => nodes.map(el => el.dataset.sessionId))
+  assert.deepEqual(await order(), [other, ...expected.slice(0, -1)])
+  has('039 拖家族根带走所有后代且仅持久化根', true)
+  hc('kill', first.id)
+  await row(first.id).waitFor({ state: 'detached' })
+  assert.equal(await row(grand.id).getAttribute('data-depth'), '1')
+  assert.equal(await row(deep.id).getAttribute('data-depth'), '2')
+  hc('kill', parent)
+  await row(parent).waitFor({ state: 'detached' })
+  for (const id of [grand.id, last.id]) {
+    assert.equal(await row(id).getAttribute('data-depth'), '0')
+    assert.equal(await row(id).getAttribute('data-fork'), null)
+  }
+  assert.equal(await row(deep.id).getAttribute('data-depth'), '1')
+  has('039 关闭中间父跳级，关闭顶层父后独立存活', true)
+  await page.close()
+  const reset = await fetch(BASE + '/api/order', { method: 'PUT', body: JSON.stringify({ workspaces: [], sessions: {} }) })
+  assert.ok(reset.ok)
+  for (const id of expected) if (hc('get', id).state === 'live') hc('kill', id)
 }

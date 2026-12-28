@@ -1,7 +1,7 @@
 # Spec 039：侧边栏 Fork 对话双轨层级展示
 
 - 日期：2026-12-28
-- 状态：已定稿（待实施）
+- 状态：已实现（已验收提交）
 - 关联与范围：
   - **前后端联动**（`server/` + `web/`），承接 [Spec 037](037-2026-12-21-herdr-style-sidebar-and-activity-denoising.md)（Herdr 风格单行树状侧边栏与活动时间去噪）与 [Spec 038](038-2026-12-21-dynamic-git-workspaces-and-quick-create.md)（动态 Git 工作区与实时事件同步）；
   - 需求背景：用户当前在 Herdr 桌面端使用自定义 layout（`my-herdr` 的 `unified-side` mod），已支持将 Antigravity（`agy`）fork 出来的对话在侧边栏按父子层级展开并与进程级子终端（helper）形成双轨树；Limpet 侧边栏目前仅按 `herdr-core` 的进程级 `parent` 构树，导致 fork 对话在网页端与移动端全部平铺。本次在 Limpet 补齐活会话的 fork 双轨层级展示，且不改动 `herdr-core` 协议、`my-herdr` 代码或 Limpet 本地 SQLite schema。

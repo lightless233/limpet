@@ -137,7 +137,7 @@ func TestTerminalProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	check := func(custom, want string) {
-		v := projectTerminal(term, custom)
+		v := projectTerminal(term, custom, terminalIdentity{})
 		if v.Name != want || v.Harness != "" || v.Parent != "t4" || v.Template != "dev" || v.Status.App != "codex" || v.Status.Message != "ab c" || v.Status.Progress == nil || v.SeenSeq != 2 || v.AttentionSeq != 4 || v.LastActive.UnixMilli() != 200 {
 			t.Fatalf("view %+v", v)
 		}
@@ -155,7 +155,7 @@ func TestTerminalProjection(t *testing.T) {
 	bunTerm := coreTerminal{Address: "tb", CreatedMS: 100}
 	bunTerm.Foreground.Name = "bun"
 	bunTerm.Foreground.Argv = []string{"bun", "/home/user/.local/bin/omp"}
-	if v := projectTerminal(bunTerm, ""); v.Cmd != "omp" || v.Harness != "" {
+	if v := projectTerminal(bunTerm, "", terminalIdentity{}); v.Cmd != "omp" || v.Harness != "" {
 		t.Fatalf("bun wrapper view %+v", v)
 	}
 	if len([]rune(cleanStatusMessage(strings.Repeat("中", 130)))) != 120 {
@@ -194,7 +194,14 @@ func TestHarnessProcessEvidence(t *testing.T) {
 				}
 			}()
 			deadline := time.Now().Add(time.Second)
-			for foregroundHarness(cmd.Process.Pid) != tc.harness {
+			for {
+				harness, pid := foregroundHarness(cmd.Process.Pid)
+				if harness == tc.harness {
+					if harness == "agy" && (pid <= 0 || pid == cmd.Process.Pid) {
+						t.Fatalf("wrong agy pid %d", pid)
+					}
+					break
+				}
 				if time.Now().After(deadline) {
 					t.Fatalf("missing %s via %s", tc.harness, tc.name)
 				}

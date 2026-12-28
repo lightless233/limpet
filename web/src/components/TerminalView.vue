@@ -2514,11 +2514,12 @@ function reloadPage() {
           <ul>
             <li v-for="(session, index) in group.items" :key="session.id" class="min-w-0">
               <button class="terminal-menu-row terminal-switch-item tree-entry w-full min-w-0" :aria-current="session.id === sessionId ? 'true' : undefined"
-                :data-session-status="switchStatus(session)" :data-child="session.child" :data-session-id="session.id" :data-depth="session.depth"
+                :data-session-status="switchStatus(session)" :data-child="session.child" :data-fork="session.fork" :data-session-id="session.id" :data-depth="session.depth"
                 :disabled="session.id === sessionId" @click="emit('openSession', session.id, session.name)">
-                <span v-for="(branch, level) in session.branches" :key="level" class="tree-line" :data-branch="branch"
+                <span v-for="(branch, level) in session.branches" :key="level" class="tree-line" :data-branch="branch.shape" :data-track="branch.track"
                   :class="{ 'tree-start': !index || level > group.items[index - 1]!.depth }" aria-hidden="true"></span>
-                <HarnessIcon :command="session.harness || session.cmd" :app="session.status?.app" />
+                <AppIcon v-if="session.fork" name="branch" class="fork-icon" :size="15" />
+                <HarnessIcon v-else :command="session.harness || session.cmd" :app="session.status?.app" />
                 <span :title="session.name" class="session-name">{{ session.name }}</span>
                 <SessionStatus ring :status="session.status" :unread="unread.has(session.id)" />
               </button>

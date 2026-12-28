@@ -14,6 +14,8 @@ export interface SessionStatus {
   workspace?: string
   cmd?: string
   parent?: string
+  conversationId?: string
+  forkAncestors?: string[]
   template?: string
   seenSeq?: number
   harness?: 'agy' | 'codex' | ''

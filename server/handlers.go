@@ -254,8 +254,10 @@ func (m *manager) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	home, _ := os.UserHomeDir()
 	keys := make([]string, len(terms))
+	identities := make([]terminalIdentity, len(terms))
 	for i, t := range terms {
 		keys[i], _ = resolveWorkspaceKey(t.cwd(), home)
+		identities[i] = m.forks.resolve(r.Context(), t)
 	}
 	items := make([]sessionView, 0, len(terms))
 	m.mu.Lock()
@@ -278,13 +280,17 @@ func (m *manager) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 		if s != nil && s.view.StatusSeq > listVersion {
 			// 增量事件可能没有 cwd，仍需合并本次静默 cd 刷新。
-			if t.Foreground.PID == s.term.Foreground.PID && t.Foreground.Cwd != "" {
+			if t.Foreground.PID == s.term.Foreground.PID {
 				fresh := s.term
-				fresh.Foreground.Cwd = t.Foreground.Cwd
-				s = m.updateWorkspaceLocked(fresh, keys[i], true)
+				key := s.view.Workspace
+				if t.Foreground.Cwd != "" {
+					fresh.Foreground.Cwd = t.Foreground.Cwd
+					key = keys[i]
+				}
+				s = m.updateWorkspaceLocked(fresh, key, identities[i], true)
 			}
 		} else {
-			s = m.updateWorkspaceLocked(t, keys[i], true)
+			s = m.updateWorkspaceLocked(t, keys[i], identities[i], true)
 		}
 		s.fgObs = reqObs
 		items = append(items, s.view)
@@ -445,7 +451,8 @@ func (m *manager) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if err == nil && t.localLive() && m.client == c {
 		v = m.updateLocked(t, true).view
 	} else {
-		v = projectTerminal(t, name)
+		harness, _ := foregroundHarness(t.Foreground.PID)
+		v = projectTerminal(t, name, terminalIdentity{harness: harness})
 	}
 	m.mu.Unlock()
 	if err != nil {
